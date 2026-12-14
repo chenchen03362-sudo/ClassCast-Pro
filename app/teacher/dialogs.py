@@ -1,0 +1,1354 @@
+import os
+import sys
+import uuid
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from common.protocol import (
+    APP_VERSION,
+    channel_to_multicast_ip,
+    get_app_root,
+    normalize_mac,
+    save_config,
+    send_wol_magic_packet,
+)
+from common.win_integration import (
+    TEACHER_TASK_NAME,
+    is_admin,
+    is_autostart_registered,
+    register_autostart_task,
+    relaunch_as_admin,
+    unregister_autostart_task,
+)
+from teacher.apple_theme import APPLE_DIALOG_STYLE as DARK_DIALOG_STYLE
+from teacher.media_engine import (
+    RECORD_NAME_MODES,
+    RECORD_QUALITY_PRESETS,
+    build_record_path,
+    get_default_record_dir,
+    list_audio_devices,
+)
+
+
+class UnifiedSettingsDialog(QDialog):
+    """All Teacher settings unified into one clean 4-tab dialog."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        homework_dir: Path,
+        online_students: dict[str, dict],
+        on_elevate_quit,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.orig_channel = int(cfg.get("channel", 1))
+        self.homework_dir = homework_dir
+        self.online_students = online_students
+        self.on_elevate_quit = on_elevate_quit
+        self.sync_students_to_new_channel = False
+        self.new_homework_dir = homework_dir
+
+        self.setWindowTitle(f"ClassCast Pro 系统设置 ({APP_VERSION})")
+        self.resize(670, 560)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self._build_general_tab(), "班级频道与常规")
+        self.tabs.addTab(self._build_record_tab(), "录屏设置")
+        self.tabs.addTab(self._build_system_tab(), "权限与开机自启")
+        self.tabs.addTab(self._build_av_tab(), "防误报指引")
+        root.addWidget(self.tabs, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_save = QPushButton("保存全部设置")
+        btn_save.setObjectName("PrimaryBtn")
+        btn_save.clicked.connect(self._save_and_accept)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_save)
+        root.addLayout(btns)
+
+        self._reload_audio_devices(initial=True)
+        self._on_mode_changed()
+        self._on_audio_mode_changed()
+        self._refresh_auto_label()
+
+    def _build_general_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(14)
+
+        form = QFormLayout()
+        form.setSpacing(12)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        # Channel selector (1-32)
+        self.cmb_channel = QComboBox()
+        cur_ch = max(1, min(32, int(self.cfg.get("channel", 1))))
+        for ch in range(1, 33):
+            mip = channel_to_multicast_ip(ch)
+            tag = "（默认教室）" if ch == 1 else ""
+            self.cmb_channel.addItem(f"频道 {ch}{tag}  [{mip}]", ch)
+        self.cmb_channel.setCurrentIndex(cur_ch - 1)
+        form.addRow("班级频道（防串台）：", self.cmb_channel)
+
+        self.chk_sync_ch = QCheckBox("切换频道时，同步把当前在线学生一起切到新频道")
+        self.chk_sync_ch.setChecked(True)
+        form.addRow("", self.chk_sync_ch)
+
+        # Default broadcast monitor
+        self.cmb_def_mon = QComboBox()
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen()
+        if not screens:
+            self.cmb_def_mon.addItem("显示器 #0 (默认)", 0)
+        else:
+            for i, sc in enumerate(screens):
+                g = sc.geometry()
+                tag = " [主屏]" if sc == primary else ""
+                self.cmb_def_mon.addItem(f"显示器 #{i} ({g.width()}x{g.height()}){tag}", i)
+            saved_m = int(self.cfg.get("monitor_index", 0))
+            if 0 <= saved_m < self.cmb_def_mon.count():
+                self.cmb_def_mon.setCurrentIndex(saved_m)
+        form.addRow("默认投屏显示器：", self.cmb_def_mon)
+
+        # Homework save directory
+        hw_row = QHBoxLayout()
+        self.ed_hw_dir = QLineEdit(str(self.homework_dir))
+        btn_hw_br = QPushButton("浏览...")
+        btn_hw_br.clicked.connect(self._browse_hw_dir)
+        btn_hw_open = QPushButton("打开")
+        btn_hw_open.clicked.connect(self._open_hw_dir)
+        hw_row.addWidget(self.ed_hw_dir, 1)
+        hw_row.addWidget(btn_hw_br)
+        hw_row.addWidget(btn_hw_open)
+        form.addRow("学生作业保存目录：", hw_row)
+
+        # Emergency unlock password
+        self.ed_unlock_pwd = QLineEdit(str(self.cfg.get("unlock_password", "admin")))
+        self.ed_unlock_pwd.setPlaceholderText("学生机黑屏时按 Ctrl+Alt+Shift+U 输入此密码解锁")
+        form.addRow("学生端紧急解锁密码：", self.ed_unlock_pwd)
+
+        lay.addLayout(form)
+
+        tip = QLabel(
+            "<b>防串台说明：</b>同校区多个教室共用一个局域网时，只需给不同教室分别设置不同频道"
+            "（例如 1 班用频道 1、2 班用频道 2），教师端与学生端将自动隔离组播组与心跳通道，彻底互不干扰。"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #6E6E73; background: #F5F5F7; border: 1px solid #E5E5EA; border-radius: 8px; padding: 10px; font-size: 12px;")
+        lay.addWidget(tip)
+        lay.addStretch()
+        return w
+
+    def _build_record_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        form = QFormLayout()
+        form.setSpacing(9)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        dir_row = QHBoxLayout()
+        self.ed_rec_dir = QLineEdit(str(get_default_record_dir(self.cfg)))
+        self.ed_rec_dir.textChanged.connect(self._update_preview)
+        btn_br = QPushButton("浏览...")
+        btn_br.clicked.connect(self._browse_rec_dir)
+        btn_op = QPushButton("打开")
+        btn_op.clicked.connect(self._open_rec_dir)
+        dir_row.addWidget(self.ed_rec_dir, 1)
+        dir_row.addWidget(btn_br)
+        dir_row.addWidget(btn_op)
+        form.addRow("录屏保存位置：", dir_row)
+
+        self.cmb_mode = QComboBox()
+        saved_mode = self.cfg.get("record_name_mode", "prefix_datetime")
+        sel_m = 0
+        for i, (key, label) in enumerate(RECORD_NAME_MODES):
+            self.cmb_mode.addItem(label, key)
+            if key == saved_mode:
+                sel_m = i
+        self.cmb_mode.setCurrentIndex(sel_m)
+        self.cmb_mode.currentIndexChanged.connect(self._on_mode_changed)
+        form.addRow("命名方式：", self.cmb_mode)
+
+        self.ed_prefix = QLineEdit(self.cfg.get("record_prefix", "课堂录屏"))
+        self.ed_prefix.textChanged.connect(self._update_preview)
+        form.addRow("文件名前缀：", self.ed_prefix)
+
+        self.ed_tpl = QLineEdit(self.cfg.get("record_custom_pattern", "{前缀}_{日期}_{时间}"))
+        self.ed_tpl.setPlaceholderText("支持：{前缀}  {日期}  {时间}  {序号}")
+        self.ed_tpl.textChanged.connect(self._update_preview)
+        form.addRow("自定义模板：", self.ed_tpl)
+
+        self.lbl_preview = QLabel("")
+        self.lbl_preview.setWordWrap(True)
+        self.lbl_preview.setStyleSheet(
+            "color: #1D8F44; background: #F0FAF4; border: 1px solid #C6ECD3; "
+            "border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600;"
+        )
+        form.addRow("文件名预览：", self.lbl_preview)
+
+        self.cmb_qual = QComboBox()
+        saved_q = self.cfg.get("record_quality", "1080p_hd")
+        sel_q = 0
+        for i, (q_key, info) in enumerate(RECORD_QUALITY_PRESETS.items()):
+            self.cmb_qual.addItem(info["label"], q_key)
+            if q_key == saved_q:
+                sel_q = i
+        self.cmb_qual.setCurrentIndex(sel_q)
+        form.addRow("录屏清晰度：", self.cmb_qual)
+
+        self.cmb_fps = QComboBox()
+        fps_items = [(24, "24 FPS（最省磁盘空间）"), (30, "30 FPS（常规网课推荐）"), (60, "60 FPS（高帧率超流畅）")]
+        saved_fps = int(self.cfg.get("record_fps", 60))
+        sel_f = 2
+        for i, (val, label) in enumerate(fps_items):
+            self.cmb_fps.addItem(label, val)
+            if val == saved_fps:
+                sel_f = i
+        self.cmb_fps.setCurrentIndex(sel_f)
+        form.addRow("录屏帧率：", self.cmb_fps)
+
+        self.spn_rec_max_mb = QSpinBox()
+        self.spn_rec_max_mb.setRange(0, 10240)
+        self.spn_rec_max_mb.setSingleStep(50)
+        self.spn_rec_max_mb.setSuffix(" MB")
+        self.spn_rec_max_mb.setSpecialValueText("不限制（单文件连续录制）")
+        self.spn_rec_max_mb.setValue(max(0, int(self.cfg.get("record_max_mb", 700))))
+        self.spn_rec_max_mb.setToolTip("单个录屏文件达到此上限时自动保存并无缝开启新录屏（默认 700 MB，设 0 为不限制）")
+        form.addRow("单文件自动分段：", self.spn_rec_max_mb)
+
+        self.cmb_rec_audio = QComboBox()
+        rec_aud_items = [
+            ("both", "电脑声音 + 麦克风（双轨混音，推荐）"),
+            ("loopback", "仅电脑声音（系统播放）"),
+            ("mic", "仅教师麦克风"),
+            ("none", "静音（仅录画面）"),
+        ]
+        saved_aud = self.cfg.get("record_audio_mode", "both")
+        sel_a = 0
+        for i, (val, label) in enumerate(rec_aud_items):
+            self.cmb_rec_audio.addItem(label, val)
+            if val == saved_aud:
+                sel_a = i
+        self.cmb_rec_audio.setCurrentIndex(sel_a)
+        self.cmb_rec_audio.currentIndexChanged.connect(self._on_audio_mode_changed)
+        form.addRow("录屏声音：", self.cmb_rec_audio)
+
+        lb_row = QHBoxLayout()
+        self.cmb_lb_dev = QComboBox()
+        btn_ref = QPushButton("刷新设备")
+        btn_ref.clicked.connect(self._reload_audio_devices)
+        lb_row.addWidget(self.cmb_lb_dev, 1)
+        lb_row.addWidget(btn_ref)
+        form.addRow("电脑声音设备：", lb_row)
+
+        self.cmb_mic_dev = QComboBox()
+        form.addRow("麦克风设备：", self.cmb_mic_dev)
+
+        lay.addLayout(form)
+        lay.addStretch()
+        return w
+
+    def _build_system_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+
+        c1 = QFrame()
+        c1.setObjectName("Card")
+        l1 = QVBoxLayout(c1)
+        admin_now = is_admin()
+        priv_str = "管理员高权限（支持系统计划任务与防火墙配置）" if admin_now else "标准桌面权限（日常投屏/录屏/控制已完全可用）"
+        l1.addWidget(QLabel(f"<b>当前教师端权限：</b>{priv_str}"))
+        if not admin_now:
+            btn_elev = QPushButton("一键以管理员身份重新启动教师端")
+            btn_elev.setObjectName("PrimaryBtn")
+            btn_elev.clicked.connect(self._do_elevate)
+            l1.addWidget(btn_elev)
+        lay.addWidget(c1)
+
+        c2 = QFrame()
+        c2.setObjectName("Card")
+        l2 = QVBoxLayout(c2)
+        self.lbl_auto = QLabel("")
+        l2.addWidget(self.lbl_auto)
+
+        row_auto = QHBoxLayout()
+        btn_on = QPushButton("开启教师端开机自启（管理员计划任务）")
+        btn_on.setObjectName("PrimaryBtn")
+        btn_on.clicked.connect(self._enable_autostart)
+        btn_off = QPushButton("关闭开机自启")
+        btn_off.clicked.connect(self._disable_autostart)
+        row_auto.addWidget(btn_on)
+        row_auto.addWidget(btn_off)
+        row_auto.addStretch()
+        l2.addLayout(row_auto)
+
+        total_stu = len(self.online_students)
+        adm_stu = sum(1 for v in self.online_students.values() if v.get("admin"))
+        lbl_stu = QLabel(
+            f"学生端开机自启：采用 Windows 官方计划任务机制（无时间上限，不写注册表 Run 键）。"
+            f"当前在线 {total_stu} 台学生机中，{adm_stu} 台处于管理员高权限。"
+        )
+        lbl_stu.setWordWrap(True)
+        lbl_stu.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        l2.addWidget(lbl_stu)
+        lay.addWidget(c2)
+        lay.addStretch()
+        return w
+
+    def _build_av_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+
+        c3 = QFrame()
+        c3.setObjectName("Card")
+        l3 = QVBoxLayout(c3)
+        app_dir = str(get_app_root())
+        guide = QLabel(
+            f"<b>360 安全卫士 / 杀毒软件防误报说明：</b><br><br>"
+            f"1. 本软件 {APP_VERSION} 采用未加壳（<code>--noupx</code>）原生目录架构、完整 Windows PE 数字版本信息、"
+            f"标准安装目录与 Windows 计划任务自启，已消除常规注册表启动项与命令行误报。<br><br>"
+            f"2. 若学生机或教师机装有 360 安全卫士，建议将其安装目录加入<b>信任区</b>一次即可永久免打扰：<br>"
+            f"   打开 <b>360 安全卫士 -&gt; 木马查杀 -&gt; 左下角「信任区」-&gt; 添加信任目录</b>：<br>"
+            f"   - 教师端目录：<code>{app_dir}</code><br>"
+            f"   - 学生端目录：<code>C:\\Program Files\\ClassCastPro\\Student</code>（或 <code>C:\\Program Files (x86)\\ClassCastPro\\Student</code>）<br><br>"
+            f"3. <b>与腾讯会议同时使用：</b>全程使用 DXGI 并发抓屏与 WASAPI 共享音频模式，可与腾讯会议同时远程共享屏幕与声音，互不抢占。"
+        )
+        guide.setWordWrap(True)
+        guide.setStyleSheet("font-size: 12px;")
+        l3.addWidget(guide)
+
+        row_cp = QHBoxLayout()
+        btn_cp_t = QPushButton("复制教师端目录")
+        btn_cp_t.clicked.connect(lambda: QGuiApplication.clipboard().setText(app_dir))
+        btn_cp_s = QPushButton("复制学生端目录")
+        btn_cp_s.clicked.connect(lambda: QGuiApplication.clipboard().setText(r"C:\Program Files (x86)\ClassCastPro\Student"))
+        row_cp.addWidget(btn_cp_t)
+        row_cp.addWidget(btn_cp_s)
+        row_cp.addStretch()
+        l3.addLayout(row_cp)
+        lay.addWidget(c3)
+        lay.addStretch()
+        return w
+
+    def _browse_hw_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择学生作业保存目录", self.ed_hw_dir.text().strip() or str(Path.home() / "Desktop"))
+        if d:
+            self.ed_hw_dir.setText(d)
+
+    def _open_hw_dir(self):
+        d = Path(self.ed_hw_dir.text().strip() or str(Path.home() / "Desktop" / "学生提交作业"))
+        d.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(d))
+
+    def _browse_rec_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择录屏保存目录", self.ed_rec_dir.text().strip() or str(Path.home() / "Desktop"))
+        if d:
+            self.ed_rec_dir.setText(d)
+
+    def _open_rec_dir(self):
+        d = Path(self.ed_rec_dir.text().strip() or str(Path.home() / "Desktop" / "课堂录屏"))
+        d.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(d))
+
+    def _on_mode_changed(self):
+        self.ed_tpl.setEnabled(self.cmb_mode.currentData() == "custom")
+        self._update_preview()
+
+    def _reload_audio_devices(self, initial: bool = False):
+        cur_lb = self.cfg.get("loopback_device", "") if initial else (self.cmb_lb_dev.currentData() or "")
+        cur_mic = self.cfg.get("mic_device", "") if initial else (self.cmb_mic_dev.currentData() or "")
+        lbs, mics = list_audio_devices()
+
+        self.cmb_lb_dev.clear()
+        sel_lb = 0
+        for i, (key, label) in enumerate(lbs):
+            self.cmb_lb_dev.addItem(label, key)
+            if key == cur_lb:
+                sel_lb = i
+        self.cmb_lb_dev.setCurrentIndex(sel_lb)
+
+        self.cmb_mic_dev.clear()
+        sel_mic = 0
+        for i, (key, label) in enumerate(mics):
+            self.cmb_mic_dev.addItem(label, key)
+            if key == cur_mic:
+                sel_mic = i
+        self.cmb_mic_dev.setCurrentIndex(sel_mic)
+
+    def _on_audio_mode_changed(self):
+        am = self.cmb_rec_audio.currentData()
+        self.cmb_lb_dev.setEnabled(am in ("both", "loopback"))
+        self.cmb_mic_dev.setEnabled(am in ("both", "mic"))
+
+    def _draft_rec_cfg(self) -> dict:
+        d = dict(self.cfg)
+        d["record_dir"] = self.ed_rec_dir.text().strip()
+        d["record_name_mode"] = self.cmb_mode.currentData()
+        d["record_prefix"] = self.ed_prefix.text().strip() or "课堂录屏"
+        d["record_custom_pattern"] = self.ed_tpl.text().strip() or "{前缀}_{日期}_{时间}"
+        d["record_quality"] = self.cmb_qual.currentData()
+        d["record_fps"] = int(self.cmb_fps.currentData())
+        d["record_audio_mode"] = self.cmb_rec_audio.currentData()
+        d["loopback_device"] = self.cmb_lb_dev.currentData() or ""
+        d["mic_device"] = self.cmb_mic_dev.currentData() or ""
+        return d
+
+    def _update_preview(self):
+        try:
+            p = build_record_path(self._draft_rec_cfg(), ensure_dir=False)
+            self.lbl_preview.setText(str(p))
+        except Exception as e:
+            self.lbl_preview.setText(f"预览失败：{e}")
+
+    def _refresh_auto_label(self):
+        reg, desc = is_autostart_registered(TEACHER_TASK_NAME)
+        color = "#1D8F44" if reg else "#C96A00"
+        self.lbl_auto.setText(f"<b>教师端开机自动启动：</b><span style='color:{color};'>{desc}</span>")
+
+    def _enable_autostart(self):
+        target = Path(sys.executable) if getattr(sys, "frozen", False) else (get_app_root() / "dist" / "ClassCast教师端" / "ClassCast教师端.exe")
+        ok, desc = register_autostart_task(TEACHER_TASK_NAME, target, highest=True, interactive_elevate=True)
+        if ok:
+            QMessageBox.information(self, "设置成功", f"已开启教师端开机自动启动：\n{desc}")
+        else:
+            QMessageBox.warning(self, "设置失败", desc)
+        self._refresh_auto_label()
+
+    def _disable_autostart(self):
+        unregister_autostart_task(TEACHER_TASK_NAME, interactive_elevate=True)
+        self._refresh_auto_label()
+
+    def _do_elevate(self):
+        if relaunch_as_admin():
+            self.accept()
+            if self.on_elevate_quit:
+                self.on_elevate_quit()
+
+    def _save_and_accept(self):
+        draft = self._draft_rec_cfg()
+        rec_dir = get_default_record_dir(draft)
+        hw_dir = Path(self.ed_hw_dir.text().strip() or str(Path.home() / "Desktop" / "学生提交作业"))
+        try:
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            hw_dir.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            QMessageBox.warning(self, "目录无效", f"无法创建或访问目录：\n{e}")
+            return
+
+        new_ch = int(self.cmb_channel.currentData())
+        self.sync_students_to_new_channel = (new_ch != self.orig_channel and self.chk_sync_ch.isChecked())
+        self.new_homework_dir = hw_dir
+
+        self.cfg["channel"] = new_ch
+        self.cfg["multicast_ip"] = channel_to_multicast_ip(new_ch)
+        self.cfg["monitor_index"] = int(self.cmb_def_mon.currentData() or 0)
+        self.cfg["homework_dir"] = str(hw_dir)
+        self.cfg["unlock_password"] = self.ed_unlock_pwd.text().strip() or "admin"
+        self.cfg["record_dir"] = str(rec_dir)
+        self.cfg["record_name_mode"] = draft["record_name_mode"]
+        self.cfg["record_prefix"] = draft["record_prefix"]
+        self.cfg["record_custom_pattern"] = draft["record_custom_pattern"]
+        self.cfg["record_quality"] = draft["record_quality"]
+        self.cfg["record_fps"] = draft["record_fps"]
+        self.cfg["record_max_mb"] = int(self.spn_rec_max_mb.value())
+        self.cfg["record_audio_mode"] = draft["record_audio_mode"]
+        self.cfg["loopback_device"] = draft["loopback_device"]
+        self.cfg["mic_device"] = draft["mic_device"]
+        save_config(self.cfg)
+        self.accept()
+
+
+class PollDialog(QDialog):
+    """Custom classroom poll creator + real-time live voting results."""
+
+    def __init__(self, on_launch_poll, on_close_poll, total_students: int, alias_resolver, parent=None):
+        super().__init__(parent)
+        self.on_launch_poll = on_launch_poll
+        self.on_close_poll = on_close_poll
+        self.total_students = max(1, total_students)
+        self.alias_resolver = alias_resolver
+        self.active_poll_id: str | None = None
+        self.options_list: list[str] = []
+        self.votes: dict[str, tuple[str, list[int]]] = {}  # ip -> (display_name, [choice_indices])
+        self.option_edits: list[QLineEdit] = []
+        self.result_bars: list[tuple[QProgressBar, QLabel]] = []
+
+        self.setWindowTitle("课堂自定义投票")
+        self.resize(580, 560)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # Composer section
+        comp = QFrame()
+        comp.setObjectName("Card")
+        clay = QVBoxLayout(comp)
+        clay.setSpacing(8)
+
+        clay.addWidget(QLabel("<b>投票题目：</b>"))
+        self.ed_q = QLineEdit()
+        self.ed_q.setPlaceholderText("例如：大家当前案例的完成进度如何？")
+        clay.addWidget(self.ed_q)
+
+        mode_row = QHBoxLayout()
+        self.rb_single = QRadioButton("单选")
+        self.rb_single.setChecked(True)
+        self.rb_multi = QRadioButton("多选")
+        mode_row.addWidget(QLabel("投票类型："))
+        mode_row.addWidget(self.rb_single)
+        mode_row.addWidget(self.rb_multi)
+        mode_row.addStretch()
+        btn_add_opt = QPushButton("+ 添加选项")
+        btn_add_opt.clicked.connect(lambda: self._add_option_row(""))
+        btn_rm_opt = QPushButton("- 删除末尾")
+        btn_rm_opt.clicked.connect(self._remove_last_option)
+        mode_row.addWidget(btn_add_opt)
+        mode_row.addWidget(btn_rm_opt)
+        clay.addLayout(mode_row)
+
+        self.opt_box = QVBoxLayout()
+        self.opt_box.setSpacing(6)
+        clay.addLayout(self.opt_box)
+
+        for default_txt in ["已完成，跟得上", "正在做，还需要几分钟", "遇到问题，需要老师演示"]:
+            self._add_option_row(default_txt)
+
+        act_row = QHBoxLayout()
+        self.btn_start = QPushButton("向学生发起投票")
+        self.btn_start.setObjectName("PrimaryBtn")
+        self.btn_start.clicked.connect(self._start_poll)
+        self.btn_stop = QPushButton("结束当前投票")
+        self.btn_stop.setObjectName("DangerBtn")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self._stop_poll)
+        self.btn_copy = QPushButton("复制统计")
+        self.btn_copy.clicked.connect(self._copy_results)
+        act_row.addWidget(self.btn_start)
+        act_row.addWidget(self.btn_stop)
+        act_row.addWidget(self.btn_copy)
+        clay.addLayout(act_row)
+        root.addWidget(comp)
+
+        # Live results section
+        self.lbl_summary = QLabel("<b>实时投票统计：</b>尚未发起投票")
+        root.addWidget(self.lbl_summary)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: 1px solid #E5E5EA; border-radius: 10px; background: #FBFBFD; }")
+        self.res_host = QWidget()
+        self.res_lay = QVBoxLayout(self.res_host)
+        self.res_lay.setAlignment(Qt.AlignTop)
+        self.res_lay.setSpacing(8)
+        scroll.setWidget(self.res_host)
+        root.addWidget(scroll, 1)
+
+    def _add_option_row(self, text: str):
+        if len(self.option_edits) >= 8:
+            return
+        idx = len(self.option_edits) + 1
+        ed = QLineEdit(text)
+        ed.setPlaceholderText(f"选项 {chr(64 + idx)} 内容...")
+        self.option_edits.append(ed)
+        self.opt_box.addWidget(ed)
+
+    def _remove_last_option(self):
+        if len(self.option_edits) <= 2:
+            return
+        ed = self.option_edits.pop()
+        self.opt_box.removeWidget(ed)
+        ed.deleteLater()
+
+    def _start_poll(self):
+        q = self.ed_q.text().strip()
+        if not q:
+            QMessageBox.information(self, "提示", "请先输入投票题目。")
+            return
+        opts = [ed.text().strip() for ed in self.option_edits if ed.text().strip()]
+        if len(opts) < 2:
+            QMessageBox.information(self, "提示", "请至少填写 2 个有效选项。")
+            return
+        self.active_poll_id = uuid.uuid4().hex[:10]
+        self.options_list = opts
+        self.votes.clear()
+        self._rebuild_result_widgets()
+        self.btn_stop.setEnabled(True)
+        self.on_launch_poll(self.active_poll_id, q, opts, self.rb_multi.isChecked())
+        self._refresh_results()
+
+    def _stop_poll(self):
+        if self.active_poll_id:
+            self.on_close_poll(self.active_poll_id)
+            self.lbl_summary.setText(f"<b>投票已结束：</b>共 {len(self.votes)} 人参与")
+            self.btn_stop.setEnabled(False)
+
+    def _rebuild_result_widgets(self):
+        while self.res_lay.count():
+            item = self.res_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self.result_bars.clear()
+        for i, opt in enumerate(self.options_list):
+            lbl_opt = QLabel(f"<b>{chr(65 + i)}. {opt}</b>")
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setFormat("0 票 (0%)")
+            lbl_voters = QLabel("投票人：暂无")
+            lbl_voters.setWordWrap(True)
+            lbl_voters.setStyleSheet("color: #94a3b8; font-size: 12px;")
+            self.res_lay.addWidget(lbl_opt)
+            self.res_lay.addWidget(bar)
+            self.res_lay.addWidget(lbl_voters)
+            self.result_bars.append((bar, lbl_voters))
+
+    def record_vote(self, vote: dict):
+        if not self.active_poll_id or vote.get("poll_id") != self.active_poll_id:
+            return
+        ip = str(vote.get("ip", ""))
+        raw_name = str(vote.get("name", ip))
+        disp = self.alias_resolver(ip, raw_name)
+        choices = [int(c) for c in (vote.get("choices") or []) if 0 <= int(c) < len(self.options_list)]
+        if not choices:
+            return
+        self.votes[ip] = (disp, choices)
+        self._refresh_results()
+
+    def _refresh_results(self):
+        total_voted = len(self.votes)
+        self.lbl_summary.setText(f"<b>实时投票统计：</b>已投票 <span style='color:#4ade80;'>{total_voted}</span> / {self.total_students} 人")
+        for i, (bar, lbl_voters) in enumerate(self.result_bars):
+            voters = [name for _ip, (name, chs) in self.votes.items() if i in chs]
+            cnt = len(voters)
+            pct = int(round(cnt * 100.0 / max(1, total_voted))) if total_voted else 0
+            bar.setValue(pct)
+            bar.setFormat(f"{cnt} 票 ({pct}%)")
+            lbl_voters.setText("投票人：" + ("、".join(voters) if voters else "暂无"))
+
+    def _copy_results(self):
+        if not self.options_list:
+            return
+        lines = [f"【课堂投票统计】{self.ed_q.text().strip()}（共 {len(self.votes)} 人参与）"]
+        total_voted = len(self.votes)
+        for i, opt in enumerate(self.options_list):
+            voters = [name for _ip, (name, chs) in self.votes.items() if i in chs]
+            pct = int(round(len(voters) * 100.0 / max(1, total_voted))) if total_voted else 0
+            lines.append(f"{chr(65 + i)}. {opt}：{len(voters)} 票 ({pct}%) — {'、'.join(voters) if voters else '无'}")
+        QGuiApplication.clipboard().setText("\n".join(lines))
+        QMessageBox.information(self, "已复制", "投票统计结果已复制到剪贴板。")
+
+
+class SendMessageDialog(QDialog):
+    """Send an instant pop-up message to selected students or the entire class."""
+
+    def __init__(self, scope_text: str, parent=None):
+        super().__init__(parent)
+        self.message_text = ""
+        self.setWindowTitle(f"发送消息给【{scope_text}】")
+        self.resize(480, 300)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        root.addWidget(QLabel(f"发送对象：<b>{scope_text}</b>（将在学生桌面置顶弹窗提醒）"))
+
+        quick_row = QHBoxLayout()
+        for label, content in [
+            ("交作业提醒", "同学们请保存当前作品，准备提交本节课作业！"),
+            ("看大屏提醒", "请暂停操作，集中注意力看老师演示！"),
+            ("休息提醒", "大家先休息 10 分钟，注意保存工程文件。"),
+        ]:
+            b = QPushButton(label)
+            b.clicked.connect(lambda _=False, t=content: self.ed_msg.setPlainText(t))
+            quick_row.addWidget(b)
+        root.addLayout(quick_row)
+
+        self.ed_msg = QPlainTextEdit()
+        self.ed_msg.setPlaceholderText("输入要发给学生的通知或辅导消息...")
+        root.addWidget(self.ed_msg, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_send = QPushButton("立即发送")
+        b_send.setObjectName("PrimaryBtn")
+        b_send.clicked.connect(self._on_send)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_send)
+        root.addLayout(btns)
+
+    def _on_send(self):
+        txt = self.ed_msg.toPlainText().strip()
+        if not txt:
+            QMessageBox.information(self, "提示", "请输入要发送的消息内容。")
+            return
+        self.message_text = txt
+        self.accept()
+
+
+class OpenTargetDialog(QDialog):
+    """Help students open a website URL, local/LAN folder, or run a command."""
+
+    def __init__(self, scope_text: str, parent=None):
+        super().__init__(parent)
+        self.mode = "url"  # "url" | "folder" | "cmd"
+        self.value = ""
+        self.setWindowTitle(f"帮学生打开网页 / 文件夹 【{scope_text}】")
+        self.resize(540, 290)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        self.tabs = QTabWidget()
+
+        # Tab 1: URL
+        w_url = QWidget()
+        lu = QVBoxLayout(w_url)
+        lu.addWidget(QLabel("输入要帮学生用默认浏览器打开的网址："))
+        self.ed_url = QLineEdit()
+        self.ed_url.setPlaceholderText("例如：https://www.baidu.com 或 https://liblib.art")
+        lu.addWidget(self.ed_url)
+        lu.addStretch()
+        self.tabs.addTab(w_url, "打开网页")
+
+        # Tab 2: Folder / Shared Folder
+        w_dir = QWidget()
+        ld = QVBoxLayout(w_dir)
+        ld.addWidget(QLabel("输入要帮学生打开的本地文件夹路径或局域网共享目录："))
+        self.ed_dir = QLineEdit()
+        self.ed_dir.setPlaceholderText(r"例如：\\aijj\veydep 或 Desktop\教师分发文件 或 D:\素材")
+        ld.addWidget(self.ed_dir)
+
+        qrow = QHBoxLayout()
+        for lbl, val in [
+            ("桌面\\教师分发文件", r"Desktop\教师分发文件"),
+            ("桌面", "Desktop"),
+            ("教室共享 \\\\aijj\\veydep", r"\\aijj\veydep"),
+        ]:
+            b = QPushButton(lbl)
+            b.clicked.connect(lambda _=False, v=val: self.ed_dir.setText(v))
+            qrow.addWidget(b)
+        ld.addLayout(qrow)
+        ld.addStretch()
+        self.tabs.addTab(w_dir, "打开文件夹 / 共享")
+
+        # Tab 3: Command
+        w_cmd = QWidget()
+        lc = QVBoxLayout(w_cmd)
+        lc.addWidget(QLabel("输入要在学生机执行的 Windows 命令或程序路径："))
+        self.ed_cmd = QLineEdit()
+        self.ed_cmd.setPlaceholderText("例如：notepad.exe 或 calc.exe")
+        lc.addWidget(self.ed_cmd)
+        lc.addStretch()
+        self.tabs.addTab(w_cmd, "执行命令")
+
+        root.addWidget(self.tabs, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_go = QPushButton("立即为学生打开")
+        b_go.setObjectName("PrimaryBtn")
+        b_go.clicked.connect(self._on_go)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_go)
+        root.addLayout(btns)
+
+    def _on_go(self):
+        idx = self.tabs.currentIndex()
+        if idx == 0:
+            v = self.ed_url.text().strip()
+            if not v:
+                QMessageBox.information(self, "提示", "请输入网址。")
+                return
+            if not v.startswith(("http://", "https://")):
+                v = "https://" + v
+            self.mode = "url"
+            self.value = v
+        elif idx == 1:
+            v = self.ed_dir.text().strip()
+            if not v:
+                QMessageBox.information(self, "提示", "请输入文件夹路径或共享路径。")
+                return
+            self.mode = "folder"
+            self.value = v
+        else:
+            v = self.ed_cmd.text().strip()
+            if not v:
+                QMessageBox.information(self, "提示", "请输入命令。")
+                return
+            self.mode = "cmd"
+            self.value = v
+        self.accept()
+
+
+class PowerControlDialog(QDialog):
+    """Classroom power actions: immediate/10s shutdown, immediate/10s reboot, abort, and Wake-on-LAN."""
+
+    def __init__(self, scope_text: str, allow_wol: bool = True, parent=None):
+        super().__init__(parent)
+        self.chosen_action: str = ""
+        self.setWindowTitle(f"电源控制 - {scope_text}")
+        self.resize(440, 310 if allow_wol else 260)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        lbl = QLabel(f"目标范围：<b>{scope_text}</b><br>请选择要执行的电源操作（立即执行将强制关闭未保存程序）：")
+        lbl.setWordWrap(True)
+        root.addWidget(lbl)
+
+        row_now = QHBoxLayout()
+        btn_shut_now = QPushButton("立即关机")
+        btn_shut_now.setObjectName("DangerBtn")
+        btn_shut_now.clicked.connect(lambda: self._pick("shutdown_now"))
+        btn_reb_now = QPushButton("立即重启")
+        btn_reb_now.setObjectName("DangerBtn")
+        btn_reb_now.clicked.connect(lambda: self._pick("reboot_now"))
+        row_now.addWidget(btn_shut_now)
+        row_now.addWidget(btn_reb_now)
+        root.addLayout(row_now)
+
+        row_10s = QHBoxLayout()
+        btn_shut_10 = QPushButton("10秒倒计时关机")
+        btn_shut_10.clicked.connect(lambda: self._pick("shutdown"))
+        btn_reb_10 = QPushButton("10秒倒计时重启")
+        btn_reb_10.clicked.connect(lambda: self._pick("reboot"))
+        row_10s.addWidget(btn_shut_10)
+        row_10s.addWidget(btn_reb_10)
+        root.addLayout(row_10s)
+
+        btn_abort = QPushButton("取消倒计时关机 / 重启")
+        btn_abort.clicked.connect(lambda: self._pick("abort"))
+        root.addWidget(btn_abort)
+
+        if allow_wol:
+            btn_wol = QPushButton("远程开机 (网络唤醒 WOL)...")
+            btn_wol.setObjectName("PrimaryBtn")
+            btn_wol.clicked.connect(lambda: self._pick("open_wol"))
+            root.addWidget(btn_wol)
+
+        root.addStretch()
+        row_close = QHBoxLayout()
+        row_close.addStretch()
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(self.reject)
+        row_close.addWidget(btn_close)
+        root.addLayout(row_close)
+
+    def _pick(self, act: str):
+        self.chosen_action = act
+        self.accept()
+
+
+class WakeOnLanDialog(QDialog):
+    """Manage remembered student MAC addresses and wake powered-off PCs via Wake-on-LAN."""
+
+    def __init__(self, cfg: dict, online_ips: set[str], alias_resolver, on_log, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.online_ips = online_ips
+        self.alias_resolver = alias_resolver
+        self.on_log = on_log
+
+        self.setWindowTitle("远程开机 (网络唤醒 WOL)")
+        self.resize(620, 460)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        info = QLabel(
+            "学生机只要上线过一次，教师端就会自动记住其网卡 MAC 地址。"
+            "勾选离线机器或点击「一键唤醒全部离线学生机」即可通过局域网魔术包远程开机。"
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        root.addWidget(info)
+
+        self.lst = QListWidget()
+        root.addWidget(self.lst, 1)
+
+        row_act = QHBoxLayout()
+        btn_wake_off = QPushButton("一键唤醒全部离线学生机")
+        btn_wake_off.setObjectName("PrimaryBtn")
+        btn_wake_off.clicked.connect(self._wake_all_offline)
+
+        btn_wake_sel = QPushButton("唤醒勾选的机器")
+        btn_wake_sel.clicked.connect(self._wake_checked)
+
+        btn_add = QPushButton("手动添加 MAC")
+        btn_add.clicked.connect(self._add_manual)
+
+        btn_del = QPushButton("删除选中记录")
+        btn_del.clicked.connect(self._remove_selected)
+
+        row_act.addWidget(btn_wake_off)
+        row_act.addWidget(btn_wake_sel)
+        row_act.addWidget(btn_add)
+        row_act.addWidget(btn_del)
+        root.addLayout(row_act)
+
+        tip = QLabel(
+            "提示：远程开机依赖学生机主板 BIOS 及网卡已开启 Wake-on-LAN (WOL) 功能且网线已接通电源；"
+            "发送魔术包后学生机通常在 3~15 秒内启动并自动上线。"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color: #64748b; font-size: 11px;")
+        root.addWidget(tip)
+
+        row_close = QHBoxLayout()
+        row_close.addStretch()
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(self.accept)
+        row_close.addWidget(btn_close)
+        root.addLayout(row_close)
+
+        self._reload_list()
+
+    def _reload_list(self):
+        self.lst.clear()
+        known = self.cfg.get("known_students") or {}
+        entries = []
+        for mac, rec in known.items():
+            ip = str(rec.get("ip", ""))
+            raw = str(rec.get("name", ip or mac))
+            disp = self.alias_resolver(ip, raw)
+            is_on = ip in self.online_ips
+            entries.append((0 if not is_on else 1, disp, ip, mac, is_on))
+        entries.sort()
+
+        if not entries:
+            it = QListWidgetItem("暂无已记录的学生机 MAC 地址（学生上线后会自动记录，或点击「手动添加 MAC」）")
+            it.setFlags(Qt.NoItemFlags)
+            self.lst.addItem(it)
+            return
+
+        for _ord, disp, ip, mac, is_on in entries:
+            tag = "[在线]" if is_on else "[离线]"
+            ip_str = ip if ip else "未知IP"
+            item = QListWidgetItem(f"{tag}  {disp}  |  {ip_str}  |  MAC: {mac}")
+            item.setData(Qt.UserRole, (mac, disp, ip, is_on))
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked if is_on else Qt.Checked)
+            self.lst.addItem(item)
+
+    def _send_wol_batch(self, targets: list[tuple[str, str, str]]):
+        if not targets:
+            QMessageBox.information(self, "提示", "没有需要唤醒的机器。")
+            return
+        teacher_ip = self.cfg.get("teacher_ip", "")
+        ok_names = []
+        for mac, disp, ip in targets:
+            extra = []
+            if ip and ip.count(".") == 3:
+                ps = ip.split(".")
+                extra.append(f"{ps[0]}.{ps[1]}.{ps[2]}.255")
+            if send_wol_magic_packet(mac, local_ip=teacher_ip, extra_broadcasts=extra):
+                ok_names.append(f"{disp}({mac})")
+        if self.on_log and ok_names:
+            self.on_log(f"已发送网络唤醒魔术包 (WOL) -> 共 {len(ok_names)} 台：{', '.join(ok_names[:5])}{' 等' if len(ok_names) > 5 else ''}")
+        QMessageBox.information(self, "已发送开机指令", f"已向 {len(ok_names)} 台机器发送 Wake-on-LAN 网络唤醒魔术包。\n学生机将在数秒内启动并自动上线。")
+
+    def _wake_all_offline(self):
+        targets = []
+        for i in range(self.lst.count()):
+            data = self.lst.item(i).data(Qt.UserRole)
+            if data and not data[3]:
+                targets.append((data[0], data[1], data[2]))
+        self._send_wol_batch(targets)
+
+    def _wake_checked(self):
+        targets = []
+        for i in range(self.lst.count()):
+            it = self.lst.item(i)
+            data = it.data(Qt.UserRole)
+            if data and it.checkState() == Qt.Checked:
+                targets.append((data[0], data[1], data[2]))
+        self._send_wol_batch(targets)
+
+    def _add_manual(self):
+        mac_raw, ok = QInputDialog.getText(self, "手动添加学生机 MAC", "输入学生机网卡 MAC 地址（例如 AA:BB:CC:DD:EE:FF 或 AA-BB-CC-DD-EE-FF）：")
+        if not ok or not mac_raw.strip():
+            return
+        mac = normalize_mac(mac_raw.strip())
+        if not mac:
+            QMessageBox.warning(self, "格式错误", "MAC 地址格式无效，请输入 12 位十六进制地址。")
+            return
+        name, ok2 = QInputDialog.getText(self, "备注名称", "输入该机器的备注姓名/机位名：", text=mac)
+        if not ok2:
+            return
+        known = self.cfg.setdefault("known_students", {})
+        known[mac] = {"mac": mac, "ip": "", "name": name.strip() or mac}
+        save_config(self.cfg)
+        self._reload_list()
+
+    def _remove_selected(self):
+        it = self.lst.currentItem()
+        if not it:
+            return
+        data = it.data(Qt.UserRole)
+        if not data:
+            return
+        mac = data[0]
+        known = self.cfg.get("known_students") or {}
+        if mac in known:
+            known.pop(mac, None)
+            save_config(self.cfg)
+            self._reload_list()
+
+
+def format_bytes(n: int) -> str:
+    val = float(max(0, int(n)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit in ("GB", "TB") else (f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B")
+        val /= 1024.0
+    return f"{n} B"
+
+
+class DistributeSelectDialog(QDialog):
+    """Select single/multiple files (including multi-GB large files) and/or entire folders to distribute."""
+
+    def __init__(self, scope_text: str, parent=None):
+        super().__init__(parent)
+        self.sources: list[Path] = []
+        self.file_entries: list[tuple[str, Path]] = []
+        self.empty_dirs: list[str] = []
+        self.transfer_title: str = ""
+        self.total_bytes: int = 0
+
+        self.setWindowTitle(f"分发文件 / 文件夹 - {scope_text}")
+        self.resize(580, 420)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        root.addWidget(QLabel(f"发送对象：<b>{scope_text}</b>（支持大文件与整个文件夹，流式高速传输并实时显示双方进度）"))
+
+        self.lst = QListWidget()
+        root.addWidget(self.lst, 1)
+
+        row_add = QHBoxLayout()
+        btn_files = QPushButton("添加文件 (支持大文件)...")
+        btn_files.clicked.connect(self._add_files)
+        btn_folder = QPushButton("添加整个文件夹...")
+        btn_folder.clicked.connect(self._add_folder)
+        btn_rm = QPushButton("移除选中")
+        btn_rm.clicked.connect(self._remove_selected)
+        btn_clr = QPushButton("清空")
+        btn_clr.clicked.connect(self._clear_all)
+        row_add.addWidget(btn_files)
+        row_add.addWidget(btn_folder)
+        row_add.addWidget(btn_rm)
+        row_add.addWidget(btn_clr)
+        root.addLayout(row_add)
+
+        self.lbl_summary = QLabel("已选：0 项")
+        self.lbl_summary.setStyleSheet("color: #007AFF; font-weight: 600;")
+        root.addWidget(self.lbl_summary)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_go = QPushButton("开始分发")
+        b_go.setObjectName("PrimaryBtn")
+        b_go.clicked.connect(self._on_start)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_go)
+        root.addLayout(btns)
+
+    def _add_files(self):
+        fs, _ = QFileDialog.getOpenFileNames(self, "选择要分发的文件（支持多选与大文件）")
+        for f in fs:
+            p = Path(f)
+            if p not in self.sources and p.exists():
+                self.sources.append(p)
+        self._refresh_list()
+
+    def _add_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "选择要分发的整个文件夹")
+        if d:
+            p = Path(d)
+            if p not in self.sources and p.exists():
+                self.sources.append(p)
+            self._refresh_list()
+
+    def _remove_selected(self):
+        row = self.lst.currentRow()
+        if 0 <= row < len(self.sources):
+            self.sources.pop(row)
+            self._refresh_list()
+
+    def _clear_all(self):
+        self.sources.clear()
+        self._refresh_list()
+
+    def _scan_source(self, src: Path) -> tuple[list[tuple[str, Path]], list[str], int]:
+        entries: list[tuple[str, Path]] = []
+        empties: list[str] = []
+        total = 0
+        if src.is_file():
+            sz = src.stat().st_size
+            entries.append((src.name, src))
+            total = sz
+        elif src.is_dir():
+            base_name = src.name
+            for dirpath, dirnames, filenames in os.walk(src):
+                dp = Path(dirpath)
+                rel_dir = dp.relative_to(src).as_posix()
+                prefix = base_name if rel_dir == "." else f"{base_name}/{rel_dir}"
+                if not filenames and not dirnames:
+                    empties.append(prefix)
+                for fn in filenames:
+                    fp = dp / fn
+                    try:
+                        sz = fp.stat().st_size
+                    except Exception:
+                        sz = 0
+                    entries.append((f"{prefix}/{fn}", fp))
+                    total += sz
+            if not entries and not empties:
+                empties.append(base_name)
+        return entries, empties, total
+
+    def _refresh_list(self):
+        self.lst.clear()
+        total_files = 0
+        total_bytes = 0
+        for src in self.sources:
+            if src.is_file():
+                sz = src.stat().st_size
+                total_files += 1
+                total_bytes += sz
+                self.lst.addItem(f"[文件]  {src.name}  ({format_bytes(sz)})")
+            elif src.is_dir():
+                entries, _emp, sz = self._scan_source(src)
+                total_files += len(entries)
+                total_bytes += sz
+                self.lst.addItem(f"[文件夹]  {src.name}  ({len(entries)} 个文件, {format_bytes(sz)})")
+        self.lbl_summary.setText(f"总计：{total_files} 个文件，总大小 {format_bytes(total_bytes)}")
+
+    def _on_start(self):
+        if not self.sources:
+            QMessageBox.information(self, "提示", "请先添加至少一个文件或文件夹。")
+            return
+        all_entries: list[tuple[str, Path]] = []
+        all_empties: list[str] = []
+        total = 0
+        for src in self.sources:
+            ents, emps, sz = self._scan_source(src)
+            all_entries.extend(ents)
+            all_empties.extend(emps)
+            total += sz
+        if not all_entries and not all_empties:
+            QMessageBox.information(self, "提示", "所选目录为空，没有可分发的内容。")
+            return
+        self.file_entries = all_entries
+        self.empty_dirs = all_empties
+        self.total_bytes = total
+        if len(self.sources) == 1:
+            self.transfer_title = self.sources[0].name
+        else:
+            self.transfer_title = f"{self.sources[0].name} 等 {len(self.sources)} 项"
+        self.accept()
+
+
+class FileTransferProgressDialog(QDialog):
+    """Non-modal Teacher-side real-time progress monitor for file & folder distribution."""
+
+    def __init__(
+        self,
+        tid: str,
+        title: str,
+        total_files: int,
+        total_bytes: int,
+        expected_students: list[tuple[str, str]],
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.tid = tid
+        self.title = title
+        self.total_files = total_files
+        self.total_bytes = total_bytes
+        self._rows: dict[str, tuple[QLabel, QLabel, QProgressBar]] = {}
+        self._done_ips: set[str] = set()
+        self._err_ips: set[str] = set()
+
+        self.setWindowTitle(f"文件分发实时进度 - {title}")
+        self.resize(640, 480)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        self.lbl_head = QLabel(
+            f"<b>分发内容：</b>{title}（共 {total_files} 个文件，总大小 {format_bytes(total_bytes)}）"
+        )
+        self.lbl_head.setWordWrap(True)
+        root.addWidget(self.lbl_head)
+
+        self.lbl_overall = QLabel(f"总体进度：0 / {len(expected_students)} 台学生已完成")
+        self.lbl_overall.setStyleSheet("color: #007AFF; font-weight: 600;")
+        root.addWidget(self.lbl_overall)
+
+        self.overall_bar = QProgressBar()
+        self.overall_bar.setRange(0, 100)
+        self.overall_bar.setValue(0)
+        self.overall_bar.setFormat("等待学生接收...")
+        root.addWidget(self.overall_bar)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: 1px solid #E5E5EA; border-radius: 10px; background: #FBFBFD; }")
+        self.host = QWidget()
+        self.rows_lay = QVBoxLayout(self.host)
+        self.rows_lay.setAlignment(Qt.AlignTop)
+        self.rows_lay.setSpacing(8)
+        self.rows_lay.setContentsMargins(10, 10, 10, 10)
+        scroll.setWidget(self.host)
+        root.addWidget(scroll, 1)
+
+        for ip, disp in expected_students:
+            self._ensure_row(ip, disp)
+
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_close = QPushButton("关闭窗口（后台继续传输）")
+        btn_close.clicked.connect(self.close)
+        btns.addWidget(btn_close)
+        root.addLayout(btns)
+
+    def _ensure_row(self, ip: str, disp: str):
+        if ip in self._rows:
+            return self._rows[ip]
+        card = QFrame()
+        card.setObjectName("Card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(10, 8, 10, 8)
+        cl.setSpacing(4)
+
+        top = QHBoxLayout()
+        lbl_name = QLabel(f"<b>{disp}</b> ({ip})")
+        lbl_stat = QLabel("等待学生开始接收...")
+        lbl_stat.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        top.addWidget(lbl_name)
+        top.addStretch()
+        top.addWidget(lbl_stat)
+        cl.addLayout(top)
+
+        bar = QProgressBar()
+        bar.setRange(0, 100)
+        bar.setValue(0)
+        bar.setFormat("0%")
+        cl.addWidget(bar)
+
+        self.rows_lay.addWidget(card)
+        self._rows[ip] = (lbl_name, lbl_stat, bar)
+        return self._rows[ip]
+
+    def update_student_progress(self, prog: dict, disp_name: str):
+        if prog.get("tid") != self.tid:
+            return
+        ip = str(prog.get("ip", ""))
+        if not ip:
+            return
+        lbl_name, lbl_stat, bar = self._ensure_row(ip, disp_name)
+        lbl_name.setText(f"<b>{disp_name}</b> ({ip})")
+
+        done_b = int(prog.get("done_bytes", 0))
+        tot_b = max(1, int(prog.get("total_bytes", self.total_bytes or 1)))
+        done_f = int(prog.get("done_files", 0))
+        tot_f = max(1, int(prog.get("total_files", self.total_files or 1)))
+        spd = float(prog.get("speed_mbps", 0.0))
+        status = str(prog.get("status", "downloading"))
+        err = str(prog.get("error", ""))
+
+        pct = 100 if status == "done" else min(99, int(done_b * 100 / tot_b))
+        bar.setValue(pct)
+
+        if status == "done":
+            self._done_ips.add(ip)
+            self._err_ips.discard(ip)
+            bar.setFormat("100% - 已完成")
+            lbl_stat.setText(f"已完成 | {format_bytes(done_b)} | {done_f}/{tot_f} 文件")
+            lbl_stat.setStyleSheet("color: #1D8F44; font-size: 12px; font-weight: 600;")
+        elif status == "error":
+            self._err_ips.add(ip)
+            bar.setFormat("传输失败")
+            lbl_stat.setText(f"失败：{err}")
+            lbl_stat.setStyleSheet("color: #FF3B30; font-size: 12px; font-weight: 600;")
+        else:
+            bar.setFormat(f"{pct}%")
+            lbl_stat.setText(
+                f"{format_bytes(done_b)} / {format_bytes(tot_b)} | {spd:.1f} MB/s | {done_f}/{tot_f} 文件"
+            )
+            lbl_stat.setStyleSheet("color: #007AFF; font-size: 12px;")
+
+        total_stu = max(1, len(self._rows))
+        done_cnt = len(self._done_ips)
+        err_cnt = len(self._err_ips)
+        overall_pct = int(round(sum(r[2].value() for r in self._rows.values()) / total_stu))
+        self.overall_bar.setValue(overall_pct)
+        err_part = f"（失败 {err_cnt} 台）" if err_cnt else ""
+        self.lbl_overall.setText(f"总体进度：{done_cnt} / {total_stu} 台学生已完成{err_part}")
+        self.overall_bar.setFormat(f"总体 {overall_pct}% ({done_cnt}/{total_stu} 台完成)")

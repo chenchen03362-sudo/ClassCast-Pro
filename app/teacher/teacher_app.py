@@ -1,0 +1,1978 @@
+import ctypes
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+# Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP requests
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+
+# Allow running both directly and via PyInstaller
+APP_DIR = Path(__file__).resolve().parent.parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from PySide6.QtCore import Qt, QTimer, Signal, QObject
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QImage, QPixmap
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QGridLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from common.protocol import (
+    APP_VERSION,
+    MulticastControlSender,
+    channel_to_multicast_ip,
+    detect_lan_ip,
+    load_config,
+    normalize_mac,
+    resolve_mac_via_arp,
+    save_config,
+    send_wol_magic_packet,
+)
+from common.win_integration import get_app_icon_path
+from teacher.apple_theme import APPLE_MAIN_STYLE, APPLE_MENU_STYLE
+from teacher.dialogs import (
+    DistributeSelectDialog,
+    FileTransferProgressDialog,
+    OpenTargetDialog,
+    PollDialog,
+    PowerControlDialog,
+    SendMessageDialog,
+    UnifiedSettingsDialog,
+    WakeOnLanDialog,
+    format_bytes,
+)
+from teacher.http_server import TeacherHttpServer
+from teacher.media_engine import (
+    MediaEngine,
+    RECORD_QUALITY_PRESETS,
+    get_default_record_dir,
+)
+from teacher.remote_viewer import RemoteControlDialog
+
+
+class _UiSignals(QObject):
+    student_updated = Signal(dict)
+    file_uploaded = Signal(str, str)
+    poll_vote_received = Signal(dict)
+    transfer_progress_received = Signal(dict)
+    media_stats = Signal(dict)
+    media_stopped = Signal(str)
+    rec_stats = Signal(dict)
+    rec_stopped = Signal(str)
+    rec_rotated = Signal(str, str, int)
+
+
+class StudentCard(QFrame):
+    clicked = Signal(str)
+    double_clicked = Signal(str)
+    right_clicked = Signal(str, object)
+
+    def __init__(self, ip: str, name: str, online: bool = True, mac: str = ""):
+        super().__init__()
+        self.ip = ip
+        self.raw_name = name
+        self.student_name = name
+        self.online = online
+        self.mac = mac
+        self.selected = False
+        self.hand_raised = False
+        self.hand_msg = ""
+        self.setFixedSize(242, 190)
+        self.setCursor(Qt.PointingHandCursor)
+
+        # Soft macOS ambient card shadow
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(18)
+        shadow.setOffset(0, 3)
+        shadow.setColor(QColor(0, 0, 0, 18))
+        self.setGraphicsEffect(shadow)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 10, 10, 9)
+        lay.setSpacing(6)
+
+        self.thumb = QLabel("等待画面...")
+        self.thumb.setFixedSize(222, 125)
+        self.thumb.setAlignment(Qt.AlignCenter)
+        self.thumb.setStyleSheet(
+            "background: #1C1C1E; color: #8E8E93; border-radius: 8px; font-size: 12px;"
+        )
+        lay.addWidget(self.thumb)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(2, 0, 2, 0)
+        title_row.setSpacing(6)
+
+        self.status_dot = QFrame()
+        self.status_dot.setFixedSize(8, 8)
+        self.status_dot.setStyleSheet("background: #34C759; border-radius: 4px; border: none;")
+        title_row.addWidget(self.status_dot)
+
+        self.title_lbl = QLabel(f"{name}")
+        self.title_lbl.setStyleSheet("font-weight: 600; color: #1D1D1F; font-size: 13px; background: transparent;")
+        title_row.addWidget(self.title_lbl, 1)
+
+        self.badge_lbl = QLabel("")
+        self.badge_lbl.setVisible(False)
+        title_row.addWidget(self.badge_lbl)
+        lay.addLayout(title_row)
+
+        self.sub_lbl = QLabel(f"{ip} · 在线")
+        self.sub_lbl.setStyleSheet("color: #86868B; font-size: 11px; padding-left: 2px; background: transparent;")
+        lay.addWidget(self.sub_lbl)
+
+        if not online:
+            self.set_offline()
+        else:
+            self._refresh_style()
+
+    def set_selected(self, sel: bool):
+        self.selected = sel
+        self._refresh_style()
+
+    def _refresh_style(self):
+        if not self.online:
+            if self.selected:
+                self.setStyleSheet(
+                    "StudentCard { background: #EAF3FF; border: 2px solid #007AFF; border-radius: 12px; }"
+                )
+            else:
+                self.setStyleSheet(
+                    "StudentCard { background: #F2F2F7; border: 1px dashed #D1D1D6; border-radius: 12px; }"
+                    "StudentCard:hover { background: #FFFFFF; border: 1px solid #AEAEB2; }"
+                )
+            return
+        if self.hand_raised and self.selected:
+            self.setStyleSheet(
+                "StudentCard { background: #FFF8EB; border: 2px solid #FF9500; border-radius: 12px; }"
+            )
+        elif self.hand_raised:
+            self.setStyleSheet(
+                "StudentCard { background: #FFFBF2; border: 2px solid #FF9500; border-radius: 12px; }"
+                "StudentCard:hover { border: 2px solid #E08200; }"
+            )
+        elif self.selected:
+            self.setStyleSheet(
+                "StudentCard { background: #F0F7FF; border: 2px solid #007AFF; border-radius: 12px; }"
+            )
+        else:
+            self.setStyleSheet(
+                "StudentCard { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; }"
+                "StudentCard:hover { border: 1px solid #007AFF; }"
+            )
+
+    def set_offline(self, display_name: str | None = None):
+        if display_name:
+            self.student_name = display_name
+        self.online = False
+        self.hand_raised = False
+        self.hand_msg = ""
+        self.thumb.setPixmap(QPixmap())
+        self.thumb.setText("已关机 / 离线\n双击或右键远程开机")
+        self.thumb.setStyleSheet(
+            "background: #E5E5EA; color: #8E8E93; border-radius: 8px; font-size: 12px;"
+        )
+        self.status_dot.setStyleSheet("background: #AEAEB2; border-radius: 4px; border: none;")
+        self.title_lbl.setText(self.student_name)
+        self.title_lbl.setStyleSheet("font-weight: 600; color: #6E6E73; font-size: 13px; background: transparent;")
+        self.badge_lbl.setText("离线")
+        self.badge_lbl.setStyleSheet(
+            "background: #E5E5EA; color: #6E6E73; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+        )
+        self.badge_lbl.setVisible(True)
+        ip_disp = self.ip if not self.ip.startswith("MAC:") else "未分配IP"
+        mac_disp = self.mac or "未记录MAC"
+        self.sub_lbl.setText(f"{ip_disp} · {mac_disp}")
+        self.sub_lbl.setStyleSheet("color: #8E8E93; font-size: 11px; padding-left: 2px; background: transparent;")
+        alias_tip = f" [原机名: {self.raw_name}]" if self.student_name != self.raw_name else ""
+        self.setToolTip(
+            f"[离线/已关机] {self.student_name}{alias_tip}\n"
+            f"上次 IP: {ip_disp} | MAC: {mac_disp}\n"
+            f"双击或右键可发送 Wake-on-LAN 网络唤醒远程开机。"
+        )
+        self._refresh_style()
+
+    def update_info(self, info: dict, display_name: str | None = None):
+        was_offline = not self.online
+        self.online = True
+        self.raw_name = info.get("name", self.raw_name)
+        self.student_name = display_name if display_name else self.raw_name
+        if info.get("mac"):
+            self.mac = normalize_mac(str(info.get("mac"))) or self.mac
+        state = info.get("state", "在线")
+        ver = info.get("ver", "")
+        adm = bool(info.get("admin", False))
+        prev_hand = self.hand_raised
+        self.hand_raised = bool(info.get("hand_raised", False))
+        self.hand_msg = str(info.get("hand_msg", "") or "").strip()
+
+        self.title_lbl.setText(self.student_name)
+        self.title_lbl.setStyleSheet("font-weight: 600; color: #1D1D1F; font-size: 13px; background: transparent;")
+
+        if self.hand_raised:
+            self.status_dot.setStyleSheet("background: #FF9500; border-radius: 4px; border: none;")
+            self.badge_lbl.setText("举手")
+            self.badge_lbl.setStyleSheet(
+                "background: #FFF0D6; color: #C96A00; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            )
+            self.badge_lbl.setVisible(True)
+        else:
+            self.status_dot.setStyleSheet("background: #34C759; border-radius: 4px; border: none;")
+            if adm:
+                self.badge_lbl.setText("高权")
+                self.badge_lbl.setStyleSheet(
+                    "background: #EAF3FF; color: #007AFF; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+                )
+                self.badge_lbl.setVisible(True)
+            else:
+                self.badge_lbl.setVisible(False)
+
+        ver_tag = f" · {ver}" if ver else ""
+        priv_tip = "管理员高权限" if adm else "标准权限"
+        alias_tip = f" [原机名: {self.raw_name}]" if self.student_name != self.raw_name else ""
+
+        if self.hand_raised:
+            msg_short = (self.hand_msg[:18] + "…") if len(self.hand_msg) > 18 else (self.hand_msg or "请求老师帮助")
+            self.sub_lbl.setText(f"举手: {msg_short}")
+            self.sub_lbl.setStyleSheet("color: #C96A00; font-weight: 600; font-size: 11px; padding-left: 2px; background: transparent;")
+            self.setToolTip(
+                f"[举手] {self.student_name}{alias_tip} ({self.ip}) 正在举手提问！\n"
+                f"留言：{self.hand_msg or '无'}\n双击可立即远程协助，右键可应答放下举手。"
+            )
+        elif ver and ver != APP_VERSION:
+            self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
+            self.sub_lbl.setStyleSheet("color: #C96A00; font-size: 11px; padding-left: 2px; background: transparent;")
+            self.setToolTip(f"{self.student_name}{alias_tip} ({self.ip}) 当前版本 {ver} ({priv_tip})，可点击「更新学生端」升级至 {APP_VERSION}")
+        else:
+            self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
+            self.sub_lbl.setStyleSheet("color: #86868B; font-size: 11px; padding-left: 2px; background: transparent;")
+            self.setToolTip(f"{self.student_name}{alias_tip} ({self.ip}) {ver or ''} · {priv_tip} — 双击远程控制 / 右键重命名或更多操作")
+
+        if prev_hand != self.hand_raised or was_offline:
+            self._refresh_style()
+        if was_offline and not info.get("thumb_bytes"):
+            self.thumb.setText("已上线，等待画面...")
+            self.thumb.setStyleSheet(
+                "background: #1C1C1E; color: #8E8E93; border-radius: 8px; font-size: 12px;"
+            )
+
+        tb = info.get("thumb_bytes")
+        if tb:
+            img = QImage.fromData(tb, "JPG")
+            if not img.isNull():
+                self.thumb.setStyleSheet("background: #1C1C1E; border-radius: 8px;")
+                pm = QPixmap.fromImage(img).scaled(
+                    self.thumb.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+                )
+                self.thumb.setPixmap(pm)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.ip)
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.ip)
+        super().mouseDoubleClickEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.right_clicked.emit(self.ip, event.globalPos())
+
+
+class TeacherMainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.cfg = load_config()
+        # Validate configured teacher_ip against actual active local NIC IPv4 addresses
+        local_ips: set[str] = set()
+        try:
+            _, _, host_ips = socket.gethostbyname_ex(socket.gethostname())
+            local_ips.update(host_ips)
+        except Exception:
+            pass
+        detected = detect_lan_ip()
+        if detected and detected != "127.0.0.1":
+            local_ips.add(detected)
+        cur_tip = (self.cfg.get("teacher_ip") or "").strip()
+        if not cur_tip or (local_ips and cur_tip not in local_ips):
+            self.cfg["teacher_ip"] = detected
+            save_config(self.cfg)
+
+        self.channel = max(1, min(32, int(self.cfg.get("channel", 1))))
+        self.cfg["channel"] = self.channel
+        self.cfg["multicast_ip"] = channel_to_multicast_ip(self.channel)
+        if not isinstance(self.cfg.get("student_aliases"), dict):
+            self.cfg["student_aliases"] = {}
+        if not isinstance(self.cfg.get("known_students"), dict):
+            self.cfg["known_students"] = {}
+        # Remove Teacher PC's own IP from known_students if it was ever recorded accidentally
+        my_tip = self.cfg.get("teacher_ip", "")
+        if my_tip:
+            stale_self = [m for m, r in self.cfg["known_students"].items() if r.get("ip") == my_tip]
+            if stale_self:
+                for m in stale_self:
+                    self.cfg["known_students"].pop(m, None)
+                save_config(self.cfg)
+        self._mac_resolved_ips: set[str] = set()
+
+        self.setWindowTitle(f"ClassCast Pro 教师端 {APP_VERSION} [频道 {self.channel}] - 60FPS 高清教室系统")
+        self.resize(1380, 840)
+        self._apply_theme()
+
+        self.sig = _UiSignals()
+        self.sig.student_updated.connect(self._on_student_updated)
+        self.sig.file_uploaded.connect(self._on_file_uploaded)
+        self.sig.poll_vote_received.connect(self._on_poll_vote)
+        self.sig.transfer_progress_received.connect(self._on_transfer_progress)
+        self.sig.media_stats.connect(self._on_media_stats)
+        self.sig.media_stopped.connect(self._on_media_stopped)
+        self.sig.rec_stats.connect(self._on_rec_stats)
+        self.sig.rec_stopped.connect(self._on_rec_stopped)
+        self.sig.rec_rotated.connect(self._on_rec_rotated)
+
+        self._last_cast_stat: dict = {}
+        self._last_rec_stat: dict = {}
+        self._auto_started_rec: bool = False
+
+        self.cards: dict[str, StudentCard] = {}
+        self.selected_ips: set[str] = set()
+        self._raised_hands: set[str] = set()
+        self._open_remote_dialogs: dict[str, RemoteControlDialog] = {}
+        self._poll_dlg: PollDialog | None = None
+        self._transfer_dlgs: dict[str, FileTransferProgressDialog] = {}
+        self._active_cast_targets: list[str] | None = None
+        self._active_lock_targets: list[str] | None = None
+        self._demo_student_ip: str | None = None
+        self._resync_ts: dict[str, float] = {}
+        self._quitting = False
+
+        hw_dir_str = self.cfg.get("homework_dir", "").strip()
+        self.homework_dir = Path(hw_dir_str) if hw_dir_str else (Path.home() / "Desktop" / "学生提交作业")
+        self.homework_dir.mkdir(parents=True, exist_ok=True)
+
+        self.http_srv = TeacherHttpServer(
+            port=int(self.cfg["http_port"]),
+            on_student_update=lambda info: self.sig.student_updated.emit(info),
+            on_file_uploaded=lambda stu, path: self.sig.file_uploaded.emit(stu, str(path)),
+            on_poll_vote=lambda v: self.sig.poll_vote_received.emit(v),
+            on_transfer_progress=lambda p: self.sig.transfer_progress_received.emit(p),
+            upload_dir=self.homework_dir,
+            channel=self.channel,
+            teacher_ip=self.cfg["teacher_ip"],
+        )
+        self.http_srv.start()
+
+        self.ctrl_sender = MulticastControlSender(
+            self.cfg["multicast_ip"],
+            int(self.cfg["ctrl_port"]),
+            self.cfg["teacher_ip"],
+            int(self.cfg["ttl"]),
+            on_send=self.http_srv.enqueue_command,
+            channel=self.channel,
+        )
+
+        self.media = MediaEngine(
+            on_stats=lambda st: self.sig.media_stats.emit(st),
+            on_stopped=lambda msg: self.sig.media_stopped.emit(msg),
+            on_ts_chunk=self.http_srv.push_ts_chunk,
+            on_pcm_chunk=self.http_srv.push_pcm_chunk,
+            on_wifi_ts_chunk=self.http_srv.push_wifi_ts_chunk,
+        )
+        self.recorder = MediaEngine(
+            on_stats=lambda st: self.sig.rec_stats.emit(st),
+            on_stopped=lambda msg: self.sig.rec_stopped.emit(msg),
+            on_ts_chunk=None,
+            on_record_rotated=lambda old_p, new_p, sz: self.sig.rec_rotated.emit(str(old_p), str(new_p), int(sz)),
+        )
+
+        self._build_ui()
+        self._build_tray()
+        self._load_offline_cards_from_known()
+
+        # Periodically prune offline students (>15s no heartbeat) & announce teacher presence
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(3000)
+
+        self._log(f"教师端已启动 | 频道 {self.channel} ({self.cfg['multicast_ip']}) | 本机网卡: {self.cfg['teacher_ip']}")
+
+    def _apply_theme(self):
+        self.setStyleSheet(APPLE_MAIN_STYLE)
+
+    def _make_divider(self) -> QFrame:
+        d = QFrame()
+        d.setObjectName("ToolbarDivider")
+        d.setFixedHeight(22)
+        return d
+
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # 1. Unified Apple macOS Top Toolbar
+        top_bar = QFrame()
+        top_bar.setObjectName("TopToolbar")
+        bar1 = QHBoxLayout(top_bar)
+        bar1.setContentsMargins(16, 10, 16, 10)
+        bar1.setSpacing(7)
+
+        brand = QLabel("ClassCast Pro")
+        brand.setObjectName("BrandTitle")
+        bar1.addWidget(brand)
+
+        self.lbl_channel = QLabel(f"频道 {self.channel}")
+        self.lbl_channel.setObjectName("ChannelPill")
+        self.lbl_channel.setToolTip("当前教室频道（防止与其他班级串台，点击「设置」可切换）")
+        bar1.addWidget(self.lbl_channel)
+
+        bar1.addWidget(self._make_divider())
+
+        self.cast_btn = QPushButton("开始 60帧投屏")
+        self.cast_btn.setObjectName("CastBtn")
+        self.cast_btn.clicked.connect(self._toggle_cast)
+        bar1.addWidget(self.cast_btn)
+
+        self.rec_btn = QPushButton("开始录屏")
+        self.rec_btn.setObjectName("RecBtn")
+        self.rec_btn.clicked.connect(self._toggle_record)
+        bar1.addWidget(self.rec_btn)
+
+        bar1.addWidget(self._make_divider())
+
+        self.lock_btn = QPushButton("黑屏安静")
+        self.lock_btn.clicked.connect(self._lock_students)
+        bar1.addWidget(self.lock_btn)
+
+        self.unlock_btn = QPushButton("解除黑屏")
+        self.unlock_btn.clicked.connect(self._unlock_students)
+        bar1.addWidget(self.unlock_btn)
+
+        bar1.addWidget(self._make_divider())
+
+        self.dist_btn = QPushButton("分发文件")
+        self.dist_btn.clicked.connect(self._distribute_files)
+        bar1.addWidget(self.dist_btn)
+
+        self.collect_btn = QPushButton("收集作业")
+        self.collect_btn.clicked.connect(self._collect_homework)
+        bar1.addWidget(self.collect_btn)
+
+        self.remote_btn = QPushButton("远程控制")
+        self.remote_btn.clicked.connect(lambda _=False: self._open_remote_control())
+        bar1.addWidget(self.remote_btn)
+
+        bar1.addWidget(self._make_divider())
+
+        self.poll_btn = QPushButton("课堂投票")
+        self.poll_btn.setToolTip("向学生发起自定义单选/多选投票并实时查看统计")
+        self.poll_btn.clicked.connect(self._open_poll_dialog)
+        bar1.addWidget(self.poll_btn)
+
+        self.msg_btn = QPushButton("发消息")
+        self.msg_btn.setToolTip("向选中（或全班）学生发送置顶弹窗通知消息")
+        self.msg_btn.clicked.connect(lambda _=False: self._open_send_message())
+        bar1.addWidget(self.msg_btn)
+
+        self.url_btn = QPushButton("开网页/目录")
+        self.url_btn.setToolTip("帮学生一键打开网页、本地文件夹、局域网共享或执行命令")
+        self.url_btn.clicked.connect(lambda _=False: self._open_target_dialog())
+        bar1.addWidget(self.url_btn)
+
+        bar1.addStretch()
+
+        self.wol_btn = QPushButton("远程开机")
+        self.wol_btn.setToolTip("通过局域网网络唤醒 (Wake-on-LAN) 一键开启离线学生电脑")
+        self.wol_btn.clicked.connect(self._open_wol_dialog)
+        bar1.addWidget(self.wol_btn)
+
+        self.power_btn = QPushButton("关机/重启")
+        self.power_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、取消倒计时")
+        self.power_btn.clicked.connect(self._power_menu)
+        bar1.addWidget(self.power_btn)
+
+        self.upd_btn = QPushButton("更新学生端")
+        self.upd_btn.setToolTip("向选中（或全班）学生机一键推送最新学生端完整安装与开机自启")
+        self.upd_btn.clicked.connect(lambda _=False: self._push_student_update())
+        bar1.addWidget(self.upd_btn)
+
+        self.settings_btn = QPushButton("设置")
+        self.settings_btn.setToolTip("统一配置：班级频道、默认屏幕、作业与录屏设置、开机自启与防误报指引")
+        self.settings_btn.clicked.connect(self._open_unified_settings)
+        bar1.addWidget(self.settings_btn)
+
+        root.addWidget(top_bar)
+
+        # 2. Sleek macOS Sub-Toolbar (Broadcast & View Controls)
+        sub_bar = QFrame()
+        sub_bar.setObjectName("SubToolbar")
+        bar2 = QHBoxLayout(sub_bar)
+        bar2.setContentsMargins(16, 7, 16, 7)
+        bar2.setSpacing(12)
+
+        self.chk_force_fs = QCheckBox("强制全屏防切屏")
+        self.chk_force_fs.setChecked(bool(self.cfg.get("force_fullscreen", True)))
+        self.chk_force_fs.setToolTip("勾选：学生强制全屏并禁用 Alt+Tab/Win 切屏；取消勾选：学生以可拖动缩放的小窗观看（投屏中可实时切换）")
+        self.chk_force_fs.toggled.connect(self._on_force_fs_toggled)
+        bar2.addWidget(self.chk_force_fs)
+
+        self.chk_sync_rec = QCheckBox("投屏时同步录屏")
+        self.chk_sync_rec.setChecked(bool(self.cfg.get("sync_record", False)))
+        bar2.addWidget(self.chk_sync_rec)
+
+        lbl_aud = QLabel("声音源")
+        lbl_aud.setObjectName("MutedLabel")
+        bar2.addWidget(lbl_aud)
+        self.cmb_audio = QComboBox()
+        self.cmb_audio.addItems(["系统声音 (电脑播放)", "电脑声音 + 麦克风 (混音)", "教师麦克风", "静音 (仅画面)"])
+        mode_map = {"loopback": 0, "both": 1, "mic": 2, "none": 3}
+        self.cmb_audio.setCurrentIndex(mode_map.get(self.cfg.get("audio_mode", "loopback"), 0))
+        bar2.addWidget(self.cmb_audio)
+
+        lbl_q = QLabel("画质")
+        lbl_q.setObjectName("MutedLabel")
+        bar2.addWidget(lbl_q)
+        self.cmb_quality = QComboBox()
+        self.cmb_quality.addItems([
+            "极速零延迟 1080p60 (8M GPU直通)",
+            "高清均衡 1080p60 (12M)",
+            "超清锐利 1080p60 (16M)",
+            "原画极清 1080p60 (24M)",
+            "Wi-Fi 省流 720p60 (5M)",
+        ])
+        saved_q_idx = int(self.cfg.get("cast_quality_idx", 0))
+        self.cmb_quality.setCurrentIndex(saved_q_idx if 0 <= saved_q_idx < 5 else 0)
+        bar2.addWidget(self.cmb_quality)
+
+        lbl_mon = QLabel("屏幕")
+        lbl_mon.setObjectName("MutedLabel")
+        bar2.addWidget(lbl_mon)
+        self.cmb_monitor = QComboBox()
+        self._populate_monitors()
+        bar2.addWidget(self.cmb_monitor)
+
+        bar2.addStretch()
+
+        btn_sel_all = QPushButton("全选")
+        btn_sel_all.setObjectName("GhostBtn")
+        btn_sel_all.clicked.connect(self._select_all)
+        bar2.addWidget(btn_sel_all)
+
+        btn_sel_none = QPushButton("取消全选")
+        btn_sel_none.setObjectName("GhostBtn")
+        btn_sel_none.clicked.connect(self._select_none)
+        bar2.addWidget(btn_sel_none)
+
+        bar2.addWidget(self._make_divider())
+
+        btn_open_rec = QPushButton("录屏目录")
+        btn_open_rec.setObjectName("GhostBtn")
+        btn_open_rec.clicked.connect(self._open_record_dir)
+        bar2.addWidget(btn_open_rec)
+
+        btn_open_hw = QPushButton("作业目录")
+        btn_open_hw.setObjectName("GhostBtn")
+        btn_open_hw.clicked.connect(self._open_homework_dir)
+        bar2.addWidget(btn_open_hw)
+
+        root.addWidget(sub_bar)
+
+        # 3. Main Body: Spacious Apple Classroom Canvas + Clean Right Inspector Sidebar
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(0)
+
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("StudentScroll")
+        self.scroll.setWidgetResizable(True)
+        self.grid_host = QWidget()
+        self.grid_host.setObjectName("GridHost")
+        self.grid_layout = QGridLayout(self.grid_host)
+        self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.grid_layout.setSpacing(16)
+        self.grid_layout.setContentsMargins(20, 18, 20, 18)
+        self.scroll.setWidget(self.grid_host)
+        body.addWidget(self.scroll, 1)
+
+        sidebar = QFrame()
+        sidebar.setObjectName("RightSidebar")
+        sidebar.setFixedWidth(308)
+        right_panel = QVBoxLayout(sidebar)
+        right_panel.setContentsMargins(14, 14, 14, 12)
+        right_panel.setSpacing(10)
+
+        sec_hdr = QLabel("教室动态")
+        sec_hdr.setObjectName("SectionTitle")
+        right_panel.addWidget(sec_hdr)
+
+        pills_row = QHBoxLayout()
+        pills_row.setSpacing(6)
+        self.pill_online = QLabel("在线 0")
+        self.pill_online.setObjectName("StatPillOnline")
+        self.pill_offline = QLabel("离线 0")
+        self.pill_offline.setObjectName("StatPillOffline")
+        self.pill_hand = QLabel("举手 0")
+        self.pill_hand.setObjectName("StatPillHand")
+        self.pill_hand.setVisible(False)
+        pills_row.addWidget(self.pill_online)
+        pills_row.addWidget(self.pill_offline)
+        pills_row.addWidget(self.pill_hand)
+        pills_row.addStretch()
+        right_panel.addLayout(pills_row)
+
+        self.online_lbl = QLabel("未选中时默认操作全班")
+        self.online_lbl.setObjectName("MutedLabel")
+        right_panel.addWidget(self.online_lbl)
+
+        self.log_list = QListWidget()
+        self.log_list.setObjectName("LogList")
+        self.log_list.setWordWrap(True)
+        self.log_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        right_panel.addWidget(self.log_list, 1)
+
+        body.addWidget(sidebar)
+        root.addLayout(body, 1)
+
+        # 4. Bottom macOS Status Bar
+        self.status_lbl = QLabel(f"就绪  |  本机 {self.cfg['teacher_ip']}  |  频道 {self.channel}")
+        self.status_lbl.setStyleSheet("color: #6E6E73; font-size: 12px; padding: 3px 10px;")
+        self.statusBar().addWidget(self.status_lbl, 1)
+
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(self)
+        ico_path = get_app_icon_path("teacher.ico")
+        icon = QIcon(str(ico_path)) if ico_path.exists() else self.style().standardIcon(self.style().StandardPixmap.SP_ComputerIcon)
+        self.tray.setIcon(icon)
+        self.tray.setToolTip(f"ClassCast Pro 教师端 {APP_VERSION}")
+        menu = QMenu()
+        act_show = QAction("显示主界面", self)
+        act_show.triggered.connect(self.showNormal)
+        act_quit = QAction("退出教师端", self)
+        act_quit.triggered.connect(self._force_quit)
+        menu.addAction(act_show)
+        menu.addAction(act_quit)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(lambda r: self.showNormal() if r == QSystemTrayIcon.DoubleClick else None)
+        self.tray.show()
+
+    def _log(self, text: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_list.insertItem(0, f"[{ts}] {text}")
+        if self.log_list.count() > 200:
+            self.log_list.takeItem(self.log_list.count() - 1)
+
+    def _get_targets(self) -> list[str]:
+        online_sel = [k for k in self.selected_ips if k in self.cards and self.cards[k].online]
+        return online_sel if online_sel else ["ALL"]
+
+    def _create_card(self, key: str, disp_name: str, raw_name: str, online: bool, mac: str = "") -> StudentCard:
+        card = StudentCard(key, disp_name, online=online, mac=mac)
+        card.raw_name = raw_name
+        card.clicked.connect(self._on_card_clicked)
+        card.double_clicked.connect(self._open_remote_control)
+        card.right_clicked.connect(self._on_card_context_menu)
+        self.cards[key] = card
+        return card
+
+    def _load_offline_cards_from_known(self):
+        known = self.cfg.get("known_students") or {}
+        existing_macs = {c.mac for c in self.cards.values() if c.mac}
+        changed = False
+        for mac, rec in known.items():
+            norm_mac = normalize_mac(mac)
+            if not norm_mac or norm_mac in existing_macs:
+                continue
+            ip = str(rec.get("ip") or "").strip()
+            raw = str(rec.get("name") or ip or norm_mac)
+            key = ip if (ip and ip not in self.cards) else f"MAC:{norm_mac}"
+            if key in self.cards:
+                continue
+            disp = self._resolve_student_name(ip or key, raw)
+            self._create_card(key, disp, raw, online=False, mac=norm_mac)
+            existing_macs.add(norm_mac)
+            changed = True
+        if changed:
+            self._relayout_cards()
+            self._refresh_online_label()
+
+    def _populate_monitors(self):
+        self.cmb_monitor.clear()
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen()
+        if not screens:
+            self.cmb_monitor.addItem("显示器 #0 (默认)", 0)
+            return
+        for i, sc in enumerate(screens):
+            g = sc.geometry()
+            tag = " [主屏]" if sc == primary else ""
+            label = f"显示器 #{i} ({g.width()}x{g.height()}){tag}"
+            self.cmb_monitor.addItem(label, i)
+        saved_idx = int(self.cfg.get("monitor_index", 0))
+        if 0 <= saved_idx < self.cmb_monitor.count():
+            self.cmb_monitor.setCurrentIndex(saved_idx)
+
+    def _save_default_monitor(self):
+        idx = self.cmb_monitor.currentData()
+        if idx is None:
+            idx = self.cmb_monitor.currentIndex()
+        self.cfg["monitor_index"] = int(idx)
+        save_config(self.cfg)
+        self._log(f"已将【{self.cmb_monitor.currentText()}】设为默认投屏显示器。")
+
+    def _sync_cfg_from_ui(self):
+        idx_a = self.cmb_audio.currentIndex()
+        self.cfg["audio_mode"] = ["loopback", "both", "mic", "none"][idx_a]
+        idx_q = self.cmb_quality.currentIndex()
+        if idx_q == 0:
+            # Zero-copy 1080p60 GPU path (NO CPU hwdownload/scale -> lowest possible glass-to-glass latency!)
+            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "8M", "maxrate": "9M", "bufsize": "500k"})
+        elif idx_q == 1:
+            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "12M", "maxrate": "13M", "bufsize": "800k"})
+        elif idx_q == 2:
+            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "16M", "maxrate": "18M", "bufsize": "1M"})
+        elif idx_q == 3:
+            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "24M", "maxrate": "26M", "bufsize": "1500k"})
+        else:
+            self.cfg.update({"codec": "h264_nvenc", "scale": "1280:720", "bitrate": "5M", "maxrate": "6M", "bufsize": "300k"})
+        mon_idx = self.cmb_monitor.currentData()
+        mon_idx = int(mon_idx if mon_idx is not None else self.cmb_monitor.currentIndex())
+        self.cfg["monitor_index"] = mon_idx
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen()
+        if 0 <= mon_idx < len(screens):
+            sc = screens[mon_idx]
+            g = sc.geometry()
+            self.cfg["monitor_rect"] = [g.x(), g.y(), g.width(), g.height()]
+            self.cfg["monitor_is_primary"] = (sc == primary)
+        else:
+            self.cfg["monitor_rect"] = None
+            self.cfg["monitor_is_primary"] = True
+        self.cfg["force_fullscreen"] = self.chk_force_fs.isChecked()
+        self.cfg["sync_record"] = self.chk_sync_rec.isChecked()
+        self.cfg["cast_quality_idx"] = idx_q
+        save_config(self.cfg)
+
+    def _on_force_fs_toggled(self, checked: bool):
+        self.cfg["force_fullscreen"] = bool(checked)
+        save_config(self.cfg)
+        if self.media.is_casting and self._active_cast_targets:
+            stream_url = self._get_stream_url()
+            with_audio = self.cfg.get("audio_mode", "loopback") != "none"
+            self.ctrl_sender.send(
+                "START_CAST",
+                list(self._active_cast_targets),
+                repeat=3,
+                stream_url=stream_url,
+                wifi_stream_url=self._get_wifi_stream_url(),
+                audio_url=(self._get_audio_url() if with_audio else ""),
+                wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
+                force_fullscreen=bool(checked),
+                with_audio=with_audio,
+                unlock_password=self.cfg.get("unlock_password", "admin"),
+            )
+            mode_txt = "强制全屏防切屏" if checked else "自由小窗模式"
+            self._log(f"已实时切换学生投屏窗口为：{mode_txt}")
+
+    def _get_stream_url(self) -> str:
+        return f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/live.ts"
+
+    def _get_wifi_stream_url(self) -> str:
+        return f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/live_wifi.ts"
+
+    def _get_audio_url(self) -> str:
+        return f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/live_audio.pcm"
+
+    def _get_wifi_audio_url(self) -> str:
+        return f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/live_audio_wifi.pcm"
+
+    def _toggle_cast(self):
+        if self.media.is_casting:
+            if self._demo_student_ip:
+                d_ip = self._demo_student_ip
+                self._demo_student_ip = None
+                dlg = self._open_remote_dialogs.get(d_ip)
+                if dlg is not None:
+                    dlg.demo_casting = False
+                    dlg.demo_btn.blockSignals(True)
+                    dlg.demo_btn.setChecked(False)
+                    dlg.demo_btn.setText("投屏给全班看 (60FPS)")
+                    dlg.demo_btn.blockSignals(False)
+            self._active_cast_targets = None
+            self.media.stop()
+            self.http_srv.close_all_ts_clients()
+            self.http_srv.close_all_wifi_ts_clients()
+            self.http_srv.close_all_pcm_clients()
+            self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
+            # If recording was auto-started by "投屏时同步录屏", stop and save it cleanly too;
+            # manually started recordings stay running unless teacher clicks 停止录屏!
+            if self._auto_started_rec and self.recorder.is_recording:
+                rec_file = self.recorder.current_record_path
+                self._auto_started_rec = False
+                self.recorder.stop()
+                self._log(f"同步录屏已保存：{rec_file}")
+            self._update_media_buttons()
+            self._refresh_status_bar()
+            self._log("已停止 60FPS 高清投屏，全班学生端已自动收起。")
+            return
+
+        self._sync_cfg_from_ui()
+        try:
+            self.media.start(self.cfg, cast=True, record=False)
+        except Exception as e:
+            QMessageBox.critical(self, "启动失败", str(e))
+            return
+
+        rec_path = None
+        if self.chk_sync_rec.isChecked() and not self.recorder.is_recording:
+            try:
+                rec_path = self.recorder.start(self.cfg, cast=False, record=True)
+                self._auto_started_rec = True
+            except Exception as e:
+                self._log(f"[警告] 同步录屏启动失败：{e}")
+
+        stream_url = self._get_stream_url()
+        with_audio = self.cfg["audio_mode"] != "none"
+        targets = self._get_targets()
+        self._active_cast_targets = list(targets)
+        self._active_lock_targets = None
+        self.ctrl_sender.send(
+            "START_CAST",
+            targets,
+            repeat=3,
+            stream_url=stream_url,
+            wifi_stream_url=self._get_wifi_stream_url(),
+            audio_url=(self._get_audio_url() if with_audio else ""),
+            wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
+            force_fullscreen=self.cfg["force_fullscreen"],
+            with_audio=with_audio,
+            unlock_password=self.cfg.get("unlock_password", "admin"),
+        )
+        self._update_media_buttons()
+        extra = f" + 同步录屏({rec_path.name})" if rec_path else ""
+        mode = "强制全屏" if self.cfg["force_fullscreen"] else "小窗模式"
+        self._log(f"开始 60FPS 无损高清投屏 ({mode}, {'含声音' if with_audio else '静音'}){extra}")
+
+    def _toggle_record(self):
+        if self.recorder.is_recording:
+            rec_file = self.recorder.current_record_path
+            self._auto_started_rec = False
+            self.recorder.stop()
+            self._update_media_buttons()
+            self._refresh_status_bar()
+            self._log(f"录屏已保存：{rec_file}")
+            return
+        self._sync_cfg_from_ui()
+        try:
+            rec_path = self.recorder.start(self.cfg, cast=False, record=True)
+            self._auto_started_rec = False
+            self._update_media_buttons()
+            q_lbl = RECORD_QUALITY_PRESETS.get(self.cfg.get("record_quality", "1080p_hd"), {}).get("label", "")
+            r_fps = int(self.cfg.get("record_fps", 60))
+            ctx = "（投屏中同步录制，不中断学生画面）" if self.media.is_casting else ""
+            self._log(f"开始硬件录屏{ctx} ({r_fps} FPS · {q_lbl})：{rec_path}")
+        except Exception as e:
+            QMessageBox.critical(self, "录屏启动失败", str(e))
+
+    def _open_unified_settings(self):
+        old_ch = self.channel
+        dlg = UnifiedSettingsDialog(
+            self.cfg,
+            self.homework_dir,
+            dict(self.http_srv.students),
+            self._force_quit,
+            self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+
+        # Apply homework directory
+        if dlg.new_homework_dir != self.homework_dir:
+            self.homework_dir = dlg.new_homework_dir
+            self.http_srv.upload_dir = self.homework_dir
+
+        # Apply default monitor selection
+        mon_idx = int(self.cfg.get("monitor_index", 0))
+        if 0 <= mon_idx < self.cmb_monitor.count():
+            self.cmb_monitor.setCurrentIndex(mon_idx)
+
+        # Apply channel switch
+        new_ch = int(self.cfg.get("channel", old_ch))
+        if new_ch != old_ch:
+            if dlg.sync_students_to_new_channel:
+                self.ctrl_sender.send("SET_CHANNEL", ["ALL"], repeat=3, channel=new_ch)
+            self.channel = new_ch
+            self.http_srv.channel = new_ch
+            self.ctrl_sender.set_channel(new_ch)
+            self.lbl_channel.setText(f"频道 {new_ch}")
+            self.setWindowTitle(f"ClassCast Pro 教师端 {APP_VERSION} [频道 {new_ch}] - 60FPS 高清教室系统")
+            # Clear old channel's student roster so only students on new_ch appear
+            self.http_srv.students.clear()
+            self.selected_ips.clear()
+            self._raised_hands.clear()
+            for card in list(self.cards.values()):
+                card.deleteLater()
+            self.cards.clear()
+            self._relayout_cards()
+            self._refresh_online_label()
+            extra = "（已同步通知在线学生切换）" if dlg.sync_students_to_new_channel else ""
+            self._log(f"已切换至【频道 {new_ch}】({channel_to_multicast_ip(new_ch)}){extra}")
+        else:
+            q_lbl = RECORD_QUALITY_PRESETS.get(self.cfg.get("record_quality", "1080p_hd"), {}).get("label", "")
+            r_fps = int(self.cfg.get("record_fps", 60))
+            self._log(f"已保存系统设置 | 频道 {self.channel} | 录屏 {r_fps}FPS {q_lbl}")
+
+    def _resolve_student_name(self, ip: str, raw_name: str) -> str:
+        aliases = self.cfg.get("student_aliases") or {}
+        if raw_name and raw_name in aliases and aliases[raw_name]:
+            return str(aliases[raw_name])
+        if ip in aliases and aliases[ip]:
+            return str(aliases[ip])
+        return raw_name or ip
+
+    def _rename_student(self, ip: str):
+        card = self.cards.get(ip)
+        if not card:
+            return
+        cur = card.student_name
+        raw = card.raw_name
+        new_name, ok = QInputDialog.getText(
+            self,
+            "重命名学生机",
+            f"为 {ip}（原计算机名：{raw}）设置自定义姓名/机位名：\n（留空点确定可恢复默认原计算机名）",
+            text=cur,
+        )
+        if not ok:
+            return
+        aliases = self.cfg.setdefault("student_aliases", {})
+        clean = new_name.strip()
+        if clean and clean != raw:
+            aliases[raw] = clean
+            aliases[ip] = clean
+        else:
+            aliases.pop(raw, None)
+            aliases.pop(ip, None)
+        save_config(self.cfg)
+        info = self.http_srv.students.get(ip, {"ip": ip, "name": raw})
+        disp = self._resolve_student_name(ip, raw)
+        if card.online:
+            card.update_info(info, display_name=disp)
+        else:
+            card.set_offline(display_name=disp)
+        self._log(f"已将学生 {ip} 重命名为：{disp}")
+
+    def _clear_student_hand(self, ip: str):
+        self.ctrl_sender.send("CLEAR_HAND", [ip], repeat=2)
+        self._raised_hands.discard(ip)
+        card = self.cards.get(ip)
+        if card and card.hand_raised:
+            info = dict(self.http_srv.students.get(ip, {"ip": ip, "name": card.raw_name}))
+            info["hand_raised"] = False
+            info["hand_msg"] = ""
+            card.update_info(info, display_name=card.student_name)
+            self._relayout_cards()
+            self._refresh_online_label()
+            self._log(f"已应答并放下 {card.student_name} ({ip}) 的举手。")
+
+    def _open_poll_dialog(self):
+        if self._poll_dlg is not None and self._poll_dlg.isVisible():
+            self._poll_dlg.total_students = max(1, len(self.cards))
+            self._poll_dlg.raise_()
+            self._poll_dlg.activateWindow()
+            return
+
+        def _launch(poll_id: str, question: str, options: list[str], multi: bool):
+            targets = self._get_targets()
+            vote_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/poll_vote"
+            self.ctrl_sender.send(
+                "START_POLL",
+                targets,
+                repeat=3,
+                poll_id=poll_id,
+                question=question,
+                options=options,
+                multi=multi,
+                vote_url=vote_url,
+            )
+            scope = "全班" if targets == ["ALL"] else f"{len(targets)} 台学生"
+            self._log(f"已向{scope}发起投票：{question}")
+
+        def _close(poll_id: str):
+            self.ctrl_sender.send("CLOSE_POLL", ["ALL"], repeat=2, poll_id=poll_id)
+            self._log("已结束当前课堂投票。")
+
+        self._poll_dlg = PollDialog(_launch, _close, max(1, len(self.cards)), self._resolve_student_name, self)
+        self._poll_dlg.show()
+
+    def _on_poll_vote(self, vote: dict):
+        if self._poll_dlg is not None:
+            self._poll_dlg.record_vote(vote)
+
+    def _open_send_message(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        if targets == ["ALL"]:
+            scope = "全班在线学生"
+        elif len(targets) == 1 and targets[0] in self.cards:
+            scope = self.cards[targets[0]].student_name
+        else:
+            scope = f"选中的 {len(targets)} 台学生"
+        dlg = SendMessageDialog(scope, self)
+        if dlg.exec() == QDialog.Accepted and dlg.message_text:
+            self.ctrl_sender.send("SHOW_MSG", targets, repeat=2, text=dlg.message_text)
+            short = (dlg.message_text[:30] + "…") if len(dlg.message_text) > 30 else dlg.message_text
+            self._log(f"已发消息给【{scope}】：{short}")
+
+    def _open_target_dialog(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        if targets == ["ALL"]:
+            scope = "全班在线学生"
+        elif len(targets) == 1 and targets[0] in self.cards:
+            scope = self.cards[targets[0]].student_name
+        else:
+            scope = f"选中的 {len(targets)} 台学生"
+        dlg = OpenTargetDialog(scope, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if dlg.mode == "url":
+            self.ctrl_sender.send("OPEN_URL", targets, repeat=2, url=dlg.value)
+            self._log(f"已为【{scope}】打开网页：{dlg.value}")
+        elif dlg.mode == "folder":
+            self.ctrl_sender.send("OPEN_PATH", targets, repeat=2, path=dlg.value)
+            self._log(f"已为【{scope}】打开文件夹：{dlg.value}")
+        else:
+            self.ctrl_sender.send("RUN_CMD", targets, repeat=2, cmdline=dlg.value)
+            self._log(f"已向【{scope}】下发命令：{dlg.value}")
+
+    def _update_media_buttons(self):
+        self.cast_btn.setProperty("active", "true" if self.media.is_casting else "false")
+        self.cast_btn.setText("停止投屏" if self.media.is_casting else "开始 60帧投屏")
+        self.cast_btn.style().unpolish(self.cast_btn)
+        self.cast_btn.style().polish(self.cast_btn)
+
+        self.rec_btn.setProperty("active", "true" if self.recorder.is_recording else "false")
+        self.rec_btn.setText("停止录屏" if self.recorder.is_recording else "开始录屏")
+        self.rec_btn.style().unpolish(self.rec_btn)
+        self.rec_btn.style().polish(self.rec_btn)
+
+    def _lock_students(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        if targets == ["ALL"]:
+            self._active_lock_targets = ["ALL"]
+        else:
+            prev = set(self._active_lock_targets or [])
+            if "ALL" not in prev:
+                prev.update(targets)
+                self._active_lock_targets = list(prev)
+        self.ctrl_sender.send("LOCK_SCREEN", targets, repeat=3, text="老师已开启黑屏安静，请专注听讲", unlock_password=self.cfg.get("unlock_password", "admin"))
+        self._log(f"已对 {'全班' if targets == ['ALL'] else f'{len(targets)} 台学生'} 开启黑屏安静")
+
+    def _unlock_students(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        if targets == ["ALL"]:
+            self._active_lock_targets = None
+        elif self._active_lock_targets and self._active_lock_targets != ["ALL"]:
+            rem = [x for x in self._active_lock_targets if x not in targets]
+            self._active_lock_targets = rem or None
+        self.ctrl_sender.send("UNLOCK_SCREEN", targets, repeat=3)
+        self._log("已解除学生黑屏锁屏")
+
+    def _distribute_files(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        if targets == ["ALL"]:
+            scope = "全班在线学生"
+            expected = [(ip, c.student_name) for ip, c in sorted(self.cards.items()) if c.online]
+        elif len(targets) == 1 and targets[0] in self.cards:
+            scope = self.cards[targets[0]].student_name
+            expected = [(targets[0], scope)]
+        else:
+            scope = f"选中的 {len(targets)} 台学生"
+            expected = [(ip, self.cards[ip].student_name if ip in self.cards else ip) for ip in sorted(targets)]
+
+        sel_dlg = DistributeSelectDialog(scope, self)
+        if sel_dlg.exec() != QDialog.Accepted:
+            return
+
+        meta = self.http_srv.register_transfer(
+            sel_dlg.transfer_title,
+            sel_dlg.file_entries,
+            sel_dlg.empty_dirs,
+        )
+        tid = meta["tid"]
+        base_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
+        self.ctrl_sender.send(
+            "DISTRIBUTE_BATCH",
+            targets,
+            repeat=3,
+            tid=tid,
+            title=meta["title"],
+            total_files=meta["total_files"],
+            total_bytes=meta["total_bytes"],
+            base_url=base_url,
+        )
+        self._log(
+            f"开始分发：{meta['title']}（{meta['total_files']} 个文件，{format_bytes(meta['total_bytes'])}）-> {scope}"
+        )
+
+        prog_dlg = FileTransferProgressDialog(
+            tid,
+            meta["title"],
+            meta["total_files"],
+            meta["total_bytes"],
+            expected,
+            self,
+        )
+        self._transfer_dlgs[tid] = prog_dlg
+        prog_dlg.show()
+
+    def _on_transfer_progress(self, prog: dict):
+        tid = str(prog.get("tid", ""))
+        dlg = self._transfer_dlgs.get(tid)
+        if dlg is None:
+            return
+        ip = str(prog.get("ip", ""))
+        raw_name = str(prog.get("name", ip))
+        disp = self._resolve_student_name(ip, raw_name)
+        dlg.update_student_progress(prog, disp)
+
+    def _open_record_dir(self):
+        rdir = get_default_record_dir(self.cfg)
+        rdir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(rdir))
+
+    def _open_homework_dir(self):
+        self.homework_dir.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(self.homework_dir))
+
+    def _choose_homework_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择学生作业保存目录", str(self.homework_dir))
+        if d:
+            self.homework_dir = Path(d)
+            self.homework_dir.mkdir(parents=True, exist_ok=True)
+            self.http_srv.upload_dir = self.homework_dir
+            self.cfg["homework_dir"] = str(self.homework_dir)
+            save_config(self.cfg)
+            self._log(f"作业保存目录已改为：{self.homework_dir}")
+
+    def _collect_homework(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        upload_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/upload"
+        self.ctrl_sender.send("OPEN_SUBMIT_BOX", targets, repeat=2, upload_url=upload_url)
+        self._log(f"已向学生弹出作业提交窗口，收到的作业将保存到：{self.homework_dir}")
+
+    def _open_remote_control(self, target_ip: str | None = None):
+        ip = target_ip if isinstance(target_ip, str) and target_ip else None
+        if not ip:
+            if len(self.selected_ips) != 1:
+                QMessageBox.information(self, "请选择 1 台学生机", "请先单击选中 1 台学生机（或直接双击学生画面卡片）再进行远程控制。")
+                return
+            ip = next(iter(self.selected_ips))
+
+        card_chk = self.cards.get(ip)
+        if card_chk is not None and not card_chk.online:
+            ans = QMessageBox.question(
+                self,
+                "学生机当前离线",
+                f"【{card_chk.student_name}】当前处于关机/离线状态，无法远程控制。\n是否立即发送 Wake-on-LAN 网络唤醒指令帮其远程开机？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if ans == QMessageBox.Yes:
+                self._wake_cards([ip])
+            return
+
+        # Prevent opening duplicate remote control windows for the same student
+        existing = self._open_remote_dialogs.get(ip)
+        if existing is not None and existing.isVisible():
+            existing.raise_()
+            existing.activateWindow()
+            return
+
+        # Close any other student's remote window first so the shared 60FPS relay switches cleanly
+        for other_ip, other_dlg in list(self._open_remote_dialogs.items()):
+            if other_ip != ip:
+                try:
+                    other_dlg.close()
+                except Exception:
+                    pass
+
+        # If currently casting, pause broadcast on THIS student to avoid hall-of-mirrors recursion!
+        paused_cast_for_student = False
+        if self.media.is_casting:
+            self.ctrl_sender.send("STOP_CAST", [ip], repeat=2)
+            paused_cast_for_student = True
+            self._log(f"远程控制 {ip}：已自动暂停该学生投屏，避免画面套娃。")
+
+        # Auto-acknowledge raised hand when teacher starts remote-controlling this student
+        if ip in self._raised_hands:
+            self._clear_student_hand(ip)
+
+        # Direct 1-hop ultra-low-latency /video.ts connection from Student -> Teacher mpv (zero relay hop!)
+        card = self.cards.get(ip)
+        name = card.student_name if card else ip
+        dlg = RemoteControlDialog(
+            name,
+            ip,
+            int(self.cfg.get("remote_ctrl_port", 12346)),
+            self,
+            on_demo_toggle=self._handle_student_demo_toggle,
+            on_quality_change=None,
+            stream_url=None,
+            snap_dir=self.homework_dir,
+            teacher_http_port=int(self.cfg.get("http_port", 12345)),
+            on_reverse_toggle=self._handle_reverse_rc_toggle,
+        )
+        self._open_remote_dialogs[ip] = dlg
+        dlg.finished.connect(lambda _res, _ip=ip, _paused=paused_cast_for_student: self._on_remote_closed(_ip, _paused))
+        dlg.show()
+
+    def _on_remote_closed(self, ip: str, paused_cast_for_student: bool):
+        self._open_remote_dialogs.pop(ip, None)
+        if not self._open_remote_dialogs:
+            self.http_srv.stop_student_relay()
+        if paused_cast_for_student and self.media.is_casting and self._demo_student_ip is None:
+            stream_url = self._get_stream_url()
+            with_audio = self.cfg["audio_mode"] != "none"
+            self.ctrl_sender.send(
+                "START_CAST",
+                [ip],
+                repeat=2,
+                stream_url=stream_url,
+                wifi_stream_url=self._get_wifi_stream_url(),
+                audio_url=(self._get_audio_url() if with_audio else ""),
+                wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
+                force_fullscreen=self.cfg["force_fullscreen"],
+                with_audio=with_audio,
+                unlock_password=self.cfg.get("unlock_password", "admin"),
+            )
+
+    def _handle_reverse_rc_toggle(self, student_ip: str, enable: bool, quality: str = "fast"):
+        if enable:
+            base_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
+            self.ctrl_sender.send("START_REVERSE_RC", [student_ip], repeat=3, base_url=base_url, quality=quality or "fast")
+            self._log(f"直连 {student_ip}:12346 受防火墙/Wi-Fi 隔离限制，已自动切换为反向穿透远程控制。")
+        else:
+            self.ctrl_sender.send("STOP_REVERSE_RC", [student_ip], repeat=2)
+
+    def _handle_student_demo_toggle(self, demo_student_ip: str, enable: bool):
+        if not enable:
+            self._demo_student_ip = None
+            self._active_cast_targets = None
+            self.media.stop()
+            self.http_srv.stop_student_relay()
+            self.http_srv.close_all_ts_clients()
+            self.http_srv.close_all_wifi_ts_clients()
+            self.http_srv.close_all_pcm_clients()
+            self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
+            self._update_media_buttons()
+            self._refresh_status_bar()
+            self._log(f"已停止学生演示（{demo_student_ip}），全班已恢复桌面。")
+            return
+
+        # Cleanly stop any previous cast before switching to RTX NVENC student demo broadcast
+        self.media.stop()
+        self.http_srv.stop_student_relay()
+        self.http_srv.close_all_ts_clients()
+        self.http_srv.close_all_wifi_ts_clients()
+        self.http_srv.close_all_pcm_clients()
+        self.ctrl_sender.send("STOP_CAST", [demo_student_ip], repeat=2)
+
+        rport = int(self.cfg.get("remote_ctrl_port", 12346))
+        hport = int(self.cfg.get("http_port", 12345))
+        dlg = self._open_remote_dialogs.get(demo_student_ip)
+        is_rev = bool(dlg is not None and getattr(dlg, "_reverse_mode", False))
+        if is_rev:
+            mjpeg_url = f"http://127.0.0.1:{hport}/api/rev_stream?ip={urllib.parse.quote(demo_student_ip)}"
+            audio_pcm_url = f"http://127.0.0.1:{hport}/api/rev_audio?ip={urllib.parse.quote(demo_student_ip)}"
+        else:
+            mjpeg_url = f"http://{demo_student_ip}:{rport}/stream.mjpeg?q=hd"
+            audio_pcm_url = f"http://{demo_student_ip}:{rport}/audio.pcm"
+
+        self._demo_student_ip = demo_student_ip
+        other_ips = [ip for ip, c in self.cards.items() if c.online and ip != demo_student_ip]
+        self._active_cast_targets = list(other_ips)
+
+        try:
+            self.media.start_student_demo(
+                self.cfg,
+                demo_student_ip,
+                remote_port=rport,
+                mjpeg_url=mjpeg_url,
+                audio_pcm_url=audio_pcm_url,
+            )
+        except Exception as e:
+            self._demo_student_ip = None
+            self._active_cast_targets = None
+            self._log(f"[错误] 启动学生演示失败：{e}")
+            return
+
+        self._update_media_buttons()
+        self._refresh_status_bar()
+        self._log(f"正在通过教师机 GPU 硬编全班转播学生 {demo_student_ip} 的画面与声音（有线 + Wi-Fi 同步）...")
+
+        # Wait ~450ms for first NVENC IDR keyframe before telling the class to connect -> instant 0-error join!
+        def _notify_class():
+            if self._demo_student_ip != demo_student_ip or not self.media.is_casting:
+                return
+            targets = [ip for ip, c in self.cards.items() if c.online and ip != demo_student_ip]
+            self._active_cast_targets = list(targets)
+            if targets:
+                self.ctrl_sender.send(
+                    "START_CAST",
+                    targets,
+                    repeat=3,
+                    stream_url=self._get_stream_url(),
+                    wifi_stream_url=self._get_wifi_stream_url(),
+                    audio_url=self._get_audio_url(),
+                    wifi_audio_url=self._get_wifi_audio_url(),
+                    force_fullscreen=self.cfg["force_fullscreen"],
+                    with_audio=True,
+                    unlock_password=self.cfg.get("unlock_password", "admin"),
+                )
+
+        QTimer.singleShot(450, _notify_class)
+
+    def _send_url_or_cmd(self):
+        text, ok = QInputDialog.getText(
+            self,
+            "推送网址或远程命令",
+            "输入网址（以 http:// 或 https:// 开头）或 Windows 命令：",
+        )
+        if not ok or not text.strip():
+            return
+        val = text.strip()
+        targets = self._get_targets()
+        if val.startswith(("http://", "https://")):
+            self.ctrl_sender.send("OPEN_URL", targets, repeat=2, url=val)
+            self._log(f"已推送网址：{val}")
+        else:
+            self.ctrl_sender.send("RUN_CMD", targets, repeat=2, cmdline=val)
+            self._log(f"已下发远程命令：{val}")
+
+    def _find_student_installer(self) -> Path | None:
+        from common.protocol import get_app_root
+        search_dirs = [
+            get_app_root() / "updates",
+            get_app_root().parent / "Release_安装包",
+            get_app_root().parent.parent / "Release_安装包",
+            Path(r"\\aijj\veydep\ClassCast安装包"),
+            Path(r"C:\Users\Administrator\.gemini\antigravity\scratch\hd-multicast-cast\Release_安装包"),
+        ]
+        # Prefer exact current APP_VERSION match first, then newest student installer
+        for d in search_dirs:
+            try:
+                exact = d / f"ClassCastPro_学生端安装程序_{APP_VERSION}.exe"
+                if exact.exists():
+                    return exact
+            except Exception:
+                pass
+        cands: list[Path] = []
+        for d in search_dirs:
+            try:
+                if d.exists():
+                    cands.extend(d.glob("ClassCastPro_学生端安装程序_*.exe"))
+            except Exception:
+                pass
+        if cands:
+            cands.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return cands[0]
+        return None
+
+    def _push_student_update(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        online_ips = [ip for ip, c in self.cards.items() if c.online]
+        if targets == ["ALL"]:
+            target_ips = online_ips
+        else:
+            target_ips = [ip for ip in targets if ip in self.cards and self.cards[ip].online]
+
+        if not target_ips:
+            QMessageBox.information(self, "暂无在线学生", "当前没有在线学生机可以推送更新。")
+            return
+
+        installer = self._find_student_installer()
+        if installer is None:
+            picked, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择学生端安装包 (ClassCastPro_学生端安装程序_*.exe)",
+                "",
+                "可执行安装包 (*.exe)",
+            )
+            if not picked:
+                return
+            installer = Path(picked)
+
+        scope = f"全班 {len(target_ips)} 台在线学生机" if targets == ["ALL"] else f"选中的 {len(target_ips)} 台在线学生机"
+        ans = QMessageBox.question(
+            self,
+            "一键更新学生端",
+            f"确定向【{scope}】推送学生端更新吗？\n\n"
+            f"安装包：{installer.name}\n"
+            f"传输方式：教师端局域网 HTTP 极速直推（有线/无线均适用）\n"
+            f"学生机将在约 15~25 秒内自动静默更新并重新上线。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ans != QMessageBox.Yes:
+            return
+
+        fid, _fname = self.http_srv.register_file(installer)
+        # Pure ASCII URL path (no %xx encoding that cmd.exe shell=True would corrupt!)
+        url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/files/{fid}/StudentSetup.exe"
+
+        # Split targets: v6.5+ supports native zero-shell SELF_UPDATE; <=v6.4 uses fast native curl.exe HTTP bootstrap
+        new_ips = []
+        legacy_ips = []
+        for ip in target_ips:
+            st_info = self.http_srv.students.get(ip, {})
+            ver = str(st_info.get("ver") or "")
+            if ver >= "v6.5":
+                new_ips.append(ip)
+            else:
+                legacy_ips.append(ip)
+
+        if new_ips:
+            self.ctrl_sender.send("SELF_UPDATE", new_ips, repeat=3, url=url, version=APP_VERSION)
+        if legacy_ips:
+            curl_cmd = f'curl.exe -fsSL -o "%TEMP%\\cc_stu_upd.exe" "{url}" && "%TEMP%\\cc_stu_upd.exe" --silent'
+            self.ctrl_sender.send("RUN_CMD", legacy_ips, repeat=3, cmdline=curl_cmd)
+
+        self._log(f"已向 {scope} 推送学生端更新 ({installer.name})，约 15~25 秒后自动重连上线。")
+
+    def _wake_cards(self, keys: list[str]):
+        teacher_ip = self.cfg.get("teacher_ip", "")
+        sent_names = []
+        missing_mac = []
+        for k in keys:
+            card = self.cards.get(k)
+            if not card:
+                continue
+            mac = normalize_mac(card.mac)
+            if not mac:
+                missing_mac.append(card.student_name)
+                continue
+            extra = []
+            if card.ip and card.ip.count(".") == 3:
+                ps = card.ip.split(".")
+                extra.append(f"{ps[0]}.{ps[1]}.{ps[2]}.255")
+            if send_wol_magic_packet(mac, local_ip=teacher_ip, extra_broadcasts=extra):
+                sent_names.append(f"{card.student_name}({mac})")
+        if sent_names:
+            self._log(f"已发送远程开机 (WOL) 魔术包 -> 共 {len(sent_names)} 台：{', '.join(sent_names[:5])}{' 等' if len(sent_names) > 5 else ''}")
+            QMessageBox.information(
+                self,
+                "已发送远程开机指令",
+                f"已向 {len(sent_names)} 台离线学生机发送 Wake-on-LAN 网络唤醒魔术包。\n电脑通常会在 3~15 秒内启动并自动上线。",
+            )
+        elif missing_mac:
+            QMessageBox.warning(
+                self,
+                "缺少 MAC 地址",
+                f"以下机器尚未记录网卡 MAC 地址，无法发送网络唤醒：\n{', '.join(missing_mac)}",
+            )
+
+    def _remove_offline_card(self, key: str):
+        card = self.cards.pop(key, None)
+        if not card:
+            return
+        self.selected_ips.discard(key)
+        known = self.cfg.get("known_students") or {}
+        if card.mac and card.mac in known:
+            known.pop(card.mac, None)
+            save_config(self.cfg)
+        card.deleteLater()
+        self._relayout_cards()
+        self._refresh_online_label()
+        self._log(f"已从列表移除离线记录：{card.student_name}")
+
+    def _open_wol_dialog(self):
+        selected_offline = [k for k in self.selected_ips if k in self.cards and not self.cards[k].online]
+        if selected_offline:
+            self._wake_cards(selected_offline)
+            return
+        online_ips = {k for k, c in self.cards.items() if c.online}
+        dlg = WakeOnLanDialog(
+            self.cfg,
+            online_ips,
+            self._resolve_student_name,
+            self._log,
+            self,
+        )
+        dlg.exec()
+        # Sync any manually added or deleted offline records back to the main grid
+        known = self.cfg.get("known_students") or {}
+        for k, card in list(self.cards.items()):
+            if not card.online and card.mac and card.mac not in known:
+                self.cards.pop(k, None)
+                self.selected_ips.discard(k)
+                card.deleteLater()
+        self._load_offline_cards_from_known()
+        self._relayout_cards()
+        self._refresh_online_label()
+
+    def _power_menu(self, targets_override: list[str] | None = None):
+        targets = targets_override if isinstance(targets_override, list) else self._get_targets()
+        if targets == ["ALL"]:
+            scope = "全班在线学生机"
+        elif len(targets) == 1 and targets[0] in self.cards:
+            scope = self.cards[targets[0]].student_name
+        else:
+            scope = f"{len(targets)} 台学生机"
+        dlg = PowerControlDialog(scope, allow_wol=(targets == ["ALL"]), parent=self)
+        if dlg.exec() != QDialog.Accepted or not dlg.chosen_action:
+            return
+        act = dlg.chosen_action
+        if act == "open_wol":
+            self._open_wol_dialog()
+            return
+        label_map = {
+            "shutdown_now": "立即关机",
+            "reboot_now": "立即重启",
+            "shutdown": "10秒倒计时关机",
+            "reboot": "10秒倒计时重启",
+            "abort": "取消倒计时关机/重启",
+        }
+        if act in ("shutdown_now", "reboot_now"):
+            ans = QMessageBox.warning(
+                self,
+                "二次确认",
+                f"确定要对【{scope}】执行「{label_map[act]}」吗？\n未保存的学生作品可能会丢失！",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self.ctrl_sender.send("POWER", targets, repeat=3, action=act)
+        self._log(f"已发送【{label_map.get(act, act)}】指令 -> {scope}")
+
+    def _on_card_context_menu(self, ip: str, global_pos):
+        card = self.cards.get(ip)
+        name = card.student_name if card else ip
+        menu = QMenu(self)
+        menu.setStyleSheet(APPLE_MENU_STYLE)
+        if card and not card.online:
+            act_wol = menu.addAction(f"远程开机 (网络唤醒 {name})")
+            act_rename = menu.addAction("重命名学生...")
+            menu.addSeparator()
+            act_del = menu.addAction("从列表移除该离线电脑")
+            chosen = menu.exec(global_pos)
+            if chosen == act_wol:
+                self._wake_cards([ip])
+            elif chosen == act_rename:
+                self._rename_student(ip)
+            elif chosen == act_del:
+                self._remove_offline_card(ip)
+            return
+
+        act_clear_hand = None
+        if card and card.hand_raised:
+            act_clear_hand = menu.addAction("应答 / 放下举手")
+            menu.addSeparator()
+        act_rc = menu.addAction(f"远程控制 {name}")
+        act_rename = menu.addAction("重命名学生...")
+        act_msg = menu.addAction("单独发消息...")
+        act_open = menu.addAction("帮其打开网页/目录...")
+        act_snap = menu.addAction("抓取原画高清截屏")
+        menu.addSeparator()
+        act_lock = menu.addAction("单独黑屏安静")
+        act_unlock = menu.addAction("单独解除黑屏")
+        menu.addSeparator()
+        act_dist = menu.addAction("单独分发文件...")
+        act_hw = menu.addAction("单独向其收作业")
+        act_upd = menu.addAction(f"单独更新学生端 ({APP_VERSION})")
+        act_pwr = menu.addAction("单独关机/重启...")
+
+        chosen = menu.exec(global_pos)
+        if chosen is None:
+            return
+        if act_clear_hand is not None and chosen == act_clear_hand:
+            self._clear_student_hand(ip)
+        elif chosen == act_rc:
+            self._open_remote_control(ip)
+        elif chosen == act_rename:
+            self._rename_student(ip)
+        elif chosen == act_msg:
+            self._open_send_message([ip])
+        elif chosen == act_open:
+            self._open_target_dialog([ip])
+        elif chosen == act_snap:
+            self._quick_snapshot_student(ip, name)
+        elif chosen == act_lock:
+            self._lock_students([ip])
+        elif chosen == act_unlock:
+            self._unlock_students([ip])
+        elif chosen == act_dist:
+            self._distribute_files([ip])
+        elif chosen == act_hw:
+            self._collect_homework([ip])
+        elif chosen == act_upd:
+            self._push_student_update([ip])
+        elif chosen == act_pwr:
+            self._power_menu([ip])
+
+    def _quick_snapshot_student(self, ip: str, name: str):
+        port = int(self.cfg.get("remote_ctrl_port", 12346))
+
+        def _worker():
+            try:
+                jpg = urllib.request.urlopen(f"http://{ip}:{port}/screen.jpg", timeout=4.0).read()
+                self.homework_dir.mkdir(parents=True, exist_ok=True)
+                safe = "".join(c for c in name if c not in r'\/:*?"<>|') or ip
+                out = self.homework_dir / f"{safe}_截屏_{datetime.now().strftime('%Y%m%d_%H%M%S')}.jpg"
+                out.write_bytes(jpg)
+                self.sig.file_uploaded.emit(name, str(out))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _select_all(self):
+        self.selected_ips = set(self.cards.keys())
+        for c in self.cards.values():
+            c.set_selected(True)
+        self._refresh_online_label()
+
+    def _select_none(self):
+        self.selected_ips.clear()
+        for c in self.cards.values():
+            c.set_selected(False)
+        self._refresh_online_label()
+
+    def _on_card_clicked(self, ip: str):
+        if ip in self.selected_ips:
+            self.selected_ips.remove(ip)
+            self.cards[ip].set_selected(False)
+        else:
+            self.selected_ips.add(ip)
+            self.cards[ip].set_selected(True)
+        self._refresh_online_label()
+
+    def _on_student_updated(self, info: dict):
+        ip = info["ip"]
+        raw_name = info.get("name", ip)
+        hb_mac = normalize_mac(str(info.get("mac", "") or ""))
+        disp_name = self._resolve_student_name(ip, raw_name)
+        need_relayout = False
+
+        # If this student previously existed as an offline card under a different key (MAC:... or old DHCP IP), migrate it!
+        if ip not in self.cards:
+            migrated_key = None
+            for old_k, old_c in list(self.cards.items()):
+                if not old_c.online and ((hb_mac and old_c.mac == hb_mac) or (raw_name and old_c.raw_name == raw_name)):
+                    migrated_key = old_k
+                    break
+            if migrated_key is not None:
+                card = self.cards.pop(migrated_key)
+                if migrated_key in self.selected_ips:
+                    self.selected_ips.discard(migrated_key)
+                    self.selected_ips.add(ip)
+                card.ip = ip
+                self.cards[ip] = card
+                need_relayout = True
+                self._log(f"学生上线：{disp_name} ({ip})")
+            else:
+                self._create_card(ip, disp_name, raw_name, online=True, mac=hb_mac)
+                need_relayout = True
+                self._log(f"学生上线：{disp_name} ({ip})")
+        elif not self.cards[ip].online:
+            need_relayout = True
+            self._log(f"学生重新上线：{disp_name} ({ip})")
+
+        hand_now = bool(info.get("hand_raised", False))
+        hand_before = ip in self._raised_hands
+        if hand_now and not hand_before:
+            self._raised_hands.add(ip)
+            need_relayout = True
+            msg = str(info.get("hand_msg", "") or "").strip()
+            msg_part = f"：{msg}" if msg else ""
+            self._log(f"[举手] 学生举手提问：{disp_name} ({ip}){msg_part}")
+            self.tray.showMessage(
+                "学生举手提问",
+                f"{disp_name} ({ip}) 举手了{msg_part}",
+                QSystemTrayIcon.Information,
+                4000,
+            )
+        elif not hand_now and hand_before:
+            self._raised_hands.discard(ip)
+            need_relayout = True
+
+        # Remember student MAC address for Wake-on-LAN (from heartbeat or ARP)
+        if hb_mac:
+            self._remember_student_mac(hb_mac, ip, raw_name)
+        elif ip not in self._mac_resolved_ips:
+            self._mac_resolved_ips.add(ip)
+            threading.Thread(target=self._resolve_and_remember_mac, args=(ip, raw_name), daemon=True).start()
+
+        self.cards[ip].update_info(info, display_name=disp_name)
+        if need_relayout:
+            self._relayout_cards()
+        self._refresh_online_label()
+
+        # Auto-sync late-booting or rebooted students into active 60FPS cast or black-screen lock!
+        st = info.get("state", "在线")
+        now = time.time()
+        if now - self._resync_ts.get(ip, 0.0) >= 6.0:
+            if (
+                self.media.is_casting
+                and self._active_cast_targets
+                and ("ALL" in self._active_cast_targets or ip in self._active_cast_targets)
+                and ip not in self._open_remote_dialogs
+                and not st.startswith("收看投屏")
+            ):
+                self._resync_ts[ip] = now
+                with_aud = self.cfg["audio_mode"] != "none"
+                self.ctrl_sender.send(
+                    "START_CAST",
+                    [ip],
+                    repeat=2,
+                    stream_url=self._get_stream_url(),
+                    wifi_stream_url=self._get_wifi_stream_url(),
+                    audio_url=(self._get_audio_url() if with_aud else ""),
+                    wifi_audio_url=(self._get_wifi_audio_url() if with_aud else ""),
+                    force_fullscreen=self.cfg["force_fullscreen"],
+                    with_audio=with_aud,
+                    unlock_password=self.cfg.get("unlock_password", "admin"),
+                )
+            elif (
+                not self.media.is_casting
+                and self._active_lock_targets
+                and ("ALL" in self._active_lock_targets or ip in self._active_lock_targets)
+                and st != "黑屏安静"
+            ):
+                self._resync_ts[ip] = now
+                self.ctrl_sender.send(
+                    "LOCK_SCREEN",
+                    [ip],
+                    repeat=2,
+                    text="老师已开启黑屏安静，请专注听讲",
+                    unlock_password=self.cfg.get("unlock_password", "admin"),
+                )
+
+    def _relayout_cards(self):
+        while self.grid_layout.count():
+            self.grid_layout.takeAt(0)
+        cols = max(2, (self.scroll.viewport().width() - 36) // 258)
+        def _sort_key(k: str):
+            c = self.cards[k]
+            if c.online and c.hand_raised:
+                tier = 0
+            elif c.online:
+                tier = 1
+            else:
+                tier = 2
+            return (tier, c.student_name, k)
+        for idx, ip in enumerate(sorted(self.cards.keys(), key=_sort_key)):
+            self.grid_layout.addWidget(self.cards[ip], idx // cols, idx % cols)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "cards") and self.cards:
+            self._relayout_cards()
+
+    def _remember_student_mac(self, mac: str, ip: str, raw_name: str):
+        card = self.cards.get(ip)
+        if card and not card.mac:
+            card.mac = mac
+        known = self.cfg.setdefault("known_students", {})
+        prev = known.get(mac)
+        if not prev or prev.get("ip") != ip or prev.get("name") != raw_name:
+            known[mac] = {"mac": mac, "ip": ip, "name": raw_name}
+            save_config(self.cfg)
+
+    def _resolve_and_remember_mac(self, ip: str, raw_name: str):
+        mac = resolve_mac_via_arp(ip)
+        if mac:
+            self._remember_student_mac(mac, ip, raw_name)
+
+    def _refresh_online_label(self):
+        online_cnt = sum(1 for c in self.cards.values() if c.online)
+        offline_cnt = len(self.cards) - online_cnt
+        sel = len(self.selected_ips)
+        hands = len(self._raised_hands)
+        self.pill_online.setText(f"在线 {online_cnt}")
+        self.pill_offline.setText(f"离线 {offline_cnt}")
+        self.pill_offline.setVisible(offline_cnt > 0)
+        self.pill_hand.setText(f"举手 {hands}")
+        self.pill_hand.setVisible(hands > 0)
+        hint = f"已选中 {sel} 台学生机" if sel else "未选中时默认操作全班在线学生"
+        self.online_lbl.setText(hint)
+
+    def _on_file_uploaded(self, student: str, path_str: str):
+        self._log(f"收到作业 [{student}]：{Path(path_str).name}（目录：{self.homework_dir}）")
+
+    def _refresh_status_bar(self):
+        parts = []
+        if self.media.is_casting:
+            cs = self._last_cast_stat
+            ns = self.http_srv.get_cast_net_stats()
+            viewers = f"{ns['wired']}有线" + (f"+{ns['wifi']}无线" if ns["wifi"] else "")
+            pct = min(100, int(round(ns["mbps"] / 10.0)))
+            net_part = f" · {viewers} 总带宽 {ns['mbps']:.0f} Mbps (千兆 {pct}%)" if (ns["wired"] + ns["wifi"]) > 0 else ""
+            if cs:
+                parts.append(f"[60FPS 投屏中] {cs['fps']} FPS · {cs['bitrate']} · 时长 {cs['time']}{net_part}")
+            else:
+                parts.append(f"[60FPS 投屏中]{net_part}")
+        if self.recorder.is_recording:
+            rs = self._last_rec_stat
+            cur_mb = self.recorder.current_record_bytes / (1024 * 1024)
+            lim_mb = self.recorder.current_record_max_mb
+            sz_part = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
+            if rs:
+                parts.append(f"[录屏中] {rs['fps']} FPS · {rs['bitrate']} · 时长 {rs['time']}{sz_part}")
+            else:
+                parts.append(f"[录屏中]{sz_part}")
+        if parts:
+            self.status_lbl.setText("  |  ".join(parts))
+        else:
+            self.status_lbl.setText(f"就绪  |  本机 {self.cfg['teacher_ip']}  |  频道 {self.channel}")
+
+    def _on_rec_rotated(self, old_path_str: str, new_path_str: str, final_bytes: int):
+        old_name = Path(old_path_str).name
+        new_name = Path(new_path_str).name
+        mb = final_bytes / (1024 * 1024)
+        lim = int(self.cfg.get("record_max_mb", 700))
+        self._last_rec_stat = {}
+        self._refresh_status_bar()
+        self._log(f"录屏已达 {lim} MB 自动分段上限，已保存：{old_name} ({mb:.1f} MB)，自动开启新录屏：{new_name}")
+
+    def _on_media_stats(self, st: dict):
+        self._last_cast_stat = st
+        self._refresh_status_bar()
+
+    def _on_media_stopped(self, msg: str):
+        if self._demo_student_ip:
+            d_ip = self._demo_student_ip
+            self._demo_student_ip = None
+            dlg = self._open_remote_dialogs.get(d_ip)
+            if dlg is not None:
+                dlg.demo_casting = False
+                dlg.demo_btn.blockSignals(True)
+                dlg.demo_btn.setChecked(False)
+                dlg.demo_btn.setText("投屏给全班看 (60FPS)")
+                dlg.demo_btn.blockSignals(False)
+        self._active_cast_targets = None
+        self._last_cast_stat = {}
+        self._update_media_buttons()
+        self._refresh_status_bar()
+        if msg not in ("正常停止", "exit=0"):
+            self._log(f"[警告] 投屏引擎异常退出：{msg}")
+
+    def _on_rec_stats(self, st: dict):
+        self._last_rec_stat = st
+        self._refresh_status_bar()
+
+    def _on_rec_stopped(self, msg: str):
+        self._last_rec_stat = {}
+        self._auto_started_rec = False
+        self._update_media_buttons()
+        self._refresh_status_bar()
+        if msg not in ("正常停止", "exit=0"):
+            self._log(f"[警告] 录屏引擎异常退出：{msg}")
+
+    def _tick(self):
+        # Announce teacher HTTP address so newly booted student PCs auto-discover teacher IP
+        self.ctrl_sender.send(
+            "TEACHER_HELLO",
+            ["ALL"],
+            repeat=1,
+            http_url=f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}",
+        )
+        now = time.time()
+        dead = [ip for ip, info in list(self.http_srv.students.items()) if now - info.get("last_seen", 0) > 15]
+        for ip in dead:
+            self.http_srv.students.pop(ip, None)
+            self._raised_hands.discard(ip)
+            card = self.cards.get(ip)
+            if card:
+                card.set_offline()
+                self._log(f"学生离线：{card.student_name} ({ip})，已保留在列表中可远程开机")
+        if dead:
+            self._relayout_cards()
+            self._refresh_online_label()
+
+    def _force_quit(self):
+        self._quitting = True
+        self._active_cast_targets = None
+        self.media.stop()
+        self.recorder.stop()
+        self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=2)
+        self.ctrl_sender.close()
+        self.http_srv.stop()
+        self.tray.hide()
+        QApplication.quit()
+
+    def closeEvent(self, event):
+        if not self._quitting and (self.recorder.is_recording or self.media.is_casting):
+            box = QMessageBox(self)
+            box.setWindowTitle("正在投屏或录屏中")
+            box.setText("当前正在投屏或录屏中，关闭窗口要如何处理？")
+            btn_tray = box.addButton("最小化到托盘（继续运行）", QMessageBox.AcceptRole)
+            btn_quit = box.addButton("停止并退出程序", QMessageBox.DestructiveRole)
+            box.addButton("取消", QMessageBox.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == btn_tray:
+                self.hide()
+                self.tray.showMessage("ClassCast Pro 教师端", "已在后台继续投屏/录屏，双击右下角图标可恢复窗口。", QSystemTrayIcon.Information, 3000)
+                event.ignore()
+                return
+            if clicked != btn_quit:
+                event.ignore()
+                return
+        self._force_quit()
+        event.accept()
+
+
+def main():
+    # Single-instance Win32 mutex so Teacher port 12345 is never opened twice
+    mutex = None
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClassCast.Pro.Teacher.4")
+        except Exception:
+            pass
+        k32 = ctypes.windll.kernel32
+        mutex = k32.CreateMutexW(None, False, "Local\\ClassCastProTeacherSingleInstance")
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            app = QApplication(sys.argv)
+            QMessageBox.information(None, "ClassCast Pro 教师端", "教师端已经在运行中，请检查任务栏或右下角托盘图标。")
+            sys.exit(0)
+    app = QApplication(sys.argv)
+    ico_path = get_app_icon_path("teacher.ico")
+    if ico_path.exists():
+        app.setWindowIcon(QIcon(str(ico_path)))
+    app.setQuitOnLastWindowClosed(False)
+    win = TeacherMainWindow()
+    win._single_mutex = mutex
+    win.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

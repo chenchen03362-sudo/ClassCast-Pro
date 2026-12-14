@@ -1,0 +1,1232 @@
+import base64
+import json
+import queue
+import socket
+import struct
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+
+from common.protocol import get_app_root
+
+
+def _ts_scan_video_idr_and_tables(chunk: bytes) -> tuple[bool, bytes, bytes]:
+    """Fast C-accelerated scan of 188-byte MPEG-TS packets for Video IDR (PID 0x0100 + RAI) and PAT/PMT."""
+    # C-speed fast-path: skip Python loop on ~95% of chunks that contain no PAT, PMT, or Video PUSI packet!
+    if (b"\x47\x40\x00" not in chunk) and (b"\x47\x50\x00" not in chunk) and (b"\x47\x41\x00" not in chunk):
+        return False, b"", b""
+    has_vid_idr = False
+    pat = b""
+    pmt = b""
+    n = len(chunk)
+    i = chunk.find(b"\x47")
+    while 0 <= i and i + 188 <= n:
+        if chunk[i] != 0x47:
+            i = chunk.find(b"\x47", i + 1)
+            continue
+        pid = ((chunk[i + 1] & 0x1F) << 8) | chunk[i + 2]
+        if pid == 0x0000:
+            pat = chunk[i : i + 188]
+        elif pid == 0x1000:
+            pmt = chunk[i : i + 188]
+        elif pid == 0x0100:
+            afc = (chunk[i + 3] >> 4) & 0x03
+            if afc in (2, 3):
+                afl = chunk[i + 4]
+                if afl >= 1 and (chunk[i + 5] & 0x40):
+                    has_vid_idr = True
+        i += 188
+    return has_vid_idr, pat, pmt
+
+
+def _ts_has_idr(chunk: bytes) -> bool:
+    return _ts_scan_video_idr_and_tables(chunk)[0]
+
+
+class _TsClient:
+    __slots__ = ("q", "await_idr")
+
+    def __init__(self, maxsize: int = 32, await_idr: bool = False):
+        self.q: queue.Queue = queue.Queue(maxsize=maxsize)
+        self.await_idr: bool = await_idr
+
+
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class TeacherHttpServer:
+    """Built-in Gigabit HTTP server for lossless HTTP-TS broadcast fanout, heartbeats, thumbnails, and file transfer."""
+
+    def __init__(
+        self,
+        port: int = 12345,
+        on_student_update: Optional[Callable[[dict], None]] = None,
+        on_file_uploaded: Optional[Callable[[str, Path], None]] = None,
+        on_poll_vote: Optional[Callable[[dict], None]] = None,
+        on_transfer_progress: Optional[Callable[[dict], None]] = None,
+        upload_dir: Optional[Path] = None,
+        channel: int = 1,
+        teacher_ip: str = "",
+    ):
+        self.port = port
+        self.channel = max(1, min(32, int(channel or 1)))
+        self.teacher_ip = (teacher_ip or "").strip()
+        self.on_student_update = on_student_update
+        self.on_file_uploaded = on_file_uploaded
+        self.on_poll_vote = on_poll_vote
+        self.on_transfer_progress = on_transfer_progress
+        self.students: dict[str, dict] = {}  # ip -> info dict
+        self.shared_files: dict[str, Path] = {}  # file_id -> Path
+        self.transfers: dict[str, dict] = {}  # tid -> {title, total_bytes, empty_dirs, items: [{idx, rel, path, size}]}
+        self.upload_dir = upload_dir or (Path.home() / "Desktop" / "学生提交作业")
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._ts_clients: set[_TsClient] = set()
+        self._ts_live_gop: list[bytes] = []
+        self._ts_live_gop_ts: float = 0.0
+        self._ts_pat: bytes = b""
+        self._ts_pmt: bytes = b""
+        self._ts_lock = threading.Lock()
+        self._wifi_ts_clients: set[_TsClient] = set()
+        self._wifi_live_gop: list[bytes] = []
+        self._wifi_live_gop_ts: float = 0.0
+        self._wifi_pat: bytes = b""
+        self._wifi_pmt: bytes = b""
+        self._wifi_ts_lock = threading.Lock()
+        self._pcm_queues: set[queue.Queue] = set()
+        self._wifi_pcm_queues: set[queue.Queue] = set()
+        self._pcm_lock = threading.Lock()
+        self._tx_bytes_wired: int = 0
+        self._tx_bytes_wifi: int = 0
+        self._tx_last_ts: float = time.perf_counter()
+        self._tx_last_total: int = 0
+        self._ts_drop_count: int = 0
+        self._stu_queues: set[queue.Queue] = set()
+        self._stu_lock = threading.Lock()
+        self._stu_relay_ev: Optional[threading.Event] = None
+        self._stu_relay_gen: int = 0
+        self._stu_relay_resp = None
+        self._stu_relay_ip: Optional[str] = None
+        self._cmd_lock = threading.Lock()
+        self._cmd_seq: int = 0
+        self._cmd_log: list[tuple[int, float, dict]] = []  # (seq, expire_ts, msg)
+        # Reverse-tunnel remote control buffers (for Wi-Fi laptops whose inbound :12346 is blocked by firewall/AP!)
+        self._rev_lock = threading.Lock()
+        self._rev_frames: dict[str, tuple[int, bytes]] = {}  # ip -> (seq, jpg_bytes)
+        self._rev_conds: dict[str, threading.Condition] = {}  # ip -> Condition notified on new frame
+        self._rev_input_qs: dict[str, queue.Queue] = {}  # ip -> Queue of input event dicts
+        self._rev_audio_qs: dict[str, set[queue.Queue]] = {}  # ip -> set of PCM subscriber queues
+        self._server: Optional[ThreadingHTTPServer] = None
+
+    def _get_rev_cond(self, ip: str) -> threading.Condition:
+        with self._rev_lock:
+            c = self._rev_conds.get(ip)
+            if c is None:
+                c = threading.Condition()
+                self._rev_conds[ip] = c
+            return c
+
+    def _get_rev_input_q(self, ip: str) -> queue.Queue:
+        with self._rev_lock:
+            q = self._rev_input_qs.get(ip)
+            if q is None:
+                q = queue.Queue(maxsize=256)
+                self._rev_input_qs[ip] = q
+            return q
+
+    def push_rev_frame(self, ip: str, jpg: bytes) -> None:
+        cond = self._get_rev_cond(ip)
+        with cond:
+            prev_seq = self._rev_frames.get(ip, (0, b""))[0]
+            self._rev_frames[ip] = (prev_seq + 1, jpg)
+            cond.notify_all()
+
+    def push_rev_audio(self, ip: str, pcm: bytes) -> None:
+        with self._rev_lock:
+            qs = list(self._rev_audio_qs.get(ip) or ())
+        for q in qs:
+            try:
+                q.put_nowait(pcm)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(pcm)
+                except queue.Full:
+                    pass
+
+    def push_rev_input(self, ip: str, evt: dict) -> None:
+        q = self._get_rev_input_q(ip)
+        try:
+            q.put_nowait(evt)
+        except queue.Full:
+            try:
+                q.get_nowait()
+                q.put_nowait(evt)
+            except Exception:
+                pass
+
+    def enqueue_command(self, msg: dict, ttl_sec: float = 25.0) -> int:
+        """Record a control command for TCP unicast delivery to Wi-Fi / cross-VLAN students."""
+        now = time.time()
+        with self._cmd_lock:
+            self._cmd_seq += 1
+            seq = self._cmd_seq
+            self._cmd_log.append((seq, now + ttl_sec, msg))
+            if len(self._cmd_log) > 64:
+                self._cmd_log = self._cmd_log[-64:]
+            return seq
+
+    def pull_commands(self, last_seq: int, student_ip: str, student_name: str) -> tuple[int, list[dict]]:
+        now = time.time()
+        with self._cmd_lock:
+            cur_seq = self._cmd_seq
+            if last_seq < 0:
+                return cur_seq, []
+            if last_seq > cur_seq:
+                last_seq = 0
+            out: list[dict] = []
+            for seq, exp, msg in self._cmd_log:
+                if seq <= last_seq or exp < now:
+                    continue
+                targets = msg.get("targets", ["ALL"])
+                if "ALL" in targets or student_ip in targets or (student_name and student_name in targets):
+                    out.append(msg)
+            return cur_seq, out
+
+    def start_student_relay(self, student_ip: str, remote_port: int = 12346, quality: str = "hd") -> None:
+        with self._stu_lock:
+            if self._stu_relay_ev is not None:
+                self._stu_relay_ev.set()
+            old_resp = self._stu_relay_resp
+            self._stu_relay_resp = None
+            old_qs = list(self._stu_queues)
+            self._stu_queues.clear()
+            self._stu_relay_gen += 1
+            gen = self._stu_relay_gen
+            ev = threading.Event()
+            self._stu_relay_ev = ev
+            self._stu_relay_ip = student_ip
+        if old_resp is not None:
+            try:
+                old_resp.close()
+            except Exception:
+                pass
+        for q in old_qs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+        threading.Thread(
+            target=self._run_student_relay,
+            args=(student_ip, remote_port, quality, ev, gen),
+            daemon=True,
+        ).start()
+
+    def stop_student_relay(self) -> None:
+        with self._stu_lock:
+            if self._stu_relay_ev is not None:
+                self._stu_relay_ev.set()
+                self._stu_relay_ev = None
+            self._stu_relay_gen += 1
+            old_resp = self._stu_relay_resp
+            self._stu_relay_resp = None
+            self._stu_relay_ip = None
+            old_qs = list(self._stu_queues)
+            self._stu_queues.clear()
+        if old_resp is not None:
+            try:
+                old_resp.close()
+            except Exception:
+                pass
+        for q in old_qs:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def _run_student_relay(
+        self,
+        student_ip: str,
+        remote_port: int,
+        quality: str,
+        ev: threading.Event,
+        gen: int,
+    ) -> None:
+        import urllib.request
+        url = f"http://{student_ip}:{remote_port}/live.ts?q={quality}"
+        while not ev.is_set():
+            resp = None
+            try:
+                resp = urllib.request.urlopen(url, timeout=6.0)
+                with self._stu_lock:
+                    if ev.is_set() or gen != self._stu_relay_gen:
+                        break
+                    self._stu_relay_resp = resp
+                while not ev.is_set():
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    with self._stu_lock:
+                        if ev.is_set() or gen != self._stu_relay_gen:
+                            break
+                        qs = list(self._stu_queues)
+                    dead = []
+                    for q in qs:
+                        try:
+                            q.put_nowait(chunk)
+                        except queue.Full:
+                            dead.append(q)
+                    if dead:
+                        with self._stu_lock:
+                            for q in dead:
+                                self._stu_queues.discard(q)
+                        for q in dead:
+                            try:
+                                while not q.empty():
+                                    q.get_nowait()
+                                q.put_nowait(None)
+                            except Exception:
+                                pass
+            except Exception:
+                if not ev.is_set():
+                    time.sleep(0.3)
+            finally:
+                with self._stu_lock:
+                    if self._stu_relay_resp is resp:
+                        self._stu_relay_resp = None
+                if resp:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+    def get_cast_net_stats(self) -> dict:
+        """Return live wired/Wi-Fi viewer counts, aggregate fanout Mbps, and drop counter."""
+        now = time.perf_counter()
+        with self._ts_lock:
+            n_wired = len(self._ts_clients)
+        with self._wifi_ts_lock:
+            n_wifi = len(self._wifi_ts_clients)
+        tot = self._tx_bytes_wired + self._tx_bytes_wifi
+        dt = max(0.05, now - self._tx_last_ts)
+        mbps = max(0.0, (tot - self._tx_last_total) * 8.0 / dt / 1e6)
+        if dt >= 0.8:
+            self._tx_last_ts = now
+            self._tx_last_total = tot
+        return {
+            "wired": n_wired,
+            "wifi": n_wifi,
+            "mbps": mbps,
+            "drops": self._ts_drop_count,
+        }
+
+    def push_ts_chunk(self, chunk: bytes) -> None:
+        is_idr, pat, pmt = _ts_scan_video_idr_and_tables(chunk)
+        now = time.perf_counter()
+        with self._ts_lock:
+            if pat:
+                self._ts_pat = pat
+            if pmt:
+                self._ts_pmt = pmt
+            tables = self._ts_pat + self._ts_pmt
+            if is_idr:
+                self._ts_live_gop = ([tables] if tables else []) + [chunk]
+                self._ts_live_gop_ts = now
+            elif self._ts_live_gop and len(self._ts_live_gop) < 40:
+                self._ts_live_gop.append(chunk)
+            clients = list(self._ts_clients)
+        if not clients:
+            return
+        clen = len(chunk)
+        for c in clients:
+            if c.await_idr:
+                if not is_idr:
+                    continue
+                c.await_idr = False
+                if tables:
+                    try:
+                        c.q.put_nowait(tables)
+                    except queue.Full:
+                        pass
+            try:
+                c.q.put_nowait(chunk)
+                self._tx_bytes_wired += clen
+            except queue.Full:
+                self._ts_drop_count += 1
+                # Client truly stalled >~600ms: drain stale backlog and snap cleanly to next Video IDR
+                try:
+                    while True:
+                        c.q.get_nowait()
+                except queue.Empty:
+                    pass
+                if is_idr:
+                    if tables:
+                        try:
+                            c.q.put_nowait(tables)
+                        except queue.Full:
+                            pass
+                    try:
+                        c.q.put_nowait(chunk)
+                    except queue.Full:
+                        pass
+                else:
+                    c.await_idr = True
+
+    def close_all_ts_clients(self) -> None:
+        with self._ts_lock:
+            clients = list(self._ts_clients)
+            self._ts_live_gop = []
+            self._ts_live_gop_ts = 0.0
+            self._ts_pat = b""
+            self._ts_pmt = b""
+        for c in clients:
+            try:
+                while True:
+                    c.q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                c.q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def push_wifi_ts_chunk(self, chunk: bytes) -> None:
+        is_idr, pat, pmt = _ts_scan_video_idr_and_tables(chunk)
+        now = time.perf_counter()
+        with self._wifi_ts_lock:
+            if pat:
+                self._wifi_pat = pat
+            if pmt:
+                self._wifi_pmt = pmt
+            tables = self._wifi_pat + self._wifi_pmt
+            if is_idr:
+                self._wifi_live_gop = ([tables] if tables else []) + [chunk]
+                self._wifi_live_gop_ts = now
+            elif self._wifi_live_gop and len(self._wifi_live_gop) < 64:
+                self._wifi_live_gop.append(chunk)
+            clients = list(self._wifi_ts_clients)
+        for c in clients:
+            if c.await_idr:
+                if not is_idr:
+                    continue
+                c.await_idr = False
+                if tables:
+                    try:
+                        c.q.put_nowait(tables)
+                    except queue.Full:
+                        pass
+            try:
+                c.q.put_nowait(chunk)
+            except queue.Full:
+                try:
+                    while True:
+                        c.q.get_nowait()
+                except queue.Empty:
+                    pass
+                if is_idr:
+                    if tables:
+                        try:
+                            c.q.put_nowait(tables)
+                        except queue.Full:
+                            pass
+                    try:
+                        c.q.put_nowait(chunk)
+                    except queue.Full:
+                        pass
+                else:
+                    c.await_idr = True
+
+    def close_all_wifi_ts_clients(self) -> None:
+        with self._wifi_ts_lock:
+            clients = list(self._wifi_ts_clients)
+            self._wifi_live_gop = []
+            self._wifi_live_gop_ts = 0.0
+            self._wifi_pat = b""
+            self._wifi_pmt = b""
+        for c in clients:
+            try:
+                while True:
+                    c.q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                c.q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def push_pcm_chunk(self, chunk: bytes) -> None:
+        with self._pcm_lock:
+            qs = list(self._pcm_queues)
+            wqs = list(self._wifi_pcm_queues)
+        for q in qs:
+            try:
+                q.put_nowait(chunk)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(chunk)
+                except queue.Full:
+                    pass
+        if wqs and len(chunk) >= 8:
+            # Downsample 48kHz stereo s16le -> 24kHz mono s16le (4x smaller = 48 KB/s for Wi-Fi laptops!)
+            try:
+                arr = np.frombuffer(chunk, dtype=np.int16).reshape(-1, 2)
+                mono_24k = ((arr[::2, 0].astype(np.int32) + arr[::2, 1].astype(np.int32)) >> 1).astype(np.int16).tobytes()
+                for q in wqs:
+                    try:
+                        q.put_nowait(mono_24k)
+                    except queue.Full:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            q.put_nowait(mono_24k)
+                        except queue.Full:
+                            pass
+            except Exception:
+                pass
+
+    def close_all_pcm_clients(self) -> None:
+        with self._pcm_lock:
+            qs = list(self._pcm_queues) + list(self._wifi_pcm_queues)
+        for q in qs:
+            try:
+                while True:
+                    q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def register_file(self, file_path: Path) -> tuple[str, str]:
+        fid = uuid.uuid4().hex[:10]
+        with self._lock:
+            self.shared_files[fid] = file_path
+        return fid, file_path.name
+
+    def register_transfer(
+        self,
+        title: str,
+        file_entries: list[tuple[str, Path]],
+        empty_dirs: Optional[list[str]] = None,
+    ) -> dict:
+        """Register a multi-file or folder batch transfer for zero-copy streaming download."""
+        tid = uuid.uuid4().hex[:10]
+        items = []
+        total_bytes = 0
+        for idx, (rel_posix, fpath) in enumerate(file_entries):
+            try:
+                sz = fpath.stat().st_size
+            except Exception:
+                sz = 0
+            items.append({"idx": idx, "rel": rel_posix, "path": fpath, "size": sz})
+            total_bytes += sz
+        record = {
+            "tid": tid,
+            "title": title,
+            "total_bytes": total_bytes,
+            "empty_dirs": list(empty_dirs or []),
+            "items": items,
+        }
+        with self._lock:
+            self.transfers[tid] = record
+            # Keep last 30 transfers in memory
+            if len(self.transfers) > 30:
+                oldest = next(iter(self.transfers))
+                self.transfers.pop(oldest, None)
+        return {
+            "tid": tid,
+            "title": title,
+            "total_files": len(items),
+            "total_bytes": total_bytes,
+        }
+
+    def start(self) -> None:
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/api/ping":
+                    body = b"OK"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if parsed.path == "/api/rev_audio":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [""])[0]
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/L16; rate=48000; channels=2")
+                    self.send_header("X-Audio-Rate", "48000")
+                    self.send_header("X-Audio-Channels", "2")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    q: queue.Queue = queue.Queue(maxsize=16)
+                    with parent._rev_lock:
+                        parent._rev_audio_qs.setdefault(sip, set()).add(q)
+                    sendall = self.connection.sendall
+                    try:
+                        while True:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            sendall(chunk)
+                    except Exception:
+                        pass
+                    finally:
+                        with parent._rev_lock:
+                            s = parent._rev_audio_qs.get(sip)
+                            if s is not None:
+                                s.discard(q)
+                    return
+
+                if parsed.path == "/api/rev_stream":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [""])[0]
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    cond = parent._get_rev_cond(sip)
+                    last_seq = 0
+                    try:
+                        while True:
+                            with cond:
+                                cur = parent._rev_frames.get(sip)
+                                if cur is None or cur[0] == last_seq:
+                                    cond.wait(timeout=3.0)
+                                    cur = parent._rev_frames.get(sip)
+                                if cur is None or cur[0] == last_seq:
+                                    continue
+                                last_seq, jpg = cur
+                            pkt = (
+                                b"--frame\r\n"
+                                b"Content-Type: image/jpeg\r\n"
+                                + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                                + jpg
+                                + b"\r\n"
+                            )
+                            self.wfile.write(pkt)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    return
+
+                if parsed.path == "/api/rev_input_stream":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [self.client_address[0]])[0]
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    q = parent._get_rev_input_q(sip)
+                    try:
+                        while True:
+                            try:
+                                evt = q.get(timeout=2.0)
+                                line = (json.dumps(evt, separators=(",", ":")) + "\n").encode("utf-8")
+                            except queue.Empty:
+                                line = b"\n"  # keep-alive heartbeat
+                            self.wfile.write(line)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    return
+
+                if parsed.path == "/api/rev_input_poll":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [self.client_address[0]])[0]
+                    q = parent._get_rev_input_q(sip)
+                    batch = []
+                    try:
+                        first = q.get(timeout=1.5)
+                        batch.append(first)
+                        while len(batch) < 32:
+                            try:
+                                batch.append(q.get_nowait())
+                            except queue.Empty:
+                                break
+                    except queue.Empty:
+                        pass
+                    data = json.dumps({"cmds": batch}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                if parsed.path == "/live_audio_wifi.pcm":
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/L16; rate=24000; channels=1")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    q: queue.Queue = queue.Queue(maxsize=16)
+                    with parent._pcm_lock:
+                        parent._wifi_pcm_queues.add(q)
+                    sendall = self.connection.sendall
+                    try:
+                        while True:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            batch = [chunk]
+                            while len(batch) < 8:
+                                try:
+                                    nxt = q.get_nowait()
+                                    if nxt is None:
+                                        chunk = None
+                                        break
+                                    batch.append(nxt)
+                                except queue.Empty:
+                                    break
+                            sendall(batch[0] if len(batch) == 1 else b"".join(batch))
+                            if chunk is None:
+                                break
+                    except Exception:
+                        pass
+                    finally:
+                        with parent._pcm_lock:
+                            parent._wifi_pcm_queues.discard(q)
+                    return
+
+                if parsed.path == "/live_wifi.ts":
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        # Larger send buffer & queue (~2.0s jitter tolerance at 1.8Mbps) for campus Wi-Fi laptops!
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    now = time.perf_counter()
+                    with parent._wifi_ts_lock:
+                        fresh_gop = (
+                            list(parent._wifi_live_gop)
+                            if (parent._wifi_live_gop and (now - parent._wifi_live_gop_ts) <= 0.8)
+                            else []
+                        )
+                        client = _TsClient(maxsize=192, await_idr=(not bool(fresh_gop)))
+                        for g_chunk in fresh_gop:
+                            try:
+                                client.q.put_nowait(g_chunk)
+                            except queue.Full:
+                                break
+                        parent._wifi_ts_clients.add(client)
+                    sendall = self.connection.sendall
+                    try:
+                        while True:
+                            chunk = client.q.get(timeout=8.0)
+                            if chunk is None:
+                                break
+                            batch = [chunk]
+                            while len(batch) < 16:
+                                try:
+                                    nxt = client.q.get_nowait()
+                                    if nxt is None:
+                                        chunk = None
+                                        break
+                                    batch.append(nxt)
+                                except queue.Empty:
+                                    break
+                            payload = batch[0] if len(batch) == 1 else b"".join(batch)
+                            sendall(payload)
+                            parent._tx_bytes_wifi += len(payload)
+                            if chunk is None:
+                                break
+                    except Exception:
+                        pass
+                    finally:
+                        with parent._wifi_ts_lock:
+                            parent._wifi_ts_clients.discard(client)
+                    return
+
+                if parsed.path == "/live.ts":
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        # 512KB kernel send buffer absorbs full 450KB 24Mbps IDR bursts without stalling Python!
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 524288)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    now = time.perf_counter()
+                    with parent._ts_lock:
+                        # If a very fresh IDR GOP (< 220ms old) is cached, seed it for instant 0ms decode;
+                        # otherwise wait for the next IDR (<= 500ms away) so student joins right on live edge!
+                        fresh_gop = (
+                            list(parent._ts_live_gop)
+                            if (parent._ts_live_gop and (now - parent._ts_live_gop_ts) <= 0.22)
+                            else []
+                        )
+                        # 160 chunks (~2.4MB @ 15KB/chunk = ~800ms at 24Mbps): ZERO burst drops on 24M IDR spikes!
+                        client = _TsClient(maxsize=160, await_idr=(not bool(fresh_gop)))
+                        for g_chunk in fresh_gop:
+                            try:
+                                client.q.put_nowait(g_chunk)
+                            except queue.Full:
+                                break
+                        parent._ts_clients.add(client)
+                    sendall = self.connection.sendall
+                    try:
+                        while True:
+                            chunk = client.q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            # Coalesce queued burst chunks into ONE raw TCP sendall() (cuts syscalls & GIL by ~6x!)
+                            batch = [chunk]
+                            while len(batch) < 16:
+                                try:
+                                    nxt = client.q.get_nowait()
+                                    if nxt is None:
+                                        chunk = None
+                                        break
+                                    batch.append(nxt)
+                                except queue.Empty:
+                                    break
+                            sendall(batch[0] if len(batch) == 1 else b"".join(batch))
+                            if chunk is None:
+                                break
+                    except Exception:
+                        pass
+                    finally:
+                        with parent._ts_lock:
+                            parent._ts_clients.discard(client)
+                    return
+
+                if parsed.path == "/live_audio.pcm":
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/L16; rate=48000; channels=2")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    q: queue.Queue = queue.Queue(maxsize=12)
+                    with parent._pcm_lock:
+                        parent._pcm_queues.add(q)
+                    sendall = self.connection.sendall
+                    try:
+                        while True:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            batch = [chunk]
+                            while len(batch) < 8:
+                                try:
+                                    nxt = q.get_nowait()
+                                    if nxt is None:
+                                        chunk = None
+                                        break
+                                    batch.append(nxt)
+                                except queue.Empty:
+                                    break
+                            sendall(batch[0] if len(batch) == 1 else b"".join(batch))
+                            if chunk is None:
+                                break
+                    except Exception:
+                        pass
+                    finally:
+                        with parent._pcm_lock:
+                            parent._pcm_queues.discard(q)
+                    return
+
+                if parsed.path == "/student_live.ts":
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                    except Exception:
+                        pass
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    q: queue.Queue = queue.Queue(maxsize=48)
+                    with parent._stu_lock:
+                        my_gen = parent._stu_relay_gen
+                        my_ev = parent._stu_relay_ev
+                        parent._stu_queues.add(q)
+                    try:
+                        while my_ev is not None and not my_ev.is_set() and my_gen == parent._stu_relay_gen:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        with parent._stu_lock:
+                            parent._stu_queues.discard(q)
+                    return
+
+                if parsed.path.startswith("/transfer/"):
+                    parts = parsed.path.strip("/").split("/")
+                    if len(parts) == 3:
+                        tid, sub = parts[1], parts[2]
+                        with parent._lock:
+                            tr = parent.transfers.get(tid)
+                        if tr is not None:
+                            if sub == "manifest":
+                                manifest = {
+                                    "tid": tr["tid"],
+                                    "title": tr["title"],
+                                    "total_bytes": tr["total_bytes"],
+                                    "empty_dirs": tr["empty_dirs"],
+                                    "files": [
+                                        {"idx": it["idx"], "rel": it["rel"], "size": it["size"]}
+                                        for it in tr["items"]
+                                    ],
+                                }
+                                data = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(data)))
+                                self.end_headers()
+                                self.wfile.write(data)
+                                return
+                            try:
+                                idx = int(sub)
+                                item = tr["items"][idx]
+                                fpath: Path = item["path"]
+                                if fpath.exists() and fpath.is_file():
+                                    fsize = fpath.stat().st_size
+                                    self.send_response(200)
+                                    self.send_header("Content-Type", "application/octet-stream")
+                                    self.send_header("Content-Length", str(fsize))
+                                    self.end_headers()
+                                    with open(fpath, "rb") as f:
+                                        while True:
+                                            chunk = f.read(1048576)  # 1 MB streaming chunks for multi-GB files
+                                            if not chunk:
+                                                break
+                                            self.wfile.write(chunk)
+                                    return
+                            except Exception:
+                                pass
+
+                if parsed.path.startswith("/files/"):
+                    parts = parsed.path.split("/")
+                    if len(parts) >= 3:
+                        fid = parts[2]
+                        with parent._lock:
+                            fpath = parent.shared_files.get(fid)
+                        if fpath and fpath.exists():
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(fpath.stat().st_size))
+                            self.end_headers()
+                            with open(fpath, "rb") as f:
+                                while True:
+                                    chunk = f.read(1048576)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                            return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_POST(self):
+                parsed = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length", "0"))
+
+                if parsed.path == "/api/heartbeat":
+                    body = self.rfile.read(length)
+                    try:
+                        info = json.loads(body.decode("utf-8"))
+                        stu_ch = int(info.get("channel", 1))
+                        if stu_ch != parent.channel:
+                            # Different classroom channel -> ignore cleanly so classes never cross-talk
+                            resp_bytes = json.dumps({"ok": True, "ignored_channel": True, "seq": -1, "cmds": []}).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(resp_bytes)))
+                            self.end_headers()
+                            self.wfile.write(resp_bytes)
+                            return
+                        ip = info.get("ip") or self.client_address[0]
+                        if ip in ("127.0.0.1", parent.teacher_ip) and parent.teacher_ip:
+                            # Never allow the Teacher PC itself to register as a student (prevents hall-of-mirrors cast!)
+                            resp_bytes = json.dumps({"ok": True, "ignored_self": True, "seq": -1, "cmds": []}).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(resp_bytes)))
+                            self.end_headers()
+                            self.wfile.write(resp_bytes)
+                            return
+                        info["ip"] = ip
+                        info["last_seen"] = time.time()
+                        thumb_b64 = info.pop("thumb_b64", None)
+                        if thumb_b64:
+                            info["thumb_bytes"] = base64.b64decode(thumb_b64)
+                        with parent._lock:
+                            prev = parent.students.get(ip, {})
+                            if "thumb_bytes" not in info and "thumb_bytes" in prev:
+                                info["thumb_bytes"] = prev["thumb_bytes"]
+                            parent.students[ip] = info
+                        if parent.on_student_update:
+                            parent.on_student_update(info)
+                        last_seq = int(info.get("last_seq", -1))
+                        cur_seq, cmds = parent.pull_commands(last_seq, ip, str(info.get("name", "")))
+                        resp_bytes = json.dumps({"ok": True, "seq": cur_seq, "cmds": cmds}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception:
+                        self.send_response(400)
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/rev_audio_stream":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [self.client_address[0]])[0]
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    try:
+                        while True:
+                            chunk = self.rfile.read(1920)
+                            if not chunk:
+                                break
+                            parent.push_rev_audio(sip, chunk)
+                    except Exception:
+                        pass
+                    try:
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        pass
+                    return
+
+                if parsed.path == "/api/rev_frame_stream":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [self.client_address[0]])[0]
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    try:
+                        while True:
+                            hdr = self.rfile.read(4)
+                            if len(hdr) < 4:
+                                break
+                            flen = struct.unpack(">I", hdr)[0]
+                            if flen == 0 or flen > 4_000_000:
+                                break
+                            jpg = self.rfile.read(flen)
+                            if len(jpg) < flen:
+                                break
+                            parent.push_rev_frame(sip, jpg)
+                    except Exception:
+                        pass
+                    try:
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        pass
+                    return
+
+                if parsed.path == "/api/rev_frame":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [self.client_address[0]])[0]
+                    jpg = self.rfile.read(length) if length > 0 else b""
+                    if jpg:
+                        parent.push_rev_frame(sip, jpg)
+                    ok_b = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(ok_b)))
+                    self.end_headers()
+                    self.wfile.write(ok_b)
+                    return
+
+                if parsed.path == "/api/rev_input":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = qs.get("ip", [""])[0]
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        evt = json.loads(body.decode("utf-8"))
+                        if sip:
+                            parent.push_rev_input(sip, evt)
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/poll_vote":
+                    body = self.rfile.read(length)
+                    try:
+                        vote = json.loads(body.decode("utf-8"))
+                        vote["ip"] = vote.get("ip") or self.client_address[0]
+                        if parent.on_poll_vote:
+                            parent.on_poll_vote(vote)
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/transfer_progress":
+                    body = self.rfile.read(length)
+                    try:
+                        prog = json.loads(body.decode("utf-8"))
+                        prog["ip"] = prog.get("ip") or self.client_address[0]
+                        if parent.on_transfer_progress:
+                            parent.on_transfer_progress(prog)
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/upload":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    student = qs.get("student", [self.client_address[0]])[0]
+                    filename = qs.get("filename", [f"file_{int(time.time())}"])[0]
+                    relpath = qs.get("relpath", [""])[0]
+                    safe_student = "".join(c for c in student if c not in r'\/:*?"<>|') or "unknown"
+                    dest_dir = parent.upload_dir / safe_student
+                    if relpath:
+                        rel_parts = [p for p in Path(relpath.replace("\\", "/")).parts if p not in ("", ".", "..", "/", "\\")]
+                        if rel_parts:
+                            dest = dest_dir.joinpath(*rel_parts)
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                        else:
+                            dest_dir.mkdir(parents=True, exist_ok=True)
+                            dest = dest_dir / Path(filename).name
+                    else:
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        dest = dest_dir / Path(filename).name
+                    if dest.exists():
+                        # If file is currently locked by teacher, save alongside without failing
+                        try:
+                            with open(dest, "ab"):
+                                pass
+                        except PermissionError:
+                            stem, suf = dest.stem, dest.suffix
+                            for idx in range(2, 1000):
+                                cand = dest.parent / f"{stem}_{idx}{suf}"
+                                if not cand.exists():
+                                    dest = cand
+                                    break
+
+                    remaining = length
+                    with open(dest, "wb") as f:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(1048576, remaining))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            remaining -= len(chunk)
+
+                    if parent.on_file_uploaded:
+                        parent.on_file_uploaded(safe_student, dest)
+                    ok_b = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(ok_b)))
+                    self.end_headers()
+                    self.wfile.write(ok_b)
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self._server = _ReuseThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def stop(self) -> None:
+        if self._server:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None

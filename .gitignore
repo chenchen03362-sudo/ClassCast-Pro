@@ -1,0 +1,33 @@
+# Build outputs & installers (large binaries)
+dist/
+build_tmp/
+Release_安装包/
+*.spec
+*.exe
+*.dll
+*.zip
+
+# Third-party bundled runtimes (download separately, see README)
+bin/
+student/mpv/
+
+# Recordings & local runtime configs (privacy)
+Recordings/
+*.mp4
+config.json
+classcast_config.json
+*.log
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

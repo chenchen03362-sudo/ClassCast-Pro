@@ -1,0 +1,3246 @@
+import base64
+import collections
+import ctypes
+import ctypes.wintypes as wt
+import http.client
+import io
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+APP_DIR = Path(__file__).resolve().parent.parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+import mss
+import numpy as np
+from PIL import Image, ImageDraw, ImageGrab
+from PySide6.QtCore import QAbstractNativeEventFilter, Qt, QTimer, Signal, QObject
+
+# Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
+urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+from PySide6.QtGui import QAction, QGuiApplication, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QDialog,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QMenu,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QSystemTrayIcon,
+    QVBoxLayout,
+    QWidget,
+)
+
+from common.protocol import (
+    APP_VERSION,
+    MulticastControlListener,
+    channel_to_multicast_ip,
+    detect_lan_ip,
+    get_app_root,
+    load_config,
+    resolve_mac_via_arp,
+    save_config,
+)
+from common.win_integration import (
+    STUDENT_TASK_NAME,
+    get_app_icon_path,
+    is_admin,
+    is_autostart_registered,
+    register_autostart_task,
+    remove_legacy_run_key,
+)
+
+user32 = ctypes.windll.user32
+
+WH_KEYBOARD_LL = 13
+WM_KEYDOWN = 0x0100
+WM_SYSKEYDOWN = 0x0104
+LLKHF_ALTDOWN = 0x0020
+HWND_TOPMOST = -1
+SWP_NOMOVE = 0x0002
+SWP_NOSIZE = 0x0001
+SWP_SHOWWINDOW = 0x0040
+
+
+class _KBDLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("vkCode", wt.DWORD),
+        ("scanCode", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("time", wt.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+    ]
+
+
+_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wt.HINSTANCE, wt.DWORD]
+user32.SetWindowsHookExW.restype = wt.HHOOK
+user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+user32.CallNextHookEx.restype = ctypes.c_longlong
+user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+user32.UnhookWindowsHookEx.restype = wt.BOOL
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+user32.GetForegroundWindow.restype = wt.HWND
+user32.SetForegroundWindow.argtypes = [wt.HWND]
+user32.SetForegroundWindow.restype = wt.BOOL
+user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wt.BOOL
+user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+user32.SetWindowPos.restype = wt.BOOL
+user32.IsIconic.argtypes = [wt.HWND]
+user32.IsIconic.restype = wt.BOOL
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowVisible.restype = wt.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
+
+
+def _find_window_by_pid(pid: int) -> int:
+    found = [0]
+
+    def _cb(hwnd, _lp):
+        if user32.IsWindowVisible(hwnd):
+            wpid = wt.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid:
+                found[0] = int(hwnd)
+                return False
+        return True
+
+    try:
+        user32.EnumWindows(_WNDENUMPROC(_cb), 0)
+    except Exception:
+        pass
+    return found[0]
+
+
+def _get_mpv_conf_root() -> Path:
+    base = Path(os.environ.get("APPDATA", str(Path.home()))) / "ClassCastPro"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        return base
+    except Exception:
+        return get_app_root()
+
+
+def find_mpv() -> Path:
+    root = get_app_root()
+    for cand in [
+        root / "mpv" / "mpv.exe",
+        root.parent / "student" / "mpv" / "mpv.exe",
+    ]:
+        if cand.exists():
+            return cand
+    return root / "mpv" / "mpv.exe"
+
+
+def find_ffmpeg() -> Path:
+    root = get_app_root()
+    for cand in [
+        root / "bin" / "ffmpeg.exe",
+        root.parent / "bin" / "ffmpeg.exe",
+    ]:
+        if cand.exists():
+            return cand
+    return root / "bin" / "ffmpeg.exe"
+
+
+class StudentNvencStreamer:
+    """Ultra-low-latency 60FPS H.264 (+ optional AAC) streamer with multi-clarity presets & GPU/CPU auto-fallback."""
+
+    PRESETS = {
+        "fast":  {"scale": "1280:720", "fps": 60, "bv": "5M",  "maxr": "6M",  "buf": "500k"},
+        "hd":    {"scale": "",         "fps": 60, "bv": "10M", "maxr": "12M", "buf": "800k"},
+        "ultra": {"scale": "",         "fps": 60, "bv": "16M", "maxr": "18M", "buf": "1200k"},
+    }
+
+    def __init__(self, include_audio: bool = True):
+        self.include_audio = include_audio
+        self._lock = threading.Lock()
+        self._clients: set = set()
+        self._proc: subprocess.Popen | None = None
+        self._audio_stop = threading.Event()
+        self._idle_timer: threading.Timer | None = None
+        self.detected_profile: str | None = None
+        self.current_quality: str = "hd"
+        self._cached_audio: tuple[bool, int, int, int, int] | None = None
+        # Pre-warm encoder + WASAPI detection at boot so double-click remote control opens in <0.5s!
+        if include_audio:
+            threading.Thread(target=self._prewarm, daemon=True).start()
+
+    def _prewarm(self):
+        try:
+            ff = find_ffmpeg()
+            if ff.exists():
+                self._detect_profile(ff)
+            self._detect_audio()
+        except Exception:
+            pass
+
+    def _detect_audio(self) -> tuple[bool, int, int, int, int]:
+        if self._cached_audio is not None:
+            return self._cached_audio
+        rate, ch, out_ch, lb_idx = 48000, 2, 2, -1
+        has_audio = False
+        try:
+            import pyaudiowpatch as pyaudio
+            p = pyaudio.PyAudio()
+            wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            lb = None
+            for dev in p.get_loopback_device_info_generator():
+                if default_spk["name"] in dev["name"]:
+                    lb = dev
+                    break
+            if lb is None:
+                for dev in p.get_loopback_device_info_generator():
+                    lb = dev
+                    break
+            if lb is not None:
+                rate = int(lb["defaultSampleRate"])
+                ch = int(lb["maxInputChannels"])
+                out_ch = 2 if ch >= 2 else 1
+                lb_idx = int(lb["index"])
+                has_audio = True
+            p.terminate()
+        except Exception:
+            has_audio = False
+        self._cached_audio = (has_audio, rate, ch, out_ch, lb_idx)
+        return self._cached_audio
+
+    def add_client(self, q, quality: str = "hd") -> bool:
+        qual = quality if quality in self.PRESETS else "hd"
+        with self._lock:
+            if self._idle_timer:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            need_restart = (qual != self.current_quality) and (self._proc is not None and self._proc.poll() is None)
+            self.current_quality = qual
+            self._clients.add(q)
+            if need_restart:
+                self._stop_locked()
+            if self._proc is None or self._proc.poll() is not None:
+                return self._start_locked(qual)
+            return True
+
+    def remove_client(self, q) -> None:
+        with self._lock:
+            self._clients.discard(q)
+            if not self._clients and self._idle_timer is None:
+                self._idle_timer = threading.Timer(2.0, self._stop_if_idle)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+    def _stop_if_idle(self) -> None:
+        with self._lock:
+            if not self._clients:
+                self._stop_locked()
+
+    def _detect_profile(self, ff: Path) -> str:
+        if self.detected_profile:
+            return self.detected_profile
+        cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        tests = [
+            ("dda_nvenc", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30", "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-f", "null", "-"]),
+            ("dda_nvenc_nv12", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30,hwdownload,format=bgra,format=nv12", "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-f", "null", "-"]),
+            ("dda_amf", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30,hwdownload,format=bgra,format=nv12", "-c:v", "h264_amf", "-f", "null", "-"]),
+            ("dda_qsv", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30,hwdownload,format=bgra,format=nv12", "-c:v", "h264_qsv", "-f", "null", "-"]),
+            ("dda_x264", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30,hwdownload,format=bgra,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-f", "null", "-"]),
+        ]
+        for name, cmd in tests:
+            try:
+                r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0, creationflags=cf)
+                if r.returncode == 0:
+                    self.detected_profile = name
+                    return name
+            except Exception:
+                continue
+        self.detected_profile = "gdi_x264"
+        return self.detected_profile
+
+    def _start_locked(self, quality: str = "hd") -> bool:
+        ff = find_ffmpeg()
+        if not ff.exists():
+            return False
+        self._audio_stop.clear()
+        p_cfg = self.PRESETS.get(quality, self.PRESETS["hd"])
+        scale_f = f",scale={p_cfg['scale']}:flags=fast_bilinear" if p_cfg["scale"] else ""
+        fps_s = str(p_cfg["fps"])
+        bv, maxr, buf = p_cfg["bv"], p_cfg["maxr"], p_cfg["buf"]
+
+        if self.include_audio:
+            has_audio, rate, ch, out_ch, lb_idx = self._detect_audio()
+        else:
+            has_audio, rate, ch, out_ch, lb_idx = False, 48000, 2, 2, -1
+
+        prof = self._detect_profile(ff)
+        cmd = [str(ff), "-hide_banner", "-loglevel", "error", "-fflags", "+nobuffer", "-flags", "+low_delay"]
+        if has_audio:
+            cmd += ["-f", "s16le", "-ar", str(rate), "-ac", str(out_ch), "-i", "pipe:0"]
+
+        if prof in ("dda_nvenc", "dda_nvenc_nv12"):
+            vf = f"ddagrab=output_idx=0:framerate={fps_s}:draw_mouse=1"
+            if prof == "dda_nvenc_nv12" or p_cfg["scale"]:
+                vf += f",hwdownload,format=bgra{scale_f},format=nv12"
+            cmd += ["-filter_complex", f"{vf}[vout]", "-map", "[vout]"]
+            if has_audio:
+                cmd += ["-map", "0:a"]
+            cmd += [
+                "-fps_mode", "cfr", "-r", fps_s,
+                "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
+                "-rc-lookahead", "0", "-spatial-aq", "0", "-temporal-aq", "0",
+                "-rc", "cbr", "-b:v", bv, "-maxrate", maxr, "-bufsize", buf,
+                "-g", "30", "-bf", "0", "-forced-idr", "1", "-profile:v", "baseline",
+            ]
+        elif prof == "dda_amf":
+            cmd += [
+                "-filter_complex", f"ddagrab=output_idx=0:framerate={fps_s}:draw_mouse=1,hwdownload,format=bgra{scale_f},format=nv12[vout]",
+                "-map", "[vout]",
+            ]
+            if has_audio:
+                cmd += ["-map", "0:a"]
+            cmd += [
+                "-fps_mode", "cfr", "-r", fps_s,
+                "-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed",
+                "-rc", "cbr", "-b:v", bv, "-maxrate", maxr, "-bufsize", buf, "-g", "30",
+            ]
+        elif prof == "dda_qsv":
+            cmd += [
+                "-filter_complex", f"ddagrab=output_idx=0:framerate={fps_s}:draw_mouse=1,hwdownload,format=bgra{scale_f},format=nv12[vout]",
+                "-map", "[vout]",
+            ]
+            if has_audio:
+                cmd += ["-map", "0:a"]
+            cmd += [
+                "-fps_mode", "cfr", "-r", fps_s,
+                "-c:v", "h264_qsv", "-preset", "veryfast", "-b:v", bv, "-maxrate", maxr, "-bufsize", buf, "-g", "30", "-bf", "0",
+            ]
+        elif prof == "dda_x264":
+            cmd += [
+                "-filter_complex", f"ddagrab=output_idx=0:framerate={fps_s}:draw_mouse=1,hwdownload,format=bgra{scale_f},format=yuv420p[vout]",
+                "-map", "[vout]",
+            ]
+            if has_audio:
+                cmd += ["-map", "0:a"]
+            cmd += [
+                "-fps_mode", "cfr", "-r", fps_s,
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-x264-params", "sliced-threads=1:ref=1:repeat-headers=1:annexb=1:keyint=15:min-keyint=15:scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0",
+                "-b:v", bv, "-maxrate", maxr, "-bufsize", buf, "-g", "15", "-bf", "0", "-threads", "4",
+            ]
+        else:
+            cmd += ["-f", "gdigrab", "-framerate", "45", "-draw_mouse", "1", "-i", "desktop"]
+            v_in = "1:v" if has_audio else "0:v"
+            if p_cfg["scale"]:
+                cmd += ["-filter_complex", f"[{v_in}]scale={p_cfg['scale']}:flags=fast_bilinear,format=yuv420p[vout]", "-map", "[vout]"]
+            else:
+                cmd += ["-map", v_in, "-pix_fmt", "yuv420p"]
+            if has_audio:
+                cmd += ["-map", "0:a"]
+            cmd += [
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-x264-params", "sliced-threads=1:ref=1:repeat-headers=1:annexb=1:keyint=15:min-keyint=15:scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0",
+                "-b:v", bv, "-maxrate", maxr, "-bufsize", buf, "-g", "15", "-bf", "0", "-threads", "4",
+            ]
+
+        if has_audio:
+            cmd += ["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"]
+
+        cmd += [
+            "-max_interleave_delta", "0",
+            "-flush_packets", "1",
+            "-f", "mpegts",
+            "-mpegts_flags", "+resend_headers",
+            "-muxdelay", "0",
+            "-muxpreload", "0",
+            "pipe:1",
+        ]
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE if has_audio else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        self._proc = proc
+
+        if has_audio and proc.stdin:
+            threading.Thread(
+                target=self._audio_feeder,
+                args=(proc.stdin, lb_idx, rate, ch, out_ch),
+                daemon=True,
+            ).start()
+        threading.Thread(target=self._pump_stdout, args=(proc,), daemon=True).start()
+        return True
+
+    def _audio_feeder(self, pipe, lb_idx: int, rate: int, ch: int, out_ch: int):
+        import queue as _q
+        import pyaudiowpatch as pyaudio
+
+        chunk = 480  # 10ms @ 48kHz for minimal muxer audio/video interleave latency
+        silence = b"\x00" * (chunk * out_ch * 2)
+        try:
+            pipe.write(silence)
+        except Exception:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+            return
+
+        p = pyaudio.PyAudio()
+        stream = None
+        try:
+            pcm_q: _q.Queue[bytes] = _q.Queue(maxsize=32)
+
+            def _cb(in_data, frame_count, time_info, status):
+                try:
+                    data = in_data
+                    if ch > 2:
+                        import array
+                        src = array.array("h", in_data)
+                        dst = array.array("h")
+                        for i in range(0, len(src), ch):
+                            dst.append(src[i])
+                            dst.append(src[i + 1])
+                        data = dst.tobytes()
+                    if pcm_q.full():
+                        pcm_q.get_nowait()
+                    pcm_q.put_nowait(data)
+                except Exception:
+                    pass
+                return (None, pyaudio.paContinue)
+
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=ch,
+                rate=rate,
+                input=True,
+                input_device_index=lb_idx,
+                frames_per_buffer=chunk,
+                stream_callback=_cb,
+            )
+            stream.start_stream()
+
+            chunk_sec = chunk / float(rate)
+            next_t = time.perf_counter()
+            while not self._audio_stop.is_set():
+                try:
+                    data = pcm_q.get_nowait()
+                    next_t = max(next_t, time.perf_counter())
+                except _q.Empty:
+                    now = time.perf_counter()
+                    if now < next_t:
+                        if next_t - now > 0.016:
+                            time.sleep(0.001)
+                        else:
+                            time.sleep(0)
+                        continue
+                    try:
+                        data = pcm_q.get_nowait()
+                    except _q.Empty:
+                        data = silence
+                    next_t += chunk_sec
+                try:
+                    pipe.write(data)
+                except (BrokenPipeError, OSError, ValueError):
+                    break
+        except Exception:
+            pass
+        finally:
+            # Close pipe FIRST so FFmpeg gets instant EOF without waiting on WASAPI stop_stream
+            try:
+                pipe.close()
+            except Exception:
+                pass
+            if stream:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def _pump_stdout(self, proc: subprocess.Popen):
+        import queue as _q
+        try:
+            while proc.stdout:
+                chunk = proc.stdout.read(4096)
+                if not chunk:
+                    break
+                with self._lock:
+                    if self._proc is not proc:
+                        break
+                    qs = list(self._clients)
+                dead = []
+                for q in qs:
+                    try:
+                        q.put_nowait(chunk)
+                    except _q.Full:
+                        dead.append(q)
+                if dead:
+                    with self._lock:
+                        for q in dead:
+                            self._clients.discard(q)
+                    for q in dead:
+                        try:
+                            while not q.empty():
+                                q.get_nowait()
+                            q.put_nowait(None)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            dead_qs = []
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                    self._audio_stop.set()
+                    dead_qs = list(self._clients)
+            for q in dead_qs:
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
+
+    def _stop_locked(self):
+        self._audio_stop.set()
+        proc = self._proc
+        self._proc = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+class StudentAudioStreamer:
+    """Dedicated low-latency WASAPI loopback -> AAC MPEG-TS audio streamer (decoupled from video)."""
+
+    def __init__(self, parent_streamer: StudentNvencStreamer):
+        self._parent = parent_streamer
+        self._lock = threading.Lock()
+        self._clients: set = set()
+        self._proc: subprocess.Popen | None = None
+        self._audio_stop = threading.Event()
+        self._idle_timer: threading.Timer | None = None
+
+    def add_client(self, q) -> bool:
+        with self._lock:
+            if self._idle_timer:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._clients.add(q)
+            if self._proc is None or self._proc.poll() is not None:
+                return self._start_locked()
+            return True
+
+    def remove_client(self, q) -> None:
+        with self._lock:
+            self._clients.discard(q)
+            if not self._clients and self._idle_timer is None:
+                self._idle_timer = threading.Timer(1.5, self._stop_if_idle)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+    def _stop_if_idle(self) -> None:
+        with self._lock:
+            if not self._clients:
+                self._stop_locked()
+
+    def _start_locked(self) -> bool:
+        ff = find_ffmpeg()
+        if not ff.exists():
+            return False
+        has_audio, rate, ch, out_ch, lb_idx = self._parent._detect_audio()
+        if not has_audio:
+            return False
+        self._audio_stop.clear()
+        cmd = [
+            str(ff), "-hide_banner", "-loglevel", "error",
+            "-fflags", "+nobuffer", "-flags", "+low_delay",
+            "-f", "s16le", "-ar", str(rate), "-ac", str(out_ch), "-i", "pipe:0",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
+            "-flush_packets", "1", "-f", "mpegts", "-muxdelay", "0", "-muxpreload", "0", "pipe:1",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        self._proc = proc
+        if proc.stdin:
+            threading.Thread(
+                target=self._feed_audio,
+                args=(proc.stdin, lb_idx, rate, ch, out_ch),
+                daemon=True,
+            ).start()
+        threading.Thread(target=self._pump_stdout, args=(proc,), daemon=True).start()
+        return True
+
+    def _feed_audio(self, pipe, lb_idx: int, rate: int, ch: int, out_ch: int):
+        # Reuse the battle-tested WASAPI feeder logic with our own stop event
+        orig_ev = self._parent._audio_stop
+        try:
+            self._run_wasapi_feed(pipe, lb_idx, rate, ch, out_ch)
+        except Exception:
+            pass
+
+    def _run_wasapi_feed(self, pipe, lb_idx: int, rate: int, ch: int, out_ch: int):
+        import queue as _q
+        import pyaudiowpatch as pyaudio
+
+        chunk = 480
+        silence = b"\x00" * (chunk * out_ch * 2)
+        try:
+            pipe.write(silence)
+        except Exception:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+            return
+
+        p = pyaudio.PyAudio()
+        stream = None
+        try:
+            pcm_q: _q.Queue[bytes] = _q.Queue(maxsize=32)
+
+            def _cb(in_data, frame_count, time_info, status):
+                try:
+                    data = in_data
+                    if ch > 2:
+                        import array
+                        src = array.array("h", in_data)
+                        dst = array.array("h")
+                        for i in range(0, len(src), ch):
+                            dst.append(src[i])
+                            dst.append(src[i + 1])
+                        data = dst.tobytes()
+                    if pcm_q.full():
+                        pcm_q.get_nowait()
+                    pcm_q.put_nowait(data)
+                except Exception:
+                    pass
+                return (None, pyaudio.paContinue)
+
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=ch,
+                rate=rate,
+                input=True,
+                input_device_index=lb_idx,
+                frames_per_buffer=chunk,
+                stream_callback=_cb,
+            )
+            stream.start_stream()
+
+            chunk_sec = chunk / float(rate)
+            next_t = time.perf_counter()
+            while not self._audio_stop.is_set():
+                try:
+                    data = pcm_q.get_nowait()
+                    next_t = max(next_t, time.perf_counter())
+                except _q.Empty:
+                    now = time.perf_counter()
+                    if now < next_t:
+                        time.sleep(0.001 if next_t - now > 0.016 else 0)
+                        continue
+                    try:
+                        data = pcm_q.get_nowait()
+                    except _q.Empty:
+                        data = silence
+                    next_t += chunk_sec
+                try:
+                    pipe.write(data)
+                except (BrokenPipeError, OSError, ValueError):
+                    break
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+            if stream:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def _pump_stdout(self, proc: subprocess.Popen):
+        import queue as _q
+        try:
+            while proc.stdout:
+                chunk = proc.stdout.read(2048)
+                if not chunk:
+                    break
+                with self._lock:
+                    if self._proc is not proc:
+                        break
+                    qs = list(self._clients)
+                dead = []
+                for q in qs:
+                    try:
+                        q.put_nowait(chunk)
+                    except _q.Full:
+                        dead.append(q)
+                if dead:
+                    with self._lock:
+                        for q in dead:
+                            self._clients.discard(q)
+                    for q in dead:
+                        try:
+                            q.put_nowait(None)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            dead_qs = []
+            with self._lock:
+                if self._proc is proc:
+                    self._proc = None
+                    self._audio_stop.set()
+                    dead_qs = list(self._clients)
+            for q in dead_qs:
+                try:
+                    q.put_nowait(None)
+                except Exception:
+                    pass
+
+    def _stop_locked(self):
+        self._audio_stop.set()
+        proc = self._proc
+        self._proc = None
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.2)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def _make_placeholder_image(msg: str = "Screen Locked / Display Off") -> Image.Image:
+    img = Image.new("RGB", (640, 360), (28, 28, 30))
+    try:
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([20, 20, 620, 340], outline=(72, 72, 74), width=2)
+        draw.text((190, 168), msg, fill=(174, 174, 178))
+    except Exception:
+        pass
+    return img
+
+
+def capture_screen_pil(sct=None) -> Image.Image:
+    """3-tier resilient Windows screen capture: mss -> PIL.ImageGrab -> lock-screen placeholder."""
+    try:
+        if sct is not None:
+            mon = sct.monitors[1]
+            raw = sct.grab(mon)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        with mss.mss() as local_sct:
+            mon = local_sct.monitors[1]
+            raw = local_sct.grab(mon)
+            return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    except Exception:
+        pass
+    try:
+        img = ImageGrab.grab(all_screens=False)
+        if img is not None:
+            return img.convert("RGB")
+    except Exception:
+        pass
+    return _make_placeholder_image("Desktop Locked / Display Asleep")
+
+
+def capture_jpeg(max_width: int = 0, quality: int = 60, sct=None) -> bytes:
+    img = capture_screen_pil(sct=sct)
+    if max_width and img.width > max_width:
+        h = int(img.height * (max_width / float(img.width)))
+        img = img.resize((max_width, h), Image.Resampling.BILINEAR)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, subsampling=2)
+    return buf.getvalue()
+
+
+def exec_input_event(evt: dict) -> None:
+    """Execute a normalized mouse/keyboard input event on the local Windows desktop."""
+    sw = max(1, int(user32.GetSystemMetrics(0)))
+    sh = max(1, int(user32.GetSystemMetrics(1)))
+    t = evt.get("type")
+    if t in ("move", "down", "up"):
+        x = max(0, min(sw - 1, int(round(float(evt.get("x", 0)) * (sw - 1)))))
+        y = max(0, min(sh - 1, int(round(float(evt.get("y", 0)) * (sh - 1)))))
+        user32.SetCursorPos(x, y)
+        btn = evt.get("btn", "left")
+        if t == "down":
+            flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
+            user32.mouse_event(flag, 0, 0, 0, 0)
+        elif t == "up":
+            flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
+            user32.mouse_event(flag, 0, 0, 0, 0)
+    elif t == "wheel":
+        delta = int(evt.get("delta", 0))
+        user32.mouse_event(0x0800, 0, 0, delta, 0)
+    elif t in ("key_down", "key_up", "key"):
+        vk = int(evt.get("vk", 0))
+        scan = int(evt.get("scan", 0)) & 0xFF
+        if 0 < vk < 255:
+            ext_vks = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5}
+            ext_flag = 0x0001 if (evt.get("ext") or vk in ext_vks) else 0
+            if scan == 0:
+                scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
+            if t == "key_down":
+                user32.keybd_event(vk, scan, ext_flag, 0)
+            elif t == "key_up":
+                user32.keybd_event(vk, scan, ext_flag | 0x0002, 0)
+            else:
+                user32.keybd_event(vk, scan, ext_flag, 0)
+                user32.keybd_event(vk, scan, ext_flag | 0x0002, 0)
+    elif t == "release_all_mods":
+        for mv in (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
+            user32.keybd_event(mv, 0, 0x0002, 0)
+
+
+class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class StudentPcmHub:
+    """Shared multi-client 48kHz stereo s16le WASAPI loopback broadcaster on Student PC.
+    - Dynamically opens the CURRENT active default speaker on every session (headphone/device switch safe).
+    - Resamples any native speaker rate (44.1/48/96kHz, mono/stereo/5.1/7.1) cleanly to 48kHz stereo.
+    - Smooth continuous 10ms ring-buffer pacing via winmm 1ms timer (zero clicks/pops, zero CPU busy-spin).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._clients: set = set()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._idle_timer: threading.Timer | None = None
+
+    @staticmethod
+    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int = 48000):
+        arr = np.frombuffer(raw, dtype=np.int16)
+        if in_ch <= 1:
+            stereo = np.repeat(arr[:, None], 2, axis=1)
+        else:
+            frames = len(arr) // in_ch
+            if frames <= 0:
+                return np.empty((0, 2), dtype=np.int16)
+            stereo = arr[: frames * in_ch].reshape(frames, in_ch)[:, :2]
+        if in_rate != target_rate and len(stereo) > 1:
+            n_out = max(1, int(round(len(stereo) * target_rate / float(in_rate))))
+            x_old = np.linspace(0.0, 1.0, len(stereo), endpoint=False)
+            x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+            left = np.interp(x_new, x_old, stereo[:, 0].astype(np.float32))
+            right = np.interp(x_new, x_old, stereo[:, 1].astype(np.float32))
+            stereo = np.stack([left, right], axis=1).clip(-32768, 32767).astype(np.int16)
+        return stereo
+
+    def add_client(self, q) -> bool:
+        with self._lock:
+            if self._idle_timer is not None:
+                self._idle_timer.cancel()
+                self._idle_timer = None
+            self._clients.add(q)
+            if self._thread is None or not self._thread.is_alive():
+                self._stop.clear()
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+        return True
+
+    def remove_client(self, q) -> None:
+        with self._lock:
+            self._clients.discard(q)
+            if not self._clients and self._idle_timer is None:
+                self._idle_timer = threading.Timer(1.5, self._stop_if_idle)
+                self._idle_timer.daemon = True
+                self._idle_timer.start()
+
+    def _stop_if_idle(self) -> None:
+        with self._lock:
+            if not self._clients:
+                self._stop.set()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop.set()
+            qs = list(self._clients)
+            self._clients.clear()
+        for q in qs:
+            try:
+                q.put_nowait(None)
+            except Exception:
+                pass
+
+    def _broadcast(self, chunk: bytes) -> None:
+        import queue as _q
+        with self._lock:
+            qs = list(self._clients)
+        for q in qs:
+            try:
+                q.put_nowait(chunk)
+            except _q.Full:
+                try:
+                    q.get_nowait()
+                except _q.Empty:
+                    pass
+                try:
+                    q.put_nowait(chunk)
+                except _q.Full:
+                    pass
+
+    def _run(self) -> None:
+        p = None
+        stream = None
+        _winmm = None
+        try:
+            import pyaudiowpatch as pyaudio
+
+            p = pyaudio.PyAudio()
+            wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            loopback = None
+            for dev in p.get_loopback_device_info_generator():
+                if default_spk["name"] in dev["name"]:
+                    loopback = dev
+                    break
+            if loopback is None:
+                for dev in p.get_loopback_device_info_generator():
+                    loopback = dev
+                    break
+            if loopback is None:
+                return
+
+            in_rate = int(loopback["defaultSampleRate"])
+            in_ch = int(loopback["maxInputChannels"])
+            target_rate = 48000
+            tick_frames = 480  # 10ms @ 48kHz
+            max_buf_frames = target_rate // 12  # ~83ms cap
+
+            ring: collections.deque = collections.deque()
+            ring_lock = threading.Lock()
+            ring_len = [0]
+
+            def _cb(in_data, frame_count, time_info, status):
+                try:
+                    st = self._to_stereo_48k(in_data, in_ch, in_rate, target_rate)
+                    if len(st) > 0:
+                        with ring_lock:
+                            ring.append(st)
+                            ring_len[0] += len(st)
+                            while ring_len[0] > max_buf_frames and len(ring) > 1:
+                                dropped = ring.popleft()
+                                ring_len[0] -= len(dropped)
+                except Exception:
+                    pass
+                return (None, pyaudio.paContinue)
+
+            def _pull(n: int) -> bytes:
+                with ring_lock:
+                    if ring_len[0] == 0:
+                        return silence
+                    parts = []
+                    need = n
+                    while need > 0 and ring:
+                        head = ring[0]
+                        if len(head) <= need:
+                            parts.append(ring.popleft())
+                            ring_len[0] -= len(head)
+                            need -= len(head)
+                        else:
+                            parts.append(head[:need])
+                            ring[0] = head[need:]
+                            ring_len[0] -= need
+                            need = 0
+                out = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+                if len(out) < n:
+                    pad = np.zeros((n - len(out), 2), dtype=np.int16)
+                    out = np.concatenate([out, pad], axis=0)
+                return out.tobytes()
+
+            silence = b"\x00" * (tick_frames * 2 * 2)
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=in_ch,
+                rate=in_rate,
+                input=True,
+                input_device_index=int(loopback["index"]),
+                frames_per_buffer=max(128, int(in_rate * 0.01)),
+                stream_callback=_cb,
+            )
+            stream.start_stream()
+
+            if os.name == "nt":
+                try:
+                    _winmm = ctypes.windll.winmm
+                    _winmm.timeBeginPeriod(1)
+                except Exception:
+                    _winmm = None
+
+            tick_sec = tick_frames / float(target_rate)
+            next_t = time.perf_counter()
+            while not self._stop.is_set():
+                now = time.perf_counter()
+                if now < next_t:
+                    rem = next_t - now
+                    time.sleep(rem - 0.001 if rem > 0.002 else 0.0005)
+                    continue
+                next_t += tick_sec
+                if now - next_t > 0.2:
+                    next_t = now
+                self._broadcast(_pull(tick_frames))
+        except Exception:
+            pass
+        finally:
+            if _winmm is not None:
+                try:
+                    _winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+
+
+class RemoteControlServer:
+    """Lightweight HTTP server on Student PC allowing Teacher to view screen & send mouse/keyboard input."""
+
+    def __init__(self, port: int, allowed_teacher_ip: str):
+        self.port = port
+        self.allowed_teacher_ip = allowed_teacher_ip
+        self.nvenc_streamer = StudentNvencStreamer(include_audio=True)
+        self.video_streamer = StudentNvencStreamer(include_audio=False)
+        self.audio_streamer = StudentAudioStreamer(self.nvenc_streamer)
+        self.pcm_hub = StudentPcmHub()
+        self._server = None
+
+    def start(self):
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format, *args):
+                pass
+
+            def _is_allowed(self) -> bool:
+                ip = self.client_address[0]
+                return ip in (parent.allowed_teacher_ip, "127.0.0.1")
+
+            def do_GET(self):
+                if not self._is_allowed():
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if self.path == "/version":
+                    prof = parent.nvenc_streamer.detected_profile or "auto"
+                    priv = "admin" if is_admin() else "user"
+                    body = f"{APP_VERSION} ({prof}, {priv})".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/screen_info":
+                    info = json.dumps({
+                        "w": int(user32.GetSystemMetrics(0)),
+                        "h": int(user32.GetSystemMetrics(1)),
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(info)))
+                    self.end_headers()
+                    self.wfile.write(info)
+                    return
+
+                if self.path.startswith("/video.ts"):
+                    import queue as _q
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    qual = qs.get("q", ["hd"])[0]
+                    # Share pre-detected encoder profile so zero-audio stream starts instantaneously!
+                    if parent.nvenc_streamer.detected_profile and not parent.video_streamer.detected_profile:
+                        parent.video_streamer.detected_profile = parent.nvenc_streamer.detected_profile
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    q: _q.Queue = _q.Queue(maxsize=256)
+                    if not parent.video_streamer.add_client(q, quality=qual):
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        while True:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        parent.video_streamer.remove_client(q)
+                    return
+
+                if self.path.startswith("/audio.ts"):
+                    import queue as _q
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    q: _q.Queue = _q.Queue(maxsize=128)
+                    if not parent.audio_streamer.add_client(q):
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        while True:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        parent.audio_streamer.remove_client(q)
+                    return
+
+                if self.path.startswith("/live.ts"):
+                    import queue as _q
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    qual = qs.get("q", ["hd"])[0]
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except Exception:
+                        pass
+                    q: _q.Queue = _q.Queue(maxsize=2048)
+                    if not parent.nvenc_streamer.add_client(q, quality=qual):
+                        self.send_response(503)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp2t")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        while True:
+                            chunk = q.get(timeout=5.0)
+                            if chunk is None:
+                                break
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                    except Exception:
+                        pass
+                    finally:
+                        parent.nvenc_streamer.remove_client(q)
+                    return
+
+                if self.path.startswith("/screen.jpg"):
+                    try:
+                        # Native full-resolution crisp JPEG (Q88) for remote control
+                        jpg = capture_jpeg(max_width=0, quality=88)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "image/jpeg")
+                        self.send_header("Content-Length", str(len(jpg)))
+                        self.end_headers()
+                        self.wfile.write(jpg)
+                    except Exception:
+                        self.send_response(500)
+                        self.end_headers()
+                    return
+
+                if self.path.startswith("/stream.mjpeg"):
+                    self._stream_mjpeg()
+                    return
+
+                if self.path.startswith("/audio.pcm"):
+                    self._stream_student_audio()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def _stream_mjpeg(self):
+                """Zero-buffer low-latency MJPEG stream of student's desktop (~25-35ms glass-to-glass)."""
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                qual = qs.get("q", ["hd"])[0]
+                if qual == "fast":
+                    max_w, jpeg_q = 1280, 65
+                elif qual == "ultra":
+                    max_w, jpeg_q = 0, 84
+                else:
+                    max_w, jpeg_q = 0, 68
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except Exception:
+                    pass
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                try:
+                    sct = None
+                    try:
+                        sct = mss.mss()
+                    except Exception:
+                        sct = None
+                    try:
+                        while True:
+                            t0 = time.perf_counter()
+                            img = capture_screen_pil(sct=sct)
+                            if max_w and img.width > max_w:
+                                nh = int(img.height * (max_w / float(img.width)))
+                                img = img.resize((max_w, nh), Image.Resampling.NEAREST)
+                            buf = io.BytesIO()
+                            img.save(buf, format="JPEG", quality=jpeg_q, subsampling=2)
+                            jpg = buf.getvalue()
+                            packet = (
+                                b"--frame\r\n"
+                                b"Content-Type: image/jpeg\r\n"
+                                + f"Content-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                                + jpg
+                                + b"\r\n"
+                            )
+                            self.wfile.write(packet)
+                            self.wfile.flush()
+                            elapsed = time.perf_counter() - t0
+                            if elapsed < 0.015:
+                                time.sleep(0.015 - elapsed)
+                    finally:
+                        if sct is not None:
+                            try:
+                                sct.close()
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+
+            def _stream_student_audio(self):
+                """Clean 48kHz stereo s16le WASAPI loopback PCM streamer via shared StudentPcmHub."""
+                import queue as _q
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+                except Exception:
+                    pass
+                q: _q.Queue = _q.Queue(maxsize=16)
+                parent.pcm_hub.add_client(q)
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/L16; rate=48000; channels=2")
+                self.send_header("X-Audio-Rate", "48000")
+                self.send_header("X-Audio-Channels", "2")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                sendall = self.connection.sendall
+                try:
+                    while True:
+                        chunk = q.get(timeout=5.0)
+                        if chunk is None:
+                            break
+                        sendall(chunk)
+                except Exception:
+                    pass
+                finally:
+                    parent.pcm_hub.remove_client(q)
+
+            def do_POST(self):
+                if not self._is_allowed():
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if self.path == "/input":
+                    length = int(self.headers.get("Content-Length", "0"))
+                    try:
+                        evt = json.loads(self.rfile.read(length).decode("utf-8"))
+                        self._exec_input(evt)
+                        self.send_response(200)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def _exec_input(self, evt: dict):
+                exec_input_event(evt)
+
+        try:
+            self._server = _ReuseThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+            threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        except Exception:
+            pass
+
+    def stop(self):
+        if self._server:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except Exception:
+                pass
+            self._server = None
+
+
+class BlackScreenOverlay(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.unlock_password = "admin"
+        self._unlocking = False
+        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
+        self.setStyleSheet("background-color: #000000;")
+        lay = QVBoxLayout(self)
+        self.lbl = QLabel("老师已开启黑屏安静，请专注听讲")
+        self.lbl.setAlignment(Qt.AlignCenter)
+        self.lbl.setStyleSheet("color: #ffffff; font-size: 36px; font-weight: bold; font-family: 'Microsoft YaHei UI';")
+        lay.addWidget(self.lbl)
+
+    def show_lock(self, text: str, password: str = "admin"):
+        self.unlock_password = password
+        self.lbl.setText(text or "请专注听讲")
+        screens = QGuiApplication.screens()
+        if len(screens) > 1:
+            virt = screens[0].geometry()
+            for sc in screens[1:]:
+                virt = virt.united(sc.geometry())
+            self.setGeometry(virt)
+            self.show()
+        else:
+            self.showFullScreen()
+        self.raise_()
+        self.activateWindow()
+
+    def keyPressEvent(self, event):
+        if (
+            event.modifiers() == (Qt.ControlModifier | Qt.AltModifier | Qt.ShiftModifier)
+            and event.key() == Qt.Key_U
+        ):
+            self._unlocking = True
+            try:
+                pwd, ok = QInputDialog.getText(self, "教师紧急解锁", "输入解锁密码：", echo=QInputDialog.Password)
+                if ok and pwd == self.unlock_password:
+                    self.hide()
+                    return
+            finally:
+                self._unlocking = False
+        event.ignore()
+
+    def closeEvent(self, event):
+        event.ignore()
+
+
+class HomeworkSubmitDialog(QDialog):
+    progress_changed = Signal(int, str)
+    upload_finished = Signal(int, list)
+
+    def __init__(self, upload_url: str, student_name: str):
+        super().__init__()
+        self.upload_url = upload_url
+        self.student_name = student_name
+        self.files: list[str] = []
+        self._uploading = False
+        self.setWindowTitle("提交作业给老师")
+        self.resize(500, 360)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setStyleSheet("background: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei UI';")
+
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("请选择要提交的作业文件（支持多选及大视频流式上传）："))
+        self.lst = QListWidget()
+        self.lst.setStyleSheet("background: #1e293b; border: 1px solid #334155;")
+        lay.addWidget(self.lst, 1)
+
+        row = QHBoxLayout()
+        self.btn_add = QPushButton("添加文件...")
+        self.btn_add.setStyleSheet("background: #334155; padding: 8px; border-radius: 5px;")
+        self.btn_add.clicked.connect(self._pick_files)
+        row.addWidget(self.btn_add, 1)
+
+        self.btn_add_dir = QPushButton("添加文件夹...")
+        self.btn_add_dir.setStyleSheet("background: #334155; padding: 8px; border-radius: 5px;")
+        self.btn_add_dir.clicked.connect(self._pick_folder)
+        row.addWidget(self.btn_add_dir, 1)
+
+        self.btn_rm = QPushButton("移除选中")
+        self.btn_rm.setStyleSheet("background: #475569; padding: 8px; border-radius: 5px;")
+        self.btn_rm.clicked.connect(self._remove_selected)
+        row.addWidget(self.btn_rm)
+        lay.addLayout(row)
+
+        self.lbl_prog = QLabel("就绪")
+        self.lbl_prog.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        lay.addWidget(self.lbl_prog)
+
+        self.prog = QProgressBar()
+        self.prog.setRange(0, 100)
+        self.prog.setValue(0)
+        self.prog.setStyleSheet(
+            "QProgressBar { background: #1e293b; border: 1px solid #334155; border-radius: 4px; text-align: center; height: 18px; }"
+            "QProgressBar::chunk { background: #2563eb; border-radius: 3px; }"
+        )
+        lay.addWidget(self.prog)
+
+        self.btn_send = QPushButton("📤 一键提交给老师")
+        self.btn_send.setStyleSheet("background: #2563eb; font-weight: bold; padding: 10px; border-radius: 5px;")
+        self.btn_send.clicked.connect(self._upload_all)
+        lay.addWidget(self.btn_send)
+
+        self.progress_changed.connect(self._on_progress)
+        self.upload_finished.connect(self._on_finished)
+
+    def _pick_files(self):
+        if self._uploading:
+            return
+        fs, _ = QFileDialog.getOpenFileNames(self, "选择作业文件（支持大文件与多选）")
+        for f in fs:
+            entry = (Path(f).name, f)
+            if entry not in self.files:
+                self.files.append(entry)
+                sz_mb = Path(f).stat().st_size / (1024 * 1024)
+                self.lst.addItem(f"[文件] {Path(f).name}  ({sz_mb:.1f} MB)")
+
+    def _pick_folder(self):
+        if self._uploading:
+            return
+        d = QFileDialog.getExistingDirectory(self, "选择要提交的作业文件夹")
+        if not d:
+            return
+        root_p = Path(d)
+        added = 0
+        for dirpath, _dirnames, filenames in os.walk(root_p):
+            dp = Path(dirpath)
+            rel_dir = dp.relative_to(root_p).as_posix()
+            prefix = root_p.name if rel_dir == "." else f"{root_p.name}/{rel_dir}"
+            for fn in filenames:
+                fp = dp / fn
+                entry = (f"{prefix}/{fn}", str(fp))
+                if entry not in self.files:
+                    self.files.append(entry)
+                    added += 1
+        if added:
+            self.lst.addItem(f"[文件夹] {root_p.name}  (已展开 {added} 个文件)")
+
+    def _remove_selected(self):
+        if self._uploading:
+            return
+        row = self.lst.currentRow()
+        if 0 <= row < len(self.files):
+            self.files.pop(row)
+            self.lst.takeItem(row)
+
+    def _on_progress(self, pct: int, text: str):
+        self.prog.setValue(pct)
+        self.lbl_prog.setText(text)
+
+    def _on_finished(self, ok_cnt: int, errs: list):
+        self._uploading = False
+        self.btn_add.setEnabled(True)
+        self.btn_add_dir.setEnabled(True)
+        self.btn_rm.setEnabled(True)
+        self.btn_send.setEnabled(True)
+        if errs:
+            QMessageBox.warning(self, "部分文件上传失败", "\n".join(errs[:5]))
+        if ok_cnt > 0:
+            QMessageBox.information(self, "提交完成", f"已成功提交 {ok_cnt} 个文件！")
+            self.accept()
+
+    def _upload_all(self):
+        if self._uploading:
+            return
+        if not self.files:
+            QMessageBox.information(self, "提示", "请先选择文件或文件夹。")
+            return
+        self._uploading = True
+        self.btn_add.setEnabled(False)
+        self.btn_add_dir.setEnabled(False)
+        self.btn_rm.setEnabled(False)
+        self.btn_send.setEnabled(False)
+        files_copy = list(self.files)
+        threading.Thread(target=self._upload_worker, args=(files_copy,), daemon=True).start()
+
+    def _upload_worker(self, files: list):
+        ok_cnt = 0
+        errs = []
+        total_bytes = sum(max(1, Path(f[1]).stat().st_size) for f in files if Path(f[1]).exists())
+        sent_total = 0
+        t_start = time.perf_counter()
+        parsed = urllib.parse.urlparse(self.upload_url)
+        host = parsed.hostname or "192.168.1.0"
+        port = parsed.port or 12345
+        base_path = parsed.path or "/api/upload"
+
+        for idx, (rel_path, f) in enumerate(files, 1):
+            p = Path(f)
+            if not p.exists():
+                errs.append(f"{rel_path}: 文件不存在")
+                continue
+            fsize = p.stat().st_size
+            conn = None
+            try:
+                qs = urllib.parse.urlencode({"student": self.student_name, "filename": p.name, "relpath": rel_path})
+                conn = http.client.HTTPConnection(host, port, timeout=600)
+                conn.putrequest("POST", f"{base_path}?{qs}")
+                conn.putheader("Content-Length", str(fsize))
+                conn.putheader("Content-Type", "application/octet-stream")
+                conn.endheaders()
+                with open(p, "rb") as fp:
+                    while True:
+                        chunk = fp.read(1048576)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                        sent_total += len(chunk)
+                        elapsed = max(0.05, time.perf_counter() - t_start)
+                        spd = (sent_total / (1024 * 1024)) / elapsed
+                        pct = min(99, int(sent_total * 100 / max(1, total_bytes)))
+                        self.progress_changed.emit(pct, f"正在上传 ({idx}/{len(files)}) {p.name} - {pct}% ({spd:.1f} MB/s)")
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status == 200:
+                    ok_cnt += 1
+                else:
+                    errs.append(f"{rel_path}: HTTP {resp.status}")
+            except Exception as e:
+                errs.append(f"{rel_path}: {e}")
+            finally:
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        self.progress_changed.emit(100, f"上传完成（成功 {ok_cnt}/{len(files)}）")
+        self.upload_finished.emit(ok_cnt, errs)
+
+
+def _fmt_bytes(n: int) -> str:
+    val = float(max(0, int(n)))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if val < 1024.0 or unit == "TB":
+            return f"{val:.2f} {unit}" if unit in ("GB", "TB") else (f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B")
+        val /= 1024.0
+    return f"{n} B"
+
+
+class StudentReceiveProgressDialog(QDialog):
+    """Real-time progress window on Student PC for receiving large files and entire folders from Teacher."""
+
+    prog_updated = Signal(int, str, str)
+    transfer_done = Signal(bool, str, str)
+
+    def __init__(self, tid: str, title: str, total_files: int, total_bytes: int, base_url: str, student_name: str, student_ip: str):
+        super().__init__()
+        self.tid = tid
+        self.title = title
+        self.total_files = total_files
+        self.total_bytes = total_bytes
+        self.base_url = base_url.rstrip("/")
+        self.student_name = student_name
+        self.student_ip = student_ip
+        self.dest_root = Path.home() / "Desktop" / "教师分发文件"
+
+        self.setWindowTitle(f"接收老师分发文件 - {title}")
+        self.resize(500, 210)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setStyleSheet(
+            "QDialog { background: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei UI'; }"
+            "QLabel { color: #cbd5e1; font-size: 13px; }"
+            "QProgressBar { background: #1e293b; border: 1px solid #334155; border-radius: 5px; text-align: center; height: 22px; color: #ffffff; font-weight: bold; }"
+            "QProgressBar::chunk { background: #2563eb; border-radius: 4px; }"
+            "QPushButton { background: #334155; color: #ffffff; border: 1px solid #475569; border-radius: 5px; padding: 7px 16px; font-weight: bold; }"
+            "QPushButton:hover { background: #475569; }"
+            "QPushButton#PrimaryBtn { background: #2563eb; border-color: #3b82f6; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(8)
+
+        self.lbl_title = QLabel(f"<b>正在接收：</b>{title}（共 {total_files} 个文件，{_fmt_bytes(total_bytes)}）")
+        self.lbl_title.setWordWrap(True)
+        root.addWidget(self.lbl_title)
+
+        self.lbl_file = QLabel("正在连接教师端获取文件清单...")
+        self.lbl_file.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        root.addWidget(self.lbl_file)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setValue(0)
+        self.bar.setFormat("0%")
+        root.addWidget(self.bar)
+
+        self.lbl_speed = QLabel("速度：准备中...")
+        self.lbl_speed.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        root.addWidget(self.lbl_speed)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        self.btn_open = QPushButton("打开保存目录")
+        self.btn_open.setObjectName("PrimaryBtn")
+        self.btn_open.setEnabled(False)
+        self.btn_open.clicked.connect(self._open_dest)
+        self.btn_close = QPushButton("隐藏")
+        self.btn_close.clicked.connect(self.hide)
+        row.addWidget(self.btn_open)
+        row.addWidget(self.btn_close)
+        root.addLayout(row)
+
+        self.prog_updated.connect(self._on_prog)
+        self.transfer_done.connect(self._on_done)
+
+        threading.Thread(target=self._download_worker, daemon=True).start()
+
+    def _open_dest(self):
+        try:
+            self.dest_root.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(self.dest_root))
+        except Exception:
+            pass
+
+    def _on_prog(self, pct: int, file_txt: str, speed_txt: str):
+        self.bar.setValue(pct)
+        self.bar.setFormat(f"{pct}%")
+        self.lbl_file.setText(file_txt)
+        self.lbl_speed.setText(speed_txt)
+
+    def _on_done(self, ok: bool, summary: str, detail: str):
+        self.btn_open.setEnabled(True)
+        self.btn_close.setText("关闭")
+        if ok:
+            self.bar.setValue(100)
+            self.bar.setFormat("100% - 接收完成")
+            self.lbl_file.setText(summary)
+            self.lbl_speed.setText(detail)
+            self.lbl_speed.setStyleSheet("color: #4ade80; font-size: 12px; font-weight: bold;")
+        else:
+            self.bar.setFormat("接收失败")
+            self.lbl_file.setText(summary)
+            self.lbl_speed.setText(detail)
+            self.lbl_speed.setStyleSheet("color: #f87171; font-size: 12px;")
+
+    def _report_progress(self, done_b: int, tot_b: int, done_f: int, tot_f: int, speed_mbps: float, status: str, err: str = ""):
+        def _send():
+            try:
+                body = json.dumps({
+                    "tid": self.tid,
+                    "ip": self.student_ip,
+                    "name": self.student_name,
+                    "done_bytes": done_b,
+                    "total_bytes": tot_b,
+                    "done_files": done_f,
+                    "total_files": tot_f,
+                    "speed_mbps": round(speed_mbps, 2),
+                    "status": status,
+                    "error": err,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{self.base_url}/api/transfer_progress",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=2.5).read()
+            except Exception:
+                pass
+        threading.Thread(target=_send, daemon=True).start()
+
+    def _download_worker(self):
+        done_bytes = 0
+        done_files = 0
+        tot_bytes = max(1, self.total_bytes)
+        tot_files = max(1, self.total_files)
+        t0 = time.perf_counter()
+        last_rep = 0.0
+        conn = None
+        try:
+            self.dest_root.mkdir(parents=True, exist_ok=True)
+            manifest_raw = urllib.request.urlopen(f"{self.base_url}/transfer/{self.tid}/manifest", timeout=15.0).read()
+            manifest = json.loads(manifest_raw.decode("utf-8"))
+            files = manifest.get("files") or []
+            empty_dirs = manifest.get("empty_dirs") or []
+            tot_bytes = max(1, int(manifest.get("total_bytes", tot_bytes)))
+            tot_files = max(1, len(files))
+
+            for ed in empty_dirs:
+                parts = [p for p in Path(ed.replace("\\", "/")).parts if p not in ("", ".", "..", "/", "\\")]
+                if parts:
+                    self.dest_root.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+
+            parsed = urllib.parse.urlparse(self.base_url)
+            host = parsed.hostname or "192.168.1.0"
+            port = parsed.port or 12345
+
+            def _ensure_conn():
+                nonlocal conn
+                if conn is None:
+                    conn = http.client.HTTPConnection(host, port, timeout=300)
+                    conn.connect()
+                    if conn.sock:
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        except Exception:
+                            pass
+                return conn
+
+            for item in files:
+                idx = int(item["idx"])
+                rel = str(item["rel"])
+                parts = [p for p in Path(rel.replace("\\", "/")).parts if p not in ("", ".", "..", "/", "\\")]
+                if not parts:
+                    continue
+                dest = self.dest_root.joinpath(*parts)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.exists():
+                    try:
+                        with open(dest, "ab"):
+                            pass
+                    except PermissionError:
+                        stem, suf = dest.stem, dest.suffix
+                        for k in range(2, 1000):
+                            cand = dest.parent / f"{stem} ({k}){suf}"
+                            if not cand.exists():
+                                dest = cand
+                                break
+
+                # Retry once on keep-alive reconnect
+                resp = None
+                for attempt in range(2):
+                    try:
+                        c = _ensure_conn()
+                        c.request("GET", f"/transfer/{self.tid}/{idx}", headers={"Connection": "keep-alive"})
+                        resp = c.getresponse()
+                        break
+                    except Exception:
+                        if conn:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                        if attempt == 1:
+                            raise
+                if resp is None or resp.status != 200:
+                    raise RuntimeError(f"HTTP {resp.status if resp else 'ERR'} ({rel})")
+
+                with open(dest, "wb") as fp:
+                    while True:
+                        chunk = resp.read(1048576)  # 1 MB streaming chunks
+                        if not chunk:
+                            break
+                        fp.write(chunk)
+                        done_bytes += len(chunk)
+                        now = time.perf_counter()
+                        if now - last_rep >= 0.35:
+                            last_rep = now
+                            elapsed = max(0.05, now - t0)
+                            spd = (done_bytes / (1024 * 1024)) / elapsed
+                            pct = min(99, int(done_bytes * 100 / tot_bytes))
+                            rem_sec = int((tot_bytes - done_bytes) / max(1.0, done_bytes / elapsed))
+                            self.prog_updated.emit(
+                                pct,
+                                f"正在接收 ({done_files + 1}/{tot_files})：{rel}",
+                                f"已接收 {_fmt_bytes(done_bytes)} / {_fmt_bytes(tot_bytes)}  |  {spd:.1f} MB/s  |  预计剩余 {rem_sec} 秒",
+                            )
+                            self._report_progress(done_bytes, tot_bytes, done_files, tot_files, spd, "downloading")
+                done_files += 1
+
+            elapsed = max(0.05, time.perf_counter() - t0)
+            avg_spd = (done_bytes / (1024 * 1024)) / elapsed
+            self._report_progress(done_bytes, tot_bytes, done_files, tot_files, avg_spd, "done")
+            self.transfer_done.emit(
+                True,
+                f"已全部保存到：桌面\\教师分发文件（共 {done_files} 个文件）",
+                f"总大小 {_fmt_bytes(done_bytes)}  |  平均速度 {avg_spd:.1f} MB/s  |  耗时 {elapsed:.1f} 秒",
+            )
+        except Exception as e:
+            elapsed = max(0.05, time.perf_counter() - t0)
+            spd = (done_bytes / (1024 * 1024)) / elapsed
+            self._report_progress(done_bytes, tot_bytes, done_files, tot_files, spd, "error", str(e))
+            self.transfer_done.emit(False, "文件接收失败", str(e))
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+class MessagePopupDialog(QDialog):
+    """Top-most notification popup for messages sent by the Teacher."""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("💬 老师发来消息")
+        self.resize(440, 220)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setStyleSheet(
+            "QDialog { background: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei UI'; }"
+            "QFrame#Box { background: #1e293b; border: 1px solid #3b82f6; border-radius: 8px; }"
+            "QPushButton { background: #2563eb; color: #ffffff; border: none; border-radius: 6px; padding: 8px 24px; font-size: 13px; font-weight: bold; }"
+            "QPushButton:hover { background: #1d4ed8; }"
+        )
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(12)
+
+        box = QFrame()
+        box.setObjectName("Box")
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(14, 12, 14, 12)
+        lbl = QLabel(text)
+        lbl.setWordWrap(True)
+        lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lbl.setStyleSheet("color: #f8fafc; font-size: 15px; line-height: 1.5;")
+        bl.addWidget(lbl)
+        root.addWidget(box, 1)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        btn = QPushButton("✅ 收到")
+        btn.clicked.connect(self.accept)
+        row.addWidget(btn)
+        root.addLayout(row)
+
+
+class PollVoteDialog(QDialog):
+    """Top-most classroom poll voting dialog on Student PC."""
+
+    vote_done = Signal(bool, str)
+
+    def __init__(
+        self,
+        poll_id: str,
+        question: str,
+        options: list[str],
+        multi: bool,
+        vote_url: str,
+        student_name: str,
+        student_ip: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.poll_id = poll_id
+        self.vote_url = vote_url
+        self.student_name = student_name
+        self.student_ip = student_ip
+        self.multi = multi
+        self.choice_widgets: list = []
+
+        self.setWindowTitle("📊 课堂投票")
+        self.resize(460, 320)
+        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.setStyleSheet(
+            "QDialog { background: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei UI'; }"
+            "QRadioButton, QCheckBox { color: #f1f5f9; font-size: 14px; padding: 6px 4px; spacing: 8px; }"
+            "QPushButton { background: #2563eb; color: #ffffff; border: none; border-radius: 6px; padding: 9px 22px; font-size: 14px; font-weight: bold; }"
+            "QPushButton:hover { background: #1d4ed8; }"
+            "QPushButton:disabled { background: #475569; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(10)
+
+        tag = "多选" if multi else "单选"
+        lbl_q = QLabel(f"<b>[{tag}] {question}</b>")
+        lbl_q.setWordWrap(True)
+        lbl_q.setStyleSheet("color: #38bdf8; font-size: 16px;")
+        root.addWidget(lbl_q)
+
+        self._btn_group = QButtonGroup(self) if not multi else None
+        for i, opt in enumerate(options):
+            label = f"{chr(65 + i)}. {opt}"
+            if multi:
+                w = QCheckBox(label)
+            else:
+                w = QRadioButton(label)
+                self._btn_group.addButton(w, i)
+            self.choice_widgets.append(w)
+            root.addWidget(w)
+
+        root.addStretch()
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        root.addWidget(self.lbl_status)
+
+        self.btn_submit = QPushButton("🗳️ 提交投票")
+        self.btn_submit.clicked.connect(self._submit)
+        root.addWidget(self.btn_submit)
+        self.vote_done.connect(self._on_vote_done)
+
+    def _submit(self):
+        choices = [i for i, w in enumerate(self.choice_widgets) if w.isChecked()]
+        if not choices:
+            self.lbl_status.setText("请至少选择一项再提交。")
+            return
+        self.btn_submit.setEnabled(False)
+        self.lbl_status.setText("正在提交投票...")
+
+        def _worker():
+            try:
+                body = json.dumps({
+                    "poll_id": self.poll_id,
+                    "ip": self.student_ip,
+                    "name": self.student_name,
+                    "choices": choices,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    self.vote_url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=5.0).read()
+                self.vote_done.emit(True, "投票已提交！")
+            except Exception as e:
+                self.vote_done.emit(False, f"提交失败：{e}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_vote_done(self, ok: bool, msg: str):
+        if ok:
+            self.accept()
+        else:
+            self.btn_submit.setEnabled(True)
+            self.lbl_status.setText(msg)
+
+
+class _GlobalHotkeyFilter(QAbstractNativeEventFilter):
+    """Captures Win32 WM_HOTKEY (Ctrl+Alt+H) so students can raise hand even in full-screen apps."""
+
+    def __init__(self, hotkey_id: int, callback):
+        super().__init__()
+        self.hotkey_id = hotkey_id
+        self.callback = callback
+
+    def nativeEventFilter(self, eventType, message):
+        try:
+            if eventType in (b"windows_generic_MSG", b"windows_dispatcher_MSG"):
+                class _MSG(ctypes.Structure):
+                    _fields_ = [
+                        ("hwnd", ctypes.c_void_p),
+                        ("message", ctypes.c_uint),
+                        ("wParam", ctypes.c_size_t),
+                        ("lParam", ctypes.c_ssize_t),
+                        ("time", ctypes.c_uint),
+                        ("pt_x", ctypes.c_long),
+                        ("pt_y", ctypes.c_long),
+                    ]
+                msg = _MSG.from_address(int(message))
+                if msg.message == 0x0312 and msg.wParam == self.hotkey_id:
+                    self.callback()
+                    return True, 0
+        except Exception:
+            pass
+        return False, 0
+
+
+class _CmdBridge(QObject):
+    cmd_received = Signal(dict)
+    notify = Signal(str, str)
+
+
+class PcmAudioPlayer:
+    """Zero-latency (~25ms) PCM HTTP receiver using non-blocking WASAPI callback (supports 48k stereo & 24k mono Wi-Fi)."""
+
+    def __init__(self, url: str, sample_rate: int = 48000, channels: int = 2, max_ms: int = 60, trim_ms: int = 20):
+        self.url = url
+        self.sample_rate = int(sample_rate)
+        self.channels = int(channels)
+        self.frame_bytes = self.channels * 2
+        self.max_ms = int(max_ms)
+        self.trim_ms = int(trim_ms)
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._buf = bytearray()
+        self._conn: http.client.HTTPConnection | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        conn = self._conn
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _run(self) -> None:
+        try:
+            import pyaudiowpatch as pyaudio
+        except Exception:
+            return
+        parsed = urllib.parse.urlparse(self.url)
+        host = parsed.hostname or "192.168.1.0"
+        port = parsed.port or 12345
+        path = parsed.path or "/live_audio.pcm"
+        if parsed.query:
+            path += f"?{parsed.query}"
+
+        p = None
+        stream = None
+        fb = self.frame_bytes
+        sr = self.sample_rate
+        ch = self.channels
+        chunk_frames = max(120, sr // 100)  # 10ms
+        chunk_bytes = chunk_frames * fb
+        max_bytes = (sr * fb * self.max_ms // 1000)
+        trim_bytes = (sr * fb * self.trim_ms // 1000)
+        try:
+            p = pyaudio.PyAudio()
+
+            def _cb(in_data, frame_count, time_info, status):
+                need = frame_count * fb
+                with self._lock:
+                    avail = len(self._buf)
+                    if avail >= need:
+                        out = bytes(self._buf[:need])
+                        del self._buf[:need]
+                    elif avail > 0:
+                        out = bytes(self._buf) + (b"\x00" * (need - avail))
+                        self._buf.clear()
+                    else:
+                        out = b"\x00" * need
+                return (out, pyaudio.paContinue)
+
+            stream = p.open(
+                format=pyaudio.paInt16,
+                channels=ch,
+                rate=sr,
+                output=True,
+                frames_per_buffer=chunk_frames,
+                stream_callback=_cb,
+            )
+            stream.start_stream()
+
+            while not self._stop.is_set():
+                conn = None
+                try:
+                    conn = http.client.HTTPConnection(host, port, timeout=5.0)
+                    self._conn = conn
+                    conn.connect()
+                    if conn.sock:
+                        try:
+                            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+                        except Exception:
+                            pass
+                    conn.request("GET", path, headers={"Connection": "close"})
+                    resp = conn.getresponse()
+                    if resp.status != 200:
+                        time.sleep(0.25)
+                        continue
+                    while not self._stop.is_set():
+                        chunk = resp.read(chunk_bytes)
+                        if not chunk:
+                            break
+                        with self._lock:
+                            self._buf.extend(chunk)
+                            if len(self._buf) > max_bytes:
+                                drop = ((len(self._buf) - trim_bytes) // fb) * fb
+                                if drop > 0:
+                                    del self._buf[:drop]
+                except Exception:
+                    if not self._stop.is_set():
+                        time.sleep(0.25)
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    if self._conn is conn:
+                        self._conn = None
+        except Exception:
+            pass
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
+            if p is not None:
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+
+
+def _detect_is_wifi(ip: str) -> bool:
+    """Detect whether the active Windows NIC holding `ip` is a Wi-Fi (802.11) wireless adapter."""
+    if os.name != "nt" or not ip or ip.startswith(("127.", "169.254.")):
+        return False
+    try:
+        ps = (
+            f"$a = Get-NetIPAddress -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($a) { $n = Get-NetAdapter -InterfaceIndex $a.InterfaceIndex -ErrorAction SilentlyContinue; "
+            "if ($n) { Write-Output ($n.PhysicalMediaType + '|' + $n.InterfaceDescription + '|' + $n.MediaType) } }"
+        )
+        out = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", ps],
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            timeout=3.0,
+        ).decode("utf-8", "ignore").lower()
+        return any(k in out for k in ("802.11", "wireless", "wi-fi", "wifi", "wlan"))
+    except Exception:
+        return False
+
+
+class StudentAgent:
+    def __init__(self, app: QApplication):
+        self.app = app
+        self.cfg = load_config()
+        self.channel = max(1, min(32, int(self.cfg.get("channel", 1))))
+        self.cfg["channel"] = self.channel
+        self.cfg["multicast_ip"] = channel_to_multicast_ip(self.channel)
+        self.my_ip = detect_lan_ip()
+        self.mac_addr = resolve_mac_via_arp(self.my_ip)
+        self.computer_name = os.environ.get("COMPUTERNAME") or socket.gethostname()
+        self.teacher_http = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
+
+        self.casting = False
+        self.cast_locked = False
+        self.cast_params: dict = {}
+        self.mpv_proc: subprocess.Popen | None = None
+        self.pcm_player: PcmAudioPlayer | None = None
+        self.is_wifi: bool = False
+        self._force_wifi_stream: bool = False
+        self._mpv_safe_mode: bool = False
+        self._mpv_fail_times: collections.deque = collections.deque(maxlen=6)
+        self._hb_tick: int = 0
+        self._lock_hook_handle = None
+        self._lock_hook_proc = None
+        self._unlock_dialog_open = False
+        self._rev_rc_stop: threading.Event | None = None
+        self._submit_dlg: HomeworkSubmitDialog | None = None
+        self._poll_dlg: PollVoteDialog | None = None
+        self._msg_dlgs: list[MessagePopupDialog] = []
+        self._recv_dlgs: dict[str, StudentReceiveProgressDialog] = {}
+        self.hand_raised = False
+        self.hand_msg = ""
+        self.state_text = "在线"
+        self._hb_fail_count = 0
+        self._last_cmd_seq = -1
+        self._seen_cmd_order: collections.deque = collections.deque(maxlen=256)
+        self._seen_cmd_ts: set = set()
+        self._cmd_dedup_lock = threading.Lock()
+
+        self.overlay = BlackScreenOverlay()
+        self.bridge = _CmdBridge()
+        self.bridge.cmd_received.connect(self._handle_cmd_ui)
+        self.bridge.notify.connect(self._show_toast)
+
+        self._ensure_mpv_configs()
+        self._build_tray()
+
+        self.remote_srv = RemoteControlServer(
+            int(self.cfg.get("remote_ctrl_port", 12346)),
+            self.cfg.get("teacher_ip", "192.168.1.0"),
+        )
+        self.remote_srv.start()
+
+        self.listener = MulticastControlListener(
+            self.cfg["multicast_ip"],
+            int(self.cfg["ctrl_port"]),
+            self.my_ip,
+            self._dispatch_cmd,
+            channel=self.channel,
+        )
+        self.listener.start()
+
+        # Global hotkey Ctrl+Alt+H for raising/lowering hand
+        self._hotkey_filter = None
+        if os.name == "nt":
+            try:
+                if user32.RegisterHotKey(None, 1001, 0x0003, 0x48):
+                    self._hotkey_filter = _GlobalHotkeyFilter(1001, self._toggle_raise_hand)
+                    self.app.installNativeEventFilter(self._hotkey_filter)
+            except Exception:
+                pass
+
+        # Heartbeat + thumbnail thread + async Wi-Fi NIC detection
+        self._stop = threading.Event()
+        threading.Thread(target=self._refresh_wifi_flag, daemon=True).start()
+        threading.Thread(target=self._heartbeat_loop, daemon=True).start()
+        if getattr(sys, "frozen", False):
+            threading.Thread(target=self._ensure_clean_autostart, daemon=True).start()
+
+        # Watchdog for forced fullscreen casting (300ms active foreground + anti-switch enforcement)
+        self._wd_timer = QTimer()
+        self._wd_timer.timeout.connect(self._cast_watchdog)
+        self._wd_timer.start(300)
+
+    def _dispatch_cmd(self, msg: dict):
+        ts = msg.get("ts")
+        if ts is not None:
+            with self._cmd_dedup_lock:
+                if ts in self._seen_cmd_ts:
+                    return
+                if len(self._seen_cmd_order) == self._seen_cmd_order.maxlen:
+                    self._seen_cmd_ts.discard(self._seen_cmd_order[0])
+                self._seen_cmd_order.append(ts)
+                self._seen_cmd_ts.add(ts)
+        self.bridge.cmd_received.emit(msg)
+
+    def _ensure_clean_autostart(self):
+        try:
+            reg, _ = is_autostart_registered(STUDENT_TASK_NAME)
+            if not reg:
+                register_autostart_task(STUDENT_TASK_NAME, Path(sys.executable), highest=True)
+            remove_legacy_run_key("ClassCastStudent")
+        except Exception:
+            pass
+
+    def _ensure_mpv_configs(self):
+        base = _get_mpv_conf_root()
+        (base / "mpv_free" / "scripts").mkdir(parents=True, exist_ok=True)
+        (base / "mpv_locked" / "scripts").mkdir(parents=True, exist_ok=True)
+
+        common_conf = (
+            "profile=low-latency\n"
+            "untimed=yes\n"
+            "cache=no\n"
+            "cache-pause=no\n"
+            "stream-buffer-size=16KiB\n"
+            "demuxer-lavf-o=probesize=16384,analyzeduration=0,fflags=+nobuffer+discardcorrupt,flags=+low_delay,max_delay=0\n"
+            "demuxer-max-bytes=1MiB\n"
+            "demuxer-max-back-bytes=0\n"
+            "demuxer-readahead-secs=0\n"
+            "audio-buffer=0.02\n"
+            "vd-lavc-threads=1\n"
+            "vd-lavc-fast=yes\n"
+            "vd-lavc-o=flags=+low_delay\n"
+            "hwdec=d3d11va\n"
+            "vo=gpu\n"
+            "gpu-api=d3d11\n"
+            "d3d11-sync-interval=0\n"
+            "swapchain-depth=1\n"
+            "video-sync=desync\n"
+            "framedrop=vo\n"
+            "osc=no\n"
+            "osd-level=1\n"
+            "keep-open=no\n"
+        )
+        # Live-edge catch-up Lua script: even with audio clock active, prevents lag from ever drifting >100ms!
+        catchup_lua = (
+            "local last_speed = 1.0\n"
+            "mp.add_periodic_timer(0.12, function()\n"
+            "    local dur = mp.get_property_number('demuxer-cache-duration')\n"
+            "    if not dur then return end\n"
+            "    if dur > 0.45 then\n"
+            "        mp.commandv('seek', dur - 0.03, 'relative', 'exact')\n"
+            "        if last_speed ~= 1.0 then\n"
+            "            mp.set_property_number('speed', 1.0)\n"
+            "            last_speed = 1.0\n"
+            "        end\n"
+            "    elseif dur > 0.18 then\n"
+            "        if last_speed ~= 1.20 then\n"
+            "            mp.set_property_number('speed', 1.20)\n"
+            "            last_speed = 1.20\n"
+            "        end\n"
+            "    elseif dur > 0.08 then\n"
+            "        if last_speed ~= 1.08 then\n"
+            "            mp.set_property_number('speed', 1.08)\n"
+            "            last_speed = 1.08\n"
+            "        end\n"
+            "    else\n"
+            "        if last_speed ~= 1.0 then\n"
+            "            mp.set_property_number('speed', 1.0)\n"
+            "            last_speed = 1.0\n"
+            "        end\n"
+            "    end\n"
+            "end)\n"
+        )
+        (base / "mpv_free" / "scripts" / "live_catchup.lua").write_text(catchup_lua, encoding="utf-8")
+        (base / "mpv_locked" / "scripts" / "live_catchup.lua").write_text(catchup_lua, encoding="utf-8")
+        # Small/free window config: opens as a clean resizable 960x540 floating window, NOT fullscreen!
+        (base / "mpv_free" / "mpv.conf").write_text(
+            common_conf
+            + "title=教师高清投屏 (小窗模式 · 可自由拖动缩放 · 双击全屏)\n"
+            + "fs=no\n"
+            + "border=yes\n"
+            + "ontop=yes\n"
+            + "autofit=55%x55%\n"
+            + "geometry=95%:90%\n"
+            + "cursor-autohide=no\n",
+            encoding="utf-8",
+        )
+        (base / "mpv_free" / "input.conf").write_text(
+            "ESC set fullscreen no\n"
+            "MBTN_LEFT_DBL cycle fullscreen\n"
+            "f cycle fullscreen\n"
+            "t cycle ontop\n"
+            "m cycle mute\n"
+            "SPACE ignore\n"
+            "p ignore\n"
+            "q ignore\n"
+            "Q ignore\n",
+            encoding="utf-8",
+        )
+
+        # Locked config: true forced fullscreen, borderless, disables ALL mpv user controls
+        (base / "mpv_locked" / "mpv.conf").write_text(
+            common_conf
+            + "title=教师高清投屏 (强制全屏防切屏模式)\n"
+            + "fs=yes\n"
+            + "ontop=yes\n"
+            + "border=no\n"
+            + "no-input-default-bindings=yes\n"
+            + "cursor-autohide=1000\n",
+            encoding="utf-8",
+        )
+        (base / "mpv_locked" / "input.conf").write_text(
+            "ESC ignore\n"
+            "q ignore\n"
+            "Q ignore\n"
+            "Ctrl+q ignore\n"
+            "Alt+F4 ignore\n"
+            "f ignore\n"
+            "SPACE ignore\n"
+            "MBTN_LEFT_DBL ignore\n",
+            encoding="utf-8",
+        )
+
+    def _build_tray(self):
+        self.tray = QSystemTrayIcon(self.app)
+        ico_path = get_app_icon_path("student.ico")
+        icon = QIcon(str(ico_path)) if ico_path.exists() else self.app.style().standardIcon(self.app.style().StandardPixmap.SP_DesktopIcon)
+        self.tray.setIcon(icon)
+        priv_txt = "管理员高权限" if is_admin() else "标准权限"
+        self.tray.setToolTip(
+            f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]\n"
+            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手提问"
+        )
+        menu = QMenu()
+        self.act_hand = QAction("✋ 举手提问 (Ctrl+Alt+H)", self.app)
+        self.act_hand.triggered.connect(self._toggle_raise_hand)
+        menu.addAction(self.act_hand)
+
+        self.act_channel = QAction(f"📡 切换班级频道 (当前：频道 {self.channel})", self.app)
+        self.act_channel.triggered.connect(self._switch_channel_ui)
+        menu.addAction(self.act_channel)
+
+        menu.addSeparator()
+        act_info = QAction(f"本机: {self.computer_name} ({self.my_ip})", self.app)
+        act_info.setEnabled(False)
+        act_ver = QAction(f"版本: {APP_VERSION} ({priv_txt})", self.app)
+        act_ver.setEnabled(False)
+        menu.addAction(act_info)
+        menu.addAction(act_ver)
+        self.tray.setContextMenu(menu)
+        self.tray.activated.connect(
+            lambda r: self._toggle_raise_hand() if r == QSystemTrayIcon.DoubleClick else None
+        )
+        self.tray.show()
+
+    def _refresh_tray_labels(self):
+        priv_txt = "管理员高权限" if is_admin() else "标准权限"
+        hand_tag = " [✋ 已举手]" if self.hand_raised else ""
+        self.act_hand.setText("✋ 取消举手（已举手）" if self.hand_raised else "✋ 举手提问 (Ctrl+Alt+H)")
+        self.act_channel.setText(f"📡 切换班级频道 (当前：频道 {self.channel})")
+        self.tray.setToolTip(
+            f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]{hand_tag}\n"
+            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手提问"
+        )
+
+    def _toggle_raise_hand(self):
+        if self.hand_raised:
+            self.hand_raised = False
+            self.hand_msg = ""
+            self._refresh_tray_labels()
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.05,), daemon=True).start()
+            self._show_toast("已取消举手", "您的举手状态已取消。")
+            return
+        text, ok = QInputDialog.getText(
+            None,
+            "✋ 举手提问",
+            "向老师举手求助！可简短输入您的问题（也可直接留空点确定）：",
+        )
+        if not ok:
+            return
+        self.hand_raised = True
+        self.hand_msg = text.strip()
+        self._refresh_tray_labels()
+        threading.Thread(target=self._push_heartbeat_soon, args=(0.05,), daemon=True).start()
+        self._show_toast("✋ 已举手通知老师", "老师端已置顶高亮提示您的举手，请稍候。")
+
+    def _switch_channel_ui(self):
+        ch, ok = QInputDialog.getInt(
+            None,
+            "📡 切换班级频道",
+            "请选择本教室频道编号（1 ~ 32，需与教师端频道一致）：",
+            self.channel,
+            1,
+            32,
+            1,
+        )
+        if ok and ch != self.channel:
+            self._apply_channel(ch)
+            self._show_toast("频道已切换", f"已切换至【频道 {ch}】。")
+
+    def _apply_channel(self, new_ch: int):
+        new_ch = max(1, min(32, int(new_ch)))
+        if new_ch == self.channel:
+            return
+        self.channel = new_ch
+        self.cfg["channel"] = new_ch
+        self.cfg["multicast_ip"] = channel_to_multicast_ip(new_ch)
+        save_config(self.cfg)
+        self._last_cmd_seq = -1
+        self.listener.switch_channel(new_ch)
+        self._refresh_tray_labels()
+        threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
+
+    def _show_toast(self, title: str, msg: str):
+        self.tray.showMessage(title, msg, QSystemTrayIcon.Information, 3000)
+
+    def _install_cast_lock_hook(self):
+        if os.name != "nt" or self._lock_hook_handle is not None:
+            return
+        try:
+            def _cb(nCode, wParam, lParam):
+                if nCode == 0 and self.casting and self.cast_locked and not self._unlock_dialog_open:
+                    try:
+                        kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                        vk = int(kb.vkCode)
+                        alt_down = bool(kb.flags & LLKHF_ALTDOWN)
+                        ctrl_down = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                        shift_down = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+
+                        # Teacher emergency unlock combo: Ctrl+Alt+Shift+U
+                        if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN) and vk == 0x55 and ctrl_down and alt_down and shift_down:
+                            QTimer.singleShot(0, self._prompt_emergency_unlock)
+                            return 1
+
+                        # Block Win keys, Alt+Tab, Alt+Esc, Alt+F4, Ctrl+Esc, F11/Escape while locked!
+                        if vk in (0x5B, 0x5C):  # LWin / RWin
+                            return 1
+                        if alt_down and vk in (0x09, 0x1B, 0x73, 0x20):  # Alt+Tab, Alt+Esc, Alt+F4, Alt+Space
+                            return 1
+                        if ctrl_down and vk == 0x1B:  # Ctrl+Esc (Start menu)
+                            return 1
+                    except Exception:
+                        pass
+                return user32.CallNextHookEx(self._lock_hook_handle, nCode, wParam, lParam)
+
+            self._lock_hook_proc = _HOOKPROC(_cb)
+            self._lock_hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._lock_hook_proc, None, 0)
+        except Exception:
+            self._lock_hook_handle = None
+
+    def _uninstall_cast_lock_hook(self):
+        if self._lock_hook_handle:
+            try:
+                user32.UnhookWindowsHookEx(self._lock_hook_handle)
+            except Exception:
+                pass
+            self._lock_hook_handle = None
+            self._lock_hook_proc = None
+
+    def _prompt_emergency_unlock(self):
+        if self._unlock_dialog_open:
+            return
+        self._unlock_dialog_open = True
+        try:
+            pwd, ok = QInputDialog.getText(None, "教师紧急解锁", "输入解锁密码以退出强制全屏：", echo=QInputDialog.Password)
+            expected = str(self.cast_params.get("unlock_password", "admin"))
+            if ok and pwd == expected:
+                self.casting = False
+                self.cast_locked = False
+                self._uninstall_cast_lock_hook()
+                self._kill_mpv()
+                self.state_text = "在线"
+                threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
+        finally:
+            self._unlock_dialog_open = False
+
+    def _refresh_wifi_flag(self):
+        try:
+            self.is_wifi = _detect_is_wifi(self.my_ip)
+        except Exception:
+            self.is_wifi = False
+
+    def _launch_mpv(self):
+        mpv_exe = find_mpv()
+        if not mpv_exe.exists():
+            return
+        self._kill_mpv()
+        self._ensure_mpv_configs()
+
+        base = _get_mpv_conf_root()
+        locked = bool(self.cast_params.get("force_fullscreen", True))
+        with_audio = bool(self.cast_params.get("with_audio", True))
+        use_wifi_mode = bool(self.is_wifi or self._force_wifi_stream)
+
+        wifi_stream = str(self.cast_params.get("wifi_stream_url") or "").strip()
+        wired_stream = str(self.cast_params.get("stream_url", f"udp://{self.cfg['multicast_ip']}:{self.cfg['video_port']}")).strip()
+        base_url = wifi_stream if (use_wifi_mode and wifi_stream) else wired_stream
+
+        wifi_audio = str(self.cast_params.get("wifi_audio_url") or "").strip()
+        wired_audio = str(self.cast_params.get("audio_url") or "").strip()
+        audio_url = wifi_audio if (use_wifi_mode and wifi_audio) else wired_audio
+        use_decoupled_pcm = bool(with_audio and audio_url)
+
+        if base_url.startswith("http"):
+            full_url = base_url
+        else:
+            full_url = f"{base_url}?localaddr={self.my_ip}&buffer_size=4194304&fifo_size=1000000&overrun_nonfatal=1"
+        conf_dir = str(base / ("mpv_locked" if locked else "mpv_free"))
+
+        # When decoupled PCM audio is active, pass --audio=no to mpv so --untimed=yes
+        # runs at TRUE zero-buffer speed with zero audio-clock hold!
+        mpv_audio_flag = "--audio=no" if (use_decoupled_pcm or not with_audio) else "--audio=auto"
+
+        args = [
+            str(mpv_exe),
+            f"--config-dir={conf_dir}",
+            mpv_audio_flag,
+            "--http-proxy=",
+            "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=2",
+        ]
+        if use_wifi_mode:
+            # Laptop / Wi-Fi mode: laptop-safe GPU decode + larger jitter tolerance + 15s network timeout
+            args += [
+                "--network-timeout=15",
+                "--stream-buffer-size=16KiB",
+                "--demuxer-max-bytes=1MiB",
+                "--demuxer-lavf-o=probesize=32768,analyzeduration=20000,fflags=+nobuffer+discardcorrupt,flags=+low_delay",
+            ]
+            if self._mpv_safe_mode:
+                # Ultimate universal software fallback for broken laptop/Optimus GPU drivers!
+                args += ["--hwdec=no", "--vo=direct3d"]
+            else:
+                args += ["--hwdec=auto-safe"]
+        else:
+            args += ["--network-timeout=6"]
+            if self._mpv_safe_mode:
+                args += ["--hwdec=no", "--vo=direct3d"]
+
+        if locked:
+            args += ["--fs", "--ontop", "--no-border", "--no-input-default-bindings"]
+            self._install_cast_lock_hook()
+        else:
+            self._uninstall_cast_lock_hook()
+            args += ["--no-fs", "--border", "--ontop", "--autofit=55%x55%", "--geometry=95%:90%"]
+        args.append(full_url)
+
+        # Strip system proxy env vars (e.g. Clash Verge) so mpv connects directly over LAN/Wi-Fi!
+        clean_env = dict(os.environ)
+        for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            clean_env.pop(k, None)
+        clean_env["NO_PROXY"] = "*"
+        clean_env["no_proxy"] = "*"
+
+        self.mpv_proc = subprocess.Popen(
+            args,
+            env=clean_env,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if use_decoupled_pcm:
+            if use_wifi_mode and wifi_audio:
+                self.pcm_player = PcmAudioPlayer(audio_url, sample_rate=24000, channels=1, max_ms=140, trim_ms=40)
+            else:
+                self.pcm_player = PcmAudioPlayer(audio_url, sample_rate=48000, channels=2, max_ms=60, trim_ms=20)
+            self.pcm_player.start()
+
+    def _kill_mpv(self):
+        if self.pcm_player is not None:
+            try:
+                self.pcm_player.stop()
+            except Exception:
+                pass
+            self.pcm_player = None
+        if self.mpv_proc and self.mpv_proc.poll() is None:
+            try:
+                self.mpv_proc.terminate()
+                self.mpv_proc.wait(timeout=1.2)
+            except Exception:
+                try:
+                    self.mpv_proc.kill()
+                except Exception:
+                    pass
+        self.mpv_proc = None
+
+    def _cast_watchdog(self):
+        if self.casting:
+            # Safety net: if teacher PC crashed/went offline for >18 heartbeats (~20s), release cast cleanly
+            if self._hb_fail_count >= 18:
+                self.casting = False
+                self.cast_locked = False
+                self._uninstall_cast_lock_hook()
+                self._kill_mpv()
+                self.state_text = "在线"
+                return
+            if self.mpv_proc is None or self.mpv_proc.poll() is not None:
+                # Auto self-heal on laptops: if mpv crashes/exits rapidly twice in 15s,
+                # automatically fall back to Wi-Fi 1.8M stream + universal software/direct3d mode!
+                if self.mpv_proc is not None:
+                    now_t = time.monotonic()
+                    self._mpv_fail_times.append(now_t)
+                    recent = [t for t in self._mpv_fail_times if now_t - t <= 15.0]
+                    if len(recent) >= 2:
+                        self._force_wifi_stream = True
+                        self._mpv_safe_mode = True
+                self._launch_mpv()
+            elif self.cast_locked and not self._unlock_dialog_open and os.name == "nt":
+                hwnd = _find_window_by_pid(self.mpv_proc.pid)
+                if hwnd:
+                    if user32.IsIconic(hwnd):
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    fg = int(user32.GetForegroundWindow() or 0)
+                    if fg != hwnd:
+                        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                        user32.SetForegroundWindow(hwnd)
+        elif self.overlay.isVisible() and not self.overlay._unlocking:
+            self.overlay.raise_()
+
+    def _handle_cmd_ui(self, msg: dict):
+        cmd = msg.get("cmd")
+        if msg.get("teacher_ip"):
+            self.remote_srv.allowed_teacher_ip = msg["teacher_ip"]
+
+        if cmd == "TEACHER_HELLO":
+            if msg.get("http_url"):
+                self.teacher_http = msg["http_url"]
+            return
+
+        if cmd == "START_CAST":
+            self.overlay.hide()
+            self.casting = True
+            self.cast_locked = bool(msg.get("force_fullscreen", True))
+            self.cast_params = msg
+            self.state_text = "收看投屏(锁屏)" if self.cast_locked else "收看投屏(小窗)"
+            self._launch_mpv()
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.8,), daemon=True).start()
+            return
+
+        if cmd == "STOP_CAST":
+            self.casting = False
+            self.cast_locked = False
+            self._uninstall_cast_lock_hook()
+            self._kill_mpv()
+            self.state_text = "在线"
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
+            return
+
+        if cmd == "LOCK_SCREEN":
+            self.casting = False
+            self.cast_locked = False
+            self._uninstall_cast_lock_hook()
+            self._kill_mpv()
+            self.state_text = "黑屏安静"
+            self.overlay.show_lock(msg.get("text", "请专注听讲"), msg.get("unlock_password", "admin"))
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
+            return
+
+        if cmd == "UNLOCK_SCREEN":
+            self.overlay.hide()
+            self.state_text = "在线"
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
+            return
+
+        if cmd == "DISTRIBUTE_BATCH":
+            tid = str(msg.get("tid") or "")
+            title = str(msg.get("title") or "教师分发文件")
+            total_files = int(msg.get("total_files", 1))
+            total_bytes = int(msg.get("total_bytes", 0))
+            base_url = str(msg.get("base_url") or self.teacher_http)
+            if tid and tid not in self._recv_dlgs:
+                dlg = StudentReceiveProgressDialog(
+                    tid, title, total_files, total_bytes, base_url, self.computer_name, self.my_ip
+                )
+                self._recv_dlgs[tid] = dlg
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+            return
+
+        if cmd == "DISTRIBUTE_FILE":
+            url = msg.get("url")
+            fname = msg.get("filename", "teacher_file")
+            if url:
+                threading.Thread(target=self._download_file, args=(url, fname), daemon=True).start()
+            return
+
+        if cmd == "OPEN_SUBMIT_BOX":
+            upload_url = msg.get("upload_url") or f"{self.teacher_http}/api/upload"
+            if self._submit_dlg is not None and self._submit_dlg.isVisible():
+                self._submit_dlg.upload_url = upload_url
+                self._submit_dlg.raise_()
+                self._submit_dlg.activateWindow()
+                return
+            dlg = HomeworkSubmitDialog(upload_url, self.computer_name)
+            self._submit_dlg = dlg
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            return
+
+        if cmd == "CLEAR_HAND":
+            if self.hand_raised:
+                self.hand_raised = False
+                self.hand_msg = ""
+                self._refresh_tray_labels()
+                threading.Thread(target=self._push_heartbeat_soon, args=(0.05,), daemon=True).start()
+                self._show_toast("✅ 老师已应答", "老师已看到并处理您的举手。")
+            return
+
+        if cmd == "SET_CHANNEL":
+            new_ch = int(msg.get("channel", self.channel))
+            if new_ch != self.channel:
+                self._apply_channel(new_ch)
+                self._show_toast("📡 班级频道已同步", f"老师已将本教室切换至【频道 {new_ch}】。")
+            return
+
+        if cmd == "SHOW_MSG":
+            txt = str(msg.get("text", "") or "").strip()
+            if txt:
+                dlg = MessagePopupDialog(txt)
+                self._msg_dlgs = [d for d in self._msg_dlgs if d.isVisible()]
+                self._msg_dlgs.append(dlg)
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+            return
+
+        if cmd == "START_POLL":
+            poll_id = str(msg.get("poll_id", ""))
+            question = str(msg.get("question", ""))
+            options = list(msg.get("options") or [])
+            multi = bool(msg.get("multi", False))
+            vote_url = str(msg.get("vote_url") or f"{self.teacher_http}/api/poll_vote")
+            if poll_id and question and options:
+                if self._poll_dlg is not None:
+                    try:
+                        self._poll_dlg.close()
+                    except Exception:
+                        pass
+                dlg = PollVoteDialog(poll_id, question, options, multi, vote_url, self.computer_name, self.my_ip)
+                self._poll_dlg = dlg
+                dlg.show()
+                dlg.raise_()
+                dlg.activateWindow()
+            return
+
+        if cmd == "CLOSE_POLL":
+            poll_id = str(msg.get("poll_id", ""))
+            if self._poll_dlg is not None and (not poll_id or self._poll_dlg.poll_id == poll_id):
+                try:
+                    self._poll_dlg.close()
+                except Exception:
+                    pass
+                self._poll_dlg = None
+            return
+
+        if cmd == "OPEN_URL":
+            url = msg.get("url")
+            if url:
+                webbrowser.open(url)
+            return
+
+        if cmd == "OPEN_PATH":
+            raw_p = str(msg.get("path", "") or "").strip()
+            if raw_p:
+                try:
+                    low = raw_p.lower()
+                    if low == "desktop":
+                        target = Path.home() / "Desktop"
+                    elif low.startswith(("desktop\\", "desktop/")):
+                        target = Path.home() / "Desktop" / raw_p[8:]
+                        if "教师分发文件" in raw_p:
+                            target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target = Path(os.path.expandvars(raw_p))
+                    os.startfile(str(target))
+                except Exception as e:
+                    self._show_toast("打开目录失败", f"{raw_p}\n{e}")
+            return
+
+        if cmd == "START_REVERSE_RC":
+            base_url = str(msg.get("base_url") or self.teacher_http).rstrip("/")
+            qual = str(msg.get("quality") or "fast")
+            self._start_reverse_rc(base_url, qual)
+            return
+
+        if cmd == "STOP_REVERSE_RC":
+            self._stop_reverse_rc()
+            return
+
+        if cmd == "SELF_UPDATE":
+            url = str(msg.get("url") or "").strip()
+            ver = str(msg.get("version") or "").strip()
+            if url:
+                threading.Thread(target=self._run_self_update, args=(url, ver), daemon=True).start()
+            return
+
+        if cmd == "RUN_CMD":
+            c = msg.get("cmdline") or msg.get("command")
+            if c:
+                cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                subprocess.Popen(c, shell=True, creationflags=cf)
+            return
+
+        if cmd == "POWER":
+            act = str(msg.get("action") or "")
+            threading.Thread(target=self._exec_power_action, args=(act,), daemon=True).start()
+            return
+
+    def _exec_power_action(self, act: str):
+        cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        sd_exe = os.path.join(sysroot, "System32", "shutdown.exe")
+        if not os.path.exists(sd_exe):
+            sd_exe = "shutdown.exe"
+
+        if act == "abort":
+            try:
+                subprocess.run([sd_exe, "/a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, creationflags=cf)
+            except Exception:
+                pass
+            self.bridge.notify.emit("电源控制", "教师端已取消倒计时关机/重启。")
+            return
+
+        # Clear any previously scheduled countdown first so Windows never rejects with error 1190
+        try:
+            subprocess.run([sd_exe, "/a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, creationflags=cf)
+        except Exception:
+            pass
+
+        cmd_args = None
+        if act == "shutdown_now":
+            cmd_args = [sd_exe, "/s", "/f", "/t", "0"]
+        elif act == "reboot_now":
+            cmd_args = [sd_exe, "/r", "/f", "/t", "0"]
+        elif act == "shutdown":
+            self.bridge.notify.emit("10秒倒计时关机", "教师端已下发关机指令，电脑将在 10 秒后自动关机。")
+            cmd_args = [sd_exe, "/s", "/f", "/t", "10", "/c", "ClassCast: 10秒后自动关机"]
+        elif act == "reboot":
+            self.bridge.notify.emit("10秒倒计时重启", "教师端已下发重启指令，电脑将在 10 秒后自动重启。")
+            cmd_args = [sd_exe, "/r", "/f", "/t", "10", "/c", "ClassCast: 10秒后自动重启"]
+
+        if cmd_args:
+            try:
+                r = subprocess.run(cmd_args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=6, creationflags=cf)
+                if r.returncode != 0:
+                    # Fallback without /c in case of locale/policy restriction
+                    simple = [a for i, a in enumerate(cmd_args) if a != "/c" and (i == 0 or cmd_args[i - 1] != "/c")]
+                    subprocess.run(simple, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6, creationflags=cf)
+            except Exception:
+                pass
+
+    def _stop_reverse_rc(self):
+        ev = self._rev_rc_stop
+        self._rev_rc_stop = None
+        if ev is not None:
+            ev.set()
+
+    def _start_reverse_rc(self, base_url: str, quality: str = "fast"):
+        self._stop_reverse_rc()
+        ev = threading.Event()
+        self._rev_rc_stop = ev
+        threading.Thread(target=self._rev_frame_pusher, args=(base_url, quality, ev), daemon=True).start()
+        threading.Thread(target=self._rev_input_poller, args=(base_url, ev), daemon=True).start()
+        threading.Thread(target=self._rev_audio_pusher, args=(base_url, ev), daemon=True).start()
+
+    def _rev_audio_pusher(self, base_url: str, ev: threading.Event):
+        """Outbound 48kHz stereo PCM audio tunnel for Wi-Fi firewalled laptops."""
+        import queue as _q
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or self.cfg.get("teacher_ip", "192.168.1.0")
+        port = parsed.port or 12345
+        q: _q.Queue = _q.Queue(maxsize=16)
+        self.remote_srv.pcm_hub.add_client(q)
+        sock = None
+        try:
+            while not ev.is_set() and not self._stop.is_set():
+                try:
+                    if sock is None:
+                        sock = socket.create_connection((host, port), timeout=3.5)
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.settimeout(4.0)
+                        req_hdr = (
+                            f"POST /api/rev_audio_stream?ip={urllib.parse.quote(self.my_ip)} HTTP/1.1\r\n"
+                            f"Host: {host}:{port}\r\n"
+                            f"Content-Type: audio/L16; rate=48000; channels=2\r\n"
+                            f"Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        sock.sendall(req_hdr)
+                    chunk = q.get(timeout=1.0)
+                    if chunk is None:
+                        break
+                    sock.sendall(chunk)
+                except _q.Empty:
+                    continue
+                except Exception:
+                    if sock:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        sock = None
+                    time.sleep(0.3)
+        finally:
+            self.remote_srv.pcm_hub.remove_client(q)
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def _rev_frame_pusher(self, base_url: str, quality: str, ev: threading.Event):
+        """Persistent single-TCP streaming JPEG uploader (ZERO per-frame HTTP RTT -> 5x faster Wi-Fi control!)."""
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or self.cfg.get("teacher_ip", "192.168.1.0")
+        port = parsed.port or 12345
+        # Compact Wi-Fi JPEG sizing (~25-38KB/frame) for snappy 15-25 FPS over campus Wi-Fi
+        max_w, jpeg_q = (960, 44) if quality == "fast" else ((1280, 62) if quality == "ultra" else (1024, 50))
+        sock = None
+        fails = 0
+        sct = None
+        last_crc = 0
+        last_sent_ts = 0.0
+        try:
+            sct = mss.mss()
+        except Exception:
+            sct = None
+        try:
+            while not ev.is_set() and not self._stop.is_set():
+                t0 = time.perf_counter()
+                try:
+                    jpg = capture_jpeg(max_width=max_w, quality=jpeg_q, sct=sct)
+                    crc = zlib.crc32(jpg)
+                    if crc == last_crc and (t0 - last_sent_ts) < 0.8:
+                        time.sleep(0.03)
+                        continue
+                    if sock is None:
+                        sock = socket.create_connection((host, port), timeout=3.5)
+                        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        sock.settimeout(4.0)
+                        req_hdr = (
+                            f"POST /api/rev_frame_stream?ip={urllib.parse.quote(self.my_ip)} HTTP/1.1\r\n"
+                            f"Host: {host}:{port}\r\n"
+                            f"Content-Type: application/octet-stream\r\n"
+                            f"Connection: close\r\n\r\n"
+                        ).encode("ascii")
+                        sock.sendall(req_hdr)
+                    sock.sendall(struct.pack(">I", len(jpg)) + jpg)
+                    last_crc = crc
+                    last_sent_ts = t0
+                    fails = 0
+                except Exception:
+                    fails += 1
+                    if sock:
+                        try:
+                            sock.close()
+                        except Exception:
+                            pass
+                        sock = None
+                    if fails >= 10:
+                        ev.set()
+                        break
+                    time.sleep(0.2)
+                dt = time.perf_counter() - t0
+                if dt < 0.04:
+                    time.sleep(0.04 - dt)
+        finally:
+            if sct:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
+            if sock:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
+    def _rev_input_poller(self, base_url: str, ev: threading.Event):
+        """Persistent server-push NDJSON input receiver (ZERO polling RTT -> instant clicks & keystrokes!)."""
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or self.cfg.get("teacher_ip", "192.168.1.0")
+        port = parsed.port or 12345
+        conn = None
+        fails = 0
+        try:
+            while not ev.is_set() and not self._stop.is_set():
+                try:
+                    conn = http.client.HTTPConnection(host, port, timeout=6.0)
+                    conn.connect()
+                    if conn.sock:
+                        conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    conn.request(
+                        "GET",
+                        f"/api/rev_input_stream?ip={urllib.parse.quote(self.my_ip)}",
+                        headers={"Connection": "close"},
+                    )
+                    resp = conn.getresponse()
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    fails = 0
+                    while not ev.is_set() and not self._stop.is_set():
+                        line = resp.readline()
+                        if not line:
+                            break
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            evt = json.loads(s.decode("utf-8", errors="ignore"))
+                            if isinstance(evt, dict):
+                                exec_input_event(evt)
+                        except Exception:
+                            pass
+                except Exception:
+                    fails += 1
+                    if fails >= 10:
+                        ev.set()
+                        break
+                    time.sleep(0.25)
+                finally:
+                    if conn:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _run_self_update(self, url: str, ver: str):
+        try:
+            self.bridge.notify.emit("正在更新学生端", f"正在下载最新版本 {ver or ''}，完成后将自动重启...")
+            tmp_dir = Path(os.environ.get("TEMP", str(Path.home())))
+            setup_exe = tmp_dir / "ClassCastStudentSetup_update.exe"
+            with urllib.request.urlopen(url, timeout=180) as resp, open(setup_exe, "wb") as fp:
+                while True:
+                    chunk = resp.read(1048576)
+                    if not chunk:
+                        break
+                    fp.write(chunk)
+            if setup_exe.exists() and setup_exe.stat().st_size > 1_000_000:
+                cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)
+        except Exception as e:
+            self.bridge.notify.emit("学生端更新失败", str(e))
+
+    def _download_file(self, url: str, fname: str):
+        try:
+            # Safely percent-encode any non-ASCII (e.g. Chinese) characters in URL path
+            parts = urllib.parse.urlsplit(url)
+            safe_path = urllib.parse.quote(urllib.parse.unquote(parts.path), safe="/:@!$&'()*+,;=-._~")
+            safe_url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, safe_path, parts.query, parts.fragment))
+
+            desktop = Path.home() / "Desktop" / "教师分发文件"
+            desktop.mkdir(parents=True, exist_ok=True)
+            dest = desktop / Path(fname).name
+            if dest.exists():
+                try:
+                    with open(dest, "ab"):
+                        pass
+                except PermissionError:
+                    stem, suf = dest.stem, dest.suffix
+                    for idx in range(2, 1000):
+                        cand = desktop / f"{stem} ({idx}){suf}"
+                        if not cand.exists():
+                            dest = cand
+                            break
+            with urllib.request.urlopen(safe_url, timeout=300) as resp, open(dest, "wb") as f:
+                while True:
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+            self.bridge.notify.emit("收到老师分发文件", f"已保存到桌面\\教师分发文件\\{dest.name}")
+        except Exception as e:
+            self.bridge.notify.emit("文件接收失败", str(e))
+
+    def _send_one_heartbeat(self):
+        try:
+            # Re-detect IP if Wi-Fi connected after boot
+            if self.my_ip.startswith(("127.", "169.254.")):
+                new_ip = detect_lan_ip()
+                if not new_ip.startswith(("127.", "169.254.")):
+                    self.my_ip = new_ip
+                    self.mac_addr = resolve_mac_via_arp(self.my_ip)
+                    threading.Thread(target=self._refresh_wifi_flag, daemon=True).start()
+            elif not self.mac_addr:
+                self.mac_addr = resolve_mac_via_arp(self.my_ip)
+            self._hb_tick += 1
+            payload = {
+                "name": self.computer_name,
+                "ip": self.my_ip,
+                "mac": self.mac_addr,
+                "state": self.state_text,
+                "ver": APP_VERSION,
+                "admin": is_admin(),
+                "is_wifi": self.is_wifi,
+                "channel": self.channel,
+                "hand_raised": self.hand_raised,
+                "hand_msg": self.hand_msg,
+                "last_seq": self._last_cmd_seq,
+            }
+            # On Wi-Fi during casting, throttle thumbnail uploads to every 3s to preserve wireless bandwidth!
+            send_thumb = (not self.is_wifi) or (not self.casting) or (self._hb_tick % 3 == 0)
+            if send_thumb:
+                try:
+                    jpg = capture_jpeg(max_width=320, quality=45)
+                    payload["thumb_b64"] = base64.b64encode(jpg).decode("ascii")
+                except Exception:
+                    pass
+            body = json.dumps(payload).encode("utf-8")
+            req = urllib.request.Request(
+                f"{self.teacher_http}/api/heartbeat",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            raw_resp = urllib.request.urlopen(req, timeout=3.5 if self.is_wifi else 2.0).read()
+            self._hb_fail_count = 0
+            try:
+                data = json.loads(raw_resp.decode("utf-8", errors="ignore"))
+                if isinstance(data, dict) and not data.get("ignored_channel"):
+                    if "seq" in data:
+                        self._last_cmd_seq = int(data["seq"])
+                    for cmd_msg in data.get("cmds") or []:
+                        if isinstance(cmd_msg, dict):
+                            self._dispatch_cmd(cmd_msg)
+            except Exception:
+                pass
+        except Exception:
+            self._hb_fail_count += 1
+
+    def _push_heartbeat_soon(self, delay: float = 0.5):
+        time.sleep(delay)
+        self._send_one_heartbeat()
+
+    def _heartbeat_loop(self):
+        while not self._stop.is_set():
+            self._send_one_heartbeat()
+            time.sleep(1.0)
+
+
+def main():
+    mutex = None
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClassCast.Pro.Student.4")
+        except Exception:
+            pass
+        k32 = ctypes.windll.kernel32
+        mutex = k32.CreateMutexW(None, False, "Local\\ClassCastProStudentSingleInstance")
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            sys.exit(0)
+    app = QApplication(sys.argv)
+    ico_path = get_app_icon_path("student.ico")
+    if ico_path.exists():
+        app.setWindowIcon(QIcon(str(ico_path)))
+    app.setQuitOnLastWindowClosed(False)
+    agent = StudentAgent(app)
+    agent._single_mutex = mutex
+
+    def _cleanup():
+        if os.name == "nt":
+            try:
+                user32.UnregisterHotKey(None, 1001)
+            except Exception:
+                pass
+        agent._stop.set()
+        agent._uninstall_cast_lock_hook()
+        agent.listener.stop()
+        agent.remote_srv.stop()
+        agent._kill_mpv()
+
+    app.aboutToQuit.connect(_cleanup)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
