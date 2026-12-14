@@ -83,6 +83,7 @@ def copy_runtime_assets(app_dir: Path, ico_name: str):
 
 def main():
     sys.path.insert(0, str(APP_DIR))
+    from common.protocol import APP_VERSION
     import make_assets
     make_assets.main()
 
@@ -99,6 +100,7 @@ def main():
         [
             "numpy",
             "pyaudiowpatch",
+            "common.platform_utils",
             "common.protocol",
             "common.win_integration",
             "teacher.apple_theme",
@@ -125,6 +127,7 @@ def main():
             "PIL.ImageDraw",
             "PIL.ImageGrab",
             "pyaudiowpatch",
+            "common.platform_utils",
             "common.protocol",
             "common.win_integration",
         ],
@@ -142,14 +145,14 @@ def main():
         zip_dir(teacher_dir, t_zip)
         zip_dir(student_dir, s_zip)
 
-        t_setup = RELEASE_ROOT / "ClassCastPro_教师端安装程序_v7.4.exe"
-        s_setup = RELEASE_ROOT / "ClassCastPro_学生端安装程序_v7.4.exe"
+        t_setup = RELEASE_ROOT / f"ClassCastPro_教师端安装程序_{APP_VERSION}.exe"
+        s_setup = RELEASE_ROOT / f"ClassCastPro_学生端安装程序_{APP_VERSION}.exe"
         compile_csc(t_setup, "ROLE_TEACHER", ASSETS_DIR / "setup.ico", t_zip)
         compile_csc(s_setup, "ROLE_STUDENT", ASSETS_DIR / "setup.ico", s_zip)
         print("Teacher Setup Installer:", t_setup)
         print("Student Setup Installer:", s_setup)
 
-    print("\n=== BUILD v7.4 SUCCESS ===")
+    print(f"\n=== BUILD {APP_VERSION} SUCCESS ===")
     print("Teacher App:", teacher_dir / "ClassCast教师端.exe")
     print("Student App:", student_dir / "ClassCast学生端.exe")
 

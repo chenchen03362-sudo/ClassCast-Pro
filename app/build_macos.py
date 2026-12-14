@@ -26,7 +26,7 @@ from PIL import Image
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT_DIR = APP_DIR.parent
-ASSETS_DIR = APP_DIR / "assets"
+ASSETS_DIR = ROOT_DIR / "assets"
 DIST_DIR = ROOT_DIR / "dist_macos"
 BUILD_DIR = ROOT_DIR / "build_macos"
 RELEASE_DIR = ROOT_DIR / "Release_macOS"

@@ -53,8 +53,8 @@ def _write_version_file(path: Path, internal_name: str, orig_filename: str, desc
     content = f"""# UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(7, 4, 0, 0),
-    prodvers=(7, 4, 0, 0),
+    filevers=(7, 5, 0, 0),
+    prodvers=(7, 5, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -69,12 +69,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'ClassCast Classroom Systems'),
         StringStruct('FileDescription', '{description}'),
-        StringStruct('FileVersion', '7.4.0.0'),
+        StringStruct('FileVersion', '7.5.0.0'),
         StringStruct('InternalName', '{internal_name}'),
         StringStruct('LegalCopyright', 'Copyright (C) 2026 ClassCast Classroom Systems'),
         StringStruct('OriginalFilename', '{orig_filename}'),
         StringStruct('ProductName', 'ClassCast Pro 高清多媒体电子教室系统'),
-        StringStruct('ProductVersion', '7.4.0.0')])
+        StringStruct('ProductVersion', '7.5.0.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]
@@ -89,12 +89,15 @@ def main():
 
     t_img = _draw_icon((37, 99, 235), (15, 23, 42), (56, 189, 248), "teacher")
     t_img.save(ASSETS / "teacher.ico", format="ICO", sizes=sizes)
+    t_img.save(ASSETS / "teacher.png", format="PNG")
 
     s_img = _draw_icon((5, 150, 105), (15, 23, 42), (74, 222, 128), "student")
     s_img.save(ASSETS / "student.ico", format="ICO", sizes=sizes)
+    s_img.save(ASSETS / "student.png", format="PNG")
 
     i_img = _draw_icon((79, 70, 229), (15, 23, 42), (250, 204, 21), "setup")
     i_img.save(ASSETS / "setup.ico", format="ICO", sizes=sizes)
+    i_img.save(ASSETS / "setup.png", format="PNG")
 
     _write_version_file(
         ASSETS / "version_teacher.txt",
@@ -111,13 +114,13 @@ def main():
     _write_version_file(
         ASSETS / "version_setup_teacher.txt",
         "ClassCastTeacherSetup",
-        "ClassCastPro_教师端安装程序_v7.4.exe",
+        "ClassCastPro_教师端安装程序_v7.5.exe",
         "ClassCast Pro 电子教室教师端安装向导",
     )
     _write_version_file(
         ASSETS / "version_setup_student.txt",
         "ClassCastStudentSetup",
-        "ClassCastPro_学生端安装程序_v7.4.exe",
+        "ClassCastPro_学生端安装程序_v7.5.exe",
         "ClassCast Pro 电子教室学生端安装与静默部署程序",
     )
     print("Generated icons & PE version files in:", ASSETS)

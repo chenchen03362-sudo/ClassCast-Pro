@@ -21,6 +21,7 @@ student/mpv/
 # Recordings & local runtime configs (privacy)
 Recordings/
 *.mp4
+!docs/ClassCast_Pro_安装使用视频教程.mp4
 config.json
 classcast_config.json
 *.log

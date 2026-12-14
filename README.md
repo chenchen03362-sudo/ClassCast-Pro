@@ -7,7 +7,8 @@
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
-> 📖 完整图文操作手册请查看：**[ClassCast Pro 使用说明书（教师端 + 学生端 + 运维排错）](docs/使用说明书.md)**
+> 📖 完整图文操作手册请查看：**[ClassCast Pro 使用说明书（教师端 + 学生端 + 运维排错）](docs/使用说明书.md)**  
+> 🎬 安装与使用视频教程：**[ClassCast_Pro_安装使用视频教程.mp4](https://github.com/chenchen03362-sudo/ClassCast-Pro/raw/main/docs/ClassCast_Pro_%E5%AE%89%E8%A3%85%E4%BD%BF%E7%94%A8%E8%A7%86%E9%A2%91%E6%95%99%E7%A8%8B.mp4)**（亦可在 [GitHub Releases](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases) 页面直接下载）
 
 ---
 
