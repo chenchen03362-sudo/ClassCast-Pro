@@ -753,17 +753,6 @@ class TeacherMainWindow(QMainWindow):
         self.cfg["audio_mode"] = ["loopback", "both", "mic", "none"][idx_a]
         idx_q = self.cmb_quality.currentIndex()
         hw_codec = "h264_videotoolbox" if IS_MAC else "h264_nvenc"
-        if idx_q == 0:
-            # Zero-copy 1080p60 GPU path (NO CPU hwdownload/scale -> lowest possible glass-to-glass latency!)
-            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "8M", "maxrate": "9M", "bufsize": "500k"})
-        elif idx_q == 1:
-            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "12M", "maxrate": "13M", "bufsize": "800k"})
-        elif idx_q == 2:
-            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "16M", "maxrate": "18M", "bufsize": "1M"})
-        elif idx_q == 3:
-            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "24M", "maxrate": "26M", "bufsize": "1500k"})
-        else:
-            self.cfg.update({"codec": hw_codec, "scale": "1280:720", "bitrate": "5M", "maxrate": "6M", "bufsize": "300k"})
         mon_idx = self.cmb_monitor.currentData()
         mon_idx = int(mon_idx if mon_idx is not None else self.cmb_monitor.currentIndex())
         self.cfg["monitor_index"] = mon_idx
@@ -774,9 +763,24 @@ class TeacherMainWindow(QMainWindow):
             g = sc.geometry()
             self.cfg["monitor_rect"] = [g.x(), g.y(), g.width(), g.height()]
             self.cfg["monitor_is_primary"] = (sc == primary)
+            need_1080p_scale = (g.width() > 1920 or g.height() > 1080)
         else:
             self.cfg["monitor_rect"] = None
             self.cfg["monitor_is_primary"] = True
+            need_1080p_scale = False
+        # Zero-copy GPU path on <=1080p displays (scale=""); on >1080p (e.g. 4K/2K) monitors,
+        # scale cleanly to 1920:1080 for 1080p presets so output matches the selected 1080p label!
+        s_1080 = "1920:1080" if need_1080p_scale else ""
+        if idx_q == 0:
+            self.cfg.update({"codec": hw_codec, "scale": s_1080, "bitrate": "8M", "maxrate": "9M", "bufsize": "500k"})
+        elif idx_q == 1:
+            self.cfg.update({"codec": hw_codec, "scale": s_1080, "bitrate": "12M", "maxrate": "13M", "bufsize": "800k"})
+        elif idx_q == 2:
+            self.cfg.update({"codec": hw_codec, "scale": s_1080, "bitrate": "16M", "maxrate": "18M", "bufsize": "1M"})
+        elif idx_q == 3:
+            self.cfg.update({"codec": hw_codec, "scale": s_1080, "bitrate": "24M", "maxrate": "26M", "bufsize": "1500k"})
+        else:
+            self.cfg.update({"codec": hw_codec, "scale": "1280:720", "bitrate": "5M", "maxrate": "6M", "bufsize": "300k"})
         self.cfg["force_fullscreen"] = self.chk_force_fs.isChecked()
         self.cfg["sync_record"] = self.chk_sync_rec.isChecked()
         self.cfg["cast_quality_idx"] = idx_q
@@ -825,7 +829,7 @@ class TeacherMainWindow(QMainWindow):
                     dlg.demo_casting = False
                     dlg.demo_btn.blockSignals(True)
                     dlg.demo_btn.setChecked(False)
-                    dlg.demo_btn.setText("投屏给全班看 (60FPS)")
+                    dlg.demo_btn.setText("投屏给全班看 (30FPS)")
                     dlg.demo_btn.blockSignals(False)
             self._active_cast_targets = None
             self.media.stop()
@@ -880,7 +884,8 @@ class TeacherMainWindow(QMainWindow):
         self._update_media_buttons()
         extra = f" + 同步录屏({rec_path.name})" if rec_path else ""
         mode = "强制全屏" if self.cfg["force_fullscreen"] else "小窗模式"
-        self._log(f"开始 60FPS 无损高清投屏 ({mode}, {'含声音' if with_audio else '静音'}){extra}")
+        enc_tag = f", 编码 {self.media.active_encoder}" if self.media.active_encoder else ""
+        self._log(f"开始 60FPS 高清投屏 ({mode}, {'含声音' if with_audio else '静音'}{enc_tag}){extra}")
 
     def _toggle_record(self):
         if self.recorder.is_recording:
@@ -899,7 +904,8 @@ class TeacherMainWindow(QMainWindow):
             q_lbl = RECORD_QUALITY_PRESETS.get(self.cfg.get("record_quality", "1080p_hd"), {}).get("label", "")
             r_fps = int(self.cfg.get("record_fps", 60))
             ctx = "（投屏中同步录制，不中断学生画面）" if self.media.is_casting else ""
-            self._log(f"开始硬件录屏{ctx} ({r_fps} FPS · {q_lbl})：{rec_path}")
+            enc_tag = f" · {self.recorder.active_encoder}" if self.recorder.active_encoder else ""
+            self._log(f"开始录屏{ctx} ({r_fps} FPS · {q_lbl}{enc_tag})：{rec_path}")
         except Exception as e:
             QMessageBox.critical(self, "录屏启动失败", str(e))
 
@@ -929,7 +935,10 @@ class TeacherMainWindow(QMainWindow):
         new_ch = int(self.cfg.get("channel", old_ch))
         if new_ch != old_ch:
             if dlg.sync_students_to_new_channel:
-                self.ctrl_sender.send("SET_CHANNEL", ["ALL"], repeat=3, channel=new_ch)
+                # Keep envelope channel=old_ch so students currently on old_ch accept it, and carry target_channel=new_ch!
+                self.ctrl_sender.send("SET_CHANNEL", ["ALL"], repeat=3, target_channel=new_ch)
+                # Also open an 8s HTTP heartbeat migration redirect for Wi-Fi students that missed UDP multicast!
+                self.http_srv.set_channel_redirect(old_ch, new_ch, duration=8.0)
             self.channel = new_ch
             self.http_srv.channel = new_ch
             self.ctrl_sender.set_channel(new_ch)
@@ -1381,24 +1390,31 @@ class TeacherMainWindow(QMainWindow):
         from common.protocol import get_app_root
         search_dirs = [
             get_app_root() / "updates",
+            get_app_root(),
             get_app_root().parent / "Release_安装包",
             get_app_root().parent.parent / "Release_安装包",
-            Path(r"\\aijj\veydep\ClassCast安装包"),
-            Path(r"C:\Users\Administrator\.gemini\antigravity\scratch\hd-multicast-cast\Release_安装包"),
+            Path.home() / "Downloads",
+            Path.home() / "Desktop",
         ]
-        # Prefer exact current APP_VERSION match first, then newest student installer
+        # Prefer exact current APP_VERSION match first (both Chinese local build & English GitHub Release filenames)
+        exact_names = [
+            f"ClassCastPro_学生端安装程序_{APP_VERSION}.exe",
+            f"ClassCastPro_Student_Setup_{APP_VERSION}.exe",
+        ]
         for d in search_dirs:
-            try:
-                exact = d / f"ClassCastPro_学生端安装程序_{APP_VERSION}.exe"
-                if exact.exists():
-                    return exact
-            except Exception:
-                pass
+            for name in exact_names:
+                try:
+                    exact = d / name
+                    if exact.exists():
+                        return exact
+                except Exception:
+                    pass
         cands: list[Path] = []
         for d in search_dirs:
             try:
                 if d.exists():
                     cands.extend(d.glob("ClassCastPro_学生端安装程序_*.exe"))
+                    cands.extend(d.glob("ClassCastPro_Student_Setup_*.exe"))
             except Exception:
                 pass
         if cands:
@@ -1868,6 +1884,7 @@ class TeacherMainWindow(QMainWindow):
         self._refresh_status_bar()
 
     def _on_media_stopped(self, msg: str):
+        was_active_cast = self._active_cast_targets is not None
         if self._demo_student_ip:
             d_ip = self._demo_student_ip
             self._demo_student_ip = None
@@ -1876,14 +1893,26 @@ class TeacherMainWindow(QMainWindow):
                 dlg.demo_casting = False
                 dlg.demo_btn.blockSignals(True)
                 dlg.demo_btn.setChecked(False)
-                dlg.demo_btn.setText("投屏给全班看 (60FPS)")
+                dlg.demo_btn.setText("投屏给全班看 (30FPS)")
                 dlg.demo_btn.blockSignals(False)
         self._active_cast_targets = None
         self._last_cast_stat = {}
+        # If the broadcast engine exited unexpectedly while casting, run the EXACT same cleanup as manual stop
+        # so students NEVER stay trapped in forced fullscreen lock and auto-started recording stops cleanly!
+        if was_active_cast and msg not in ("正常停止", "exit=0"):
+            self.http_srv.close_all_ts_clients()
+            self.http_srv.close_all_wifi_ts_clients()
+            self.http_srv.close_all_pcm_clients()
+            self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
+            if self._auto_started_rec and self.recorder.is_recording:
+                rec_file = self.recorder.current_record_path
+                self._auto_started_rec = False
+                self.recorder.stop()
+                self._log(f"同步录屏已随异常退出保存：{rec_file}")
         self._update_media_buttons()
         self._refresh_status_bar()
         if msg not in ("正常停止", "exit=0"):
-            self._log(f"[警告] 投屏引擎异常退出：{msg}")
+            self._log(f"[警告] 投屏引擎异常退出（已自动通知学生端退出全屏）：{msg}")
 
     def _on_rec_stats(self, st: dict):
         self._last_rec_stat = st

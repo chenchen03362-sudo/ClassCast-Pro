@@ -656,6 +656,7 @@ class PollDialog(QDialog):
             QMessageBox.information(self, "提示", "请至少填写 2 个有效选项。")
             return
         self.active_poll_id = uuid.uuid4().hex[:10]
+        self.poll_closed = False
         self.options_list = opts
         self.votes.clear()
         self._rebuild_result_widgets()
@@ -665,6 +666,7 @@ class PollDialog(QDialog):
 
     def _stop_poll(self):
         if self.active_poll_id:
+            self.poll_closed = True
             self.on_close_poll(self.active_poll_id)
             self.lbl_summary.setText(f"<b>投票已结束：</b>共 {len(self.votes)} 人参与")
             self.btn_stop.setEnabled(False)
@@ -690,6 +692,8 @@ class PollDialog(QDialog):
             self.result_bars.append((bar, lbl_voters))
 
     def record_vote(self, vote: dict):
+        if getattr(self, "poll_closed", False):
+            return
         if not self.active_poll_id or vote.get("poll_id") != self.active_poll_id:
             return
         ip = str(vote.get("ip", ""))

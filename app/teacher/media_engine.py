@@ -1090,6 +1090,8 @@ class MediaEngine:
         self.is_recording = False
         self._user_stopping = False
         self._rotating = False
+        self._stdin_is_control = False
+        self.active_encoder: str = ""
         self.current_record_path: Optional[Path] = None
         self.current_record_bytes: int = 0
         self.current_record_max_mb: int = 700
@@ -1111,6 +1113,12 @@ class MediaEngine:
         rec_preset = RECORD_QUALITY_PRESETS.get(rec_q_key, RECORD_QUALITY_PRESETS["1080p_hd"])
         rec_codec = rec_preset["codec"]
         rec_scale = rec_preset["scale"]
+        # If desktop is >1080p (e.g. 4K/2K) and user picked a 1080p recording preset, scale cleanly to 1920x1080;
+        # keep rec_scale="" on <=1080p displays for zero-copy GPU performance!
+        mon_rect_chk = cfg.get("monitor_rect")
+        if not rec_scale and rec_q_key in ("1080p_std", "1080p_hd") and mon_rect_chk and len(mon_rect_chk) == 4:
+            if int(mon_rect_chk[2]) > 1920 or int(mon_rect_chk[3]) > 1080:
+                rec_scale = "1920:1080"
         rec_cq = rec_preset["cq"]
         rec_maxrate = rec_preset["maxrate"]
         rec_bufsize = rec_preset["bufsize"]
@@ -1346,12 +1354,17 @@ class MediaEngine:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
 
         if cast:
-            cmd += _video_encode_args(codec, cast_fps, gop, bitrate, maxrate, bufsize, is_record=False)
+            v_args = _video_encode_args(codec, cast_fps, gop, bitrate, maxrate, bufsize, is_record=False, ffmpeg=ffmpeg)
         else:
-            cmd += _video_encode_args(
+            v_args = _video_encode_args(
                 rec_codec, rec_fps, rec_gop, rec_maxrate, rec_maxrate, rec_bufsize,
-                is_record=True, rec_cq=rec_cq, rec_preset="p4",
+                is_record=True, rec_cq=rec_cq, rec_preset="p4", ffmpeg=ffmpeg,
             )
+        try:
+            self.active_encoder = v_args[v_args.index("-c:v") + 1]
+        except Exception:
+            self.active_encoder = codec if cast else rec_codec
+        cmd += v_args
 
         if primary_aud_idx is not None:
             cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
@@ -1414,10 +1427,13 @@ class MediaEngine:
             self._wifi_pipe_reader = wifi_pipe_reader
             threading.Thread(target=wifi_pipe_reader.pump_to, args=(self.on_wifi_ts_chunk,), daemon=True).start()
 
+        # For muted recording (no audio stdin), still attach stdin=PIPE so stop/rotation sends 'q\n'
+        # for graceful FFmpeg MP4 trailer flushing instead of hard TerminateProcess!
+        use_control_stdin = bool(record and stdin_mode is None)
         creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.Popen(
             cmd,
-            stdin=subprocess.PIPE if stdin_mode is not None else subprocess.DEVNULL,
+            stdin=subprocess.PIPE if (stdin_mode is not None or use_control_stdin) else subprocess.DEVNULL,
             stdout=subprocess.PIPE if (cast and use_http_ts) else subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             bufsize=0,
@@ -1428,6 +1444,7 @@ class MediaEngine:
             self._proc = proc
             self.is_casting = cast
             self.is_recording = record
+            self._stdin_is_control = use_control_stdin
             self.current_record_path = rec_path
             self.current_record_bytes = 0
             self.current_record_max_mb = max(0, int(cfg.get("record_max_mb", 700))) if record else 0
@@ -1476,6 +1493,35 @@ class MediaEngine:
             ).start()
         return rec_path
 
+    @staticmethod
+    def _graceful_stop_ffmpeg(proc: subprocess.Popen, has_control_stdin: bool, wait_sec: float = 2.8) -> None:
+        """Ask FFmpeg to finalize the current GOP/MP4 cleanly via 'q\\n' before resorting to terminate/kill."""
+        if proc.poll() is not None:
+            return
+        if has_control_stdin and proc.stdin is not None:
+            try:
+                proc.stdin.write(b"q\n")
+                proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=wait_sec)
+            except Exception:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
     def _watch_record_size(
         self,
         proc: subprocess.Popen,
@@ -1518,18 +1564,11 @@ class MediaEngine:
                         f.stop()
                     if feeders:
                         try:
-                            proc.wait(timeout=2.5)
+                            proc.wait(timeout=2.8)
                         except Exception:
                             pass
                     if proc.poll() is None:
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=2.0)
-                        except Exception:
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
+                        self._graceful_stop_ffmpeg(proc, self._stdin_is_control, wait_sec=2.8)
                     try:
                         final_sz = rec_path.stat().st_size if rec_path.exists() else sz
                     except Exception:
@@ -1782,6 +1821,7 @@ class MediaEngine:
         with self._lock:
             proc = self._proc
             was_recording = self.is_recording
+            had_ctrl_stdin = self._stdin_is_control
             rec_path = self.current_record_path if was_recording else None
             wpr = self._wifi_pipe_reader
             demo_ev = self._demo_audio_stop
@@ -1790,23 +1830,18 @@ class MediaEngine:
             self._proc = None
             self.is_casting = False
             self.is_recording = False
+            self._stdin_is_control = False
         if demo_ev is not None:
             demo_ev.set()
         if proc and proc.poll() is None:
-            if was_recording:
+            if was_recording and not had_ctrl_stdin:
+                # Audio-pipe recording: wait briefly for FFmpeg to see audio pipe EOF and exit cleanly
                 try:
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=2.5)
                 except Exception:
                     pass
             if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+                self._graceful_stop_ffmpeg(proc, had_ctrl_stdin, wait_sec=2.8)
         if wpr is not None:
             wpr.close()
         if rec_path is not None:

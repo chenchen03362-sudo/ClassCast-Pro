@@ -1519,7 +1519,8 @@ class HomeworkSubmitDialog(QDialog):
         super().__init__()
         self.upload_url = upload_url
         self.student_name = student_name
-        self.files: list[str] = []
+        # One group of (rel_path, full_path) entries per QListWidget row so removing a folder removes ALL its files!
+        self.item_groups: list[list[tuple[str, str]]] = []
         self._uploading = False
         self.setWindowTitle("提交作业给老师")
         self.resize(500, 360)
@@ -1570,14 +1571,26 @@ class HomeworkSubmitDialog(QDialog):
         self.progress_changed.connect(self._on_progress)
         self.upload_finished.connect(self._on_finished)
 
+    @property
+    def files(self) -> list[tuple[str, str]]:
+        flat: list[tuple[str, str]] = []
+        for grp in self.item_groups:
+            flat.extend(grp)
+        return flat
+
+    def _existing_entries(self) -> set[tuple[str, str]]:
+        return {entry for grp in self.item_groups for entry in grp}
+
     def _pick_files(self):
         if self._uploading:
             return
         fs, _ = QFileDialog.getOpenFileNames(self, "选择作业文件（支持大文件与多选）")
+        seen = self._existing_entries()
         for f in fs:
             entry = (Path(f).name, f)
-            if entry not in self.files:
-                self.files.append(entry)
+            if entry not in seen:
+                seen.add(entry)
+                self.item_groups.append([entry])
                 sz_mb = Path(f).stat().st_size / (1024 * 1024)
                 self.lst.addItem(f"[文件] {Path(f).name}  ({sz_mb:.1f} MB)")
 
@@ -1588,7 +1601,8 @@ class HomeworkSubmitDialog(QDialog):
         if not d:
             return
         root_p = Path(d)
-        added = 0
+        seen = self._existing_entries()
+        group: list[tuple[str, str]] = []
         for dirpath, _dirnames, filenames in os.walk(root_p):
             dp = Path(dirpath)
             rel_dir = dp.relative_to(root_p).as_posix()
@@ -1596,18 +1610,19 @@ class HomeworkSubmitDialog(QDialog):
             for fn in filenames:
                 fp = dp / fn
                 entry = (f"{prefix}/{fn}", str(fp))
-                if entry not in self.files:
-                    self.files.append(entry)
-                    added += 1
-        if added:
-            self.lst.addItem(f"[文件夹] {root_p.name}  (已展开 {added} 个文件)")
+                if entry not in seen:
+                    seen.add(entry)
+                    group.append(entry)
+        if group:
+            self.item_groups.append(group)
+            self.lst.addItem(f"[文件夹] {root_p.name}  (已展开 {len(group)} 个文件)")
 
     def _remove_selected(self):
         if self._uploading:
             return
         row = self.lst.currentRow()
-        if 0 <= row < len(self.files):
-            self.files.pop(row)
+        if 0 <= row < len(self.item_groups):
+            self.item_groups.pop(row)
             self.lst.takeItem(row)
 
     def _on_progress(self, pct: int, text: str):
@@ -2778,13 +2793,24 @@ class StudentAgent:
                 self.state_text = "在线"
                 return
             if self.mpv_proc is None or self.mpv_proc.poll() is not None:
-                # Auto self-heal on laptops: if mpv crashes/exits rapidly twice in 15s,
-                # automatically fall back to Wi-Fi 1.8M stream + universal software/direct3d mode!
+                # Auto self-heal on laptops & safety release if stream repeatedly dies:
+                # - 2 rapid exits in 15s -> fall back to Wi-Fi 1.8M + universal software mode
+                # - 5 rapid exits in 20s -> release cast & fullscreen lock so student is NEVER trapped!
                 if self.mpv_proc is not None:
                     now_t = time.monotonic()
                     self._mpv_fail_times.append(now_t)
-                    recent = [t for t in self._mpv_fail_times if now_t - t <= 15.0]
-                    if len(recent) >= 2:
+                    recent_20 = [t for t in self._mpv_fail_times if now_t - t <= 20.0]
+                    if len(recent_20) >= 5:
+                        self.casting = False
+                        self.cast_locked = False
+                        self._uninstall_cast_lock_hook()
+                        self._kill_mpv()
+                        self.state_text = "在线"
+                        self._mpv_fail_times.clear()
+                        threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
+                        return
+                    recent_15 = [t for t in recent_20 if now_t - t <= 15.0]
+                    if len(recent_15) >= 2:
                         self._force_wifi_stream = True
                         self._mpv_safe_mode = True
                 self._launch_mpv()
@@ -2826,6 +2852,7 @@ class StudentAgent:
 
         if cmd == "START_CAST":
             self.overlay.hide()
+            self._mpv_fail_times.clear()
             self.casting = True
             self.cast_locked = bool(msg.get("force_fullscreen", True))
             self.cast_params = msg
@@ -2906,7 +2933,7 @@ class StudentAgent:
             return
 
         if cmd == "SET_CHANNEL":
-            new_ch = int(msg.get("channel", self.channel))
+            new_ch = int(msg.get("target_channel") or msg.get("channel", self.channel))
             if new_ch != self.channel:
                 self._apply_channel(new_ch)
                 self._show_toast("📡 班级频道已同步", f"老师已将本教室切换至【频道 {new_ch}】。")

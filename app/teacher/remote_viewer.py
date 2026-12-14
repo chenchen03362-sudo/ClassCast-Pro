@@ -416,7 +416,7 @@ class RemoteControlDialog(QDialog):
         self.qual_cmb.currentIndexChanged.connect(self._on_quality_changed)
         bar.addWidget(self.qual_cmb)
 
-        self.demo_btn = QPushButton("投屏给全班看 (60FPS)")
+        self.demo_btn = QPushButton("投屏给全班看 (30FPS)")
         self.demo_btn.setCheckable(True)
         self.demo_btn.setChecked(False)
         self.demo_btn.setFocusPolicy(Qt.NoFocus)
@@ -698,7 +698,7 @@ class RemoteControlDialog(QDialog):
 
     def _toggle_demo(self, checked: bool):
         self.demo_casting = checked
-        self.demo_btn.setText("停止全班演示" if checked else "投屏给全班看 (60FPS)")
+        self.demo_btn.setText("停止全班演示" if checked else "投屏给全班看 (30FPS)")
         if self.on_demo_toggle:
             self.on_demo_toggle(self.student_ip, checked)
 

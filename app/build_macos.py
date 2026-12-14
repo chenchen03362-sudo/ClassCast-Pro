@@ -205,10 +205,10 @@ def _build_one_app(
 def _write_dmg_helpers(stage_dir: Path, is_student: bool) -> None:
     setup_cmd = stage_dir / "安装运行依赖(首次使用双击).command"
     if is_student:
-        pkgs = "ffmpeg mpv portaudio blackhole-2ch"
+        core_pkgs = "ffmpeg mpv portaudio"
         role_txt = "学生端"
     else:
-        pkgs = "ffmpeg portaudio blackhole-2ch"
+        core_pkgs = "ffmpeg portaudio"
         role_txt = "教师端"
 
     setup_cmd.write_text(
@@ -222,8 +222,10 @@ def _write_dmg_helpers(stage_dir: Path, is_student: bool) -> None:
         '  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"\n'
         '  if [ -x /opt/homebrew/bin/brew ]; then eval "$(/opt/homebrew/bin/brew shellenv)"; fi\n'
         "fi\n"
-        f'echo "正在通过 Homebrew 安装: {pkgs} ..."\n'
-        f"brew install {pkgs} || true\n"
+        f'echo "正在通过 Homebrew 安装核心依赖: {core_pkgs} ..."\n'
+        f"brew install {core_pkgs}\n"
+        'echo "尝试安装可选虚拟内录声卡: blackhole-2ch ..."\n'
+        'brew install --cask blackhole-2ch || brew install blackhole-2ch || true\n'
         'echo ""\n'
         'echo "依赖安装完成！如首次打开提示“无法验证开发者”，请右键应用 -> 打开。"\n'
         'echo "按任意键关闭窗口..."\n'

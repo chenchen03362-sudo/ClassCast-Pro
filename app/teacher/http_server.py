@@ -78,6 +78,7 @@ class TeacherHttpServer:
     ):
         self.port = port
         self.channel = max(1, min(32, int(channel or 1)))
+        self._channel_redirect: Optional[tuple[int, int, float]] = None
         self.teacher_ip = (teacher_ip or "").strip()
         self.on_student_update = on_student_update
         self.on_file_uploaded = on_file_uploaded
@@ -113,6 +114,11 @@ class TeacherHttpServer:
         self._stu_lock = threading.Lock()
         self._stu_relay_ev: Optional[threading.Event] = None
         self._stu_relay_gen: int = 0
+
+    def set_channel_redirect(self, old_channel: int, new_channel: int, duration: float = 8.0) -> None:
+        """Keep a short migration window so students still heartbeating on old_channel smoothly switch."""
+        with self._lock:
+            self._channel_redirect = (int(old_channel), int(new_channel), time.time() + max(1.0, float(duration)))
         self._stu_relay_resp = None
         self._stu_relay_ip: Optional[str] = None
         self._cmd_lock = threading.Lock()
@@ -994,8 +1000,24 @@ class TeacherHttpServer:
                         info = json.loads(body.decode("utf-8"))
                         stu_ch = int(info.get("channel", 1))
                         if stu_ch != parent.channel:
-                            # Different classroom channel -> ignore cleanly so classes never cross-talk
-                            resp_bytes = json.dumps({"ok": True, "ignored_channel": True, "seq": -1, "cmds": []}).encode("utf-8")
+                            # If Teacher just migrated from stu_ch -> parent.channel, push SET_CHANNEL over HTTP fallback!
+                            redir_cmd = None
+                            with parent._lock:
+                                redir = parent._channel_redirect
+                            if redir is not None and stu_ch == redir[0] and time.time() <= redir[2]:
+                                redir_cmd = {
+                                    "cmd": "SET_CHANNEL",
+                                    "targets": ["ALL"],
+                                    "ts": time.time(),
+                                    "teacher_ip": parent.teacher_ip,
+                                    "channel": redir[0],
+                                    "target_channel": redir[1],
+                                }
+                            if redir_cmd is not None:
+                                resp_bytes = json.dumps({"ok": True, "seq": -1, "cmds": [redir_cmd]}).encode("utf-8")
+                            else:
+                                # Different classroom channel -> ignore cleanly so classes never cross-talk
+                                resp_bytes = json.dumps({"ok": True, "ignored_channel": True, "seq": -1, "cmds": []}).encode("utf-8")
                             self.send_response(200)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(resp_bytes)))

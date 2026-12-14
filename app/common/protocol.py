@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.5"
+APP_VERSION = "v7.5.1"
 
 
 def channel_to_multicast_ip(channel: int) -> str:
@@ -263,12 +263,12 @@ class MulticastControlSender:
 
     def send(self, cmd: str, targets: Optional[list[str]] = None, repeat: int = 2, **payload) -> None:
         msg = {
+            **payload,
             "cmd": cmd,
             "targets": targets or ["ALL"],
             "ts": time.time(),
             "teacher_ip": self.local_ip,
             "channel": self.channel,
-            **payload,
         }
         raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
         if self.on_send and cmd != "TEACHER_HELLO":
