@@ -84,7 +84,7 @@ flowchart LR
 
 | 角色 | 推荐配置 |
 | --- | --- |
-| **Windows 教师端** | Windows 10 / 11 (x64)，千兆有线网卡，NVIDIA 独显（支持 NVENC） |
+| **Windows 教师端** | Windows 10 / 11 (x64)，千兆有线网卡；支持 NVIDIA NVENC / Intel 核显 QSV / AMD AMF / CPU `libx264` 自动检测回退（RTX 独显最佳，普通集显办公机亦可直接运行） |
 | **Windows 学生端** | Windows 10 / 11 (x64)，有线或 Wi-Fi 均可，核显/独显均可 |
 | **macOS 教师端 / 学生端** | macOS 12+（Apple Silicon M1/M2/M3/M4 或 Intel Mac），原生 VideoToolbox 硬件编解码，支持与 Windows 混合教室完全互通 |
 

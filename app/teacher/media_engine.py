@@ -884,6 +884,49 @@ def _make_pipe_path(prefix: str) -> str:
     return f"/tmp/{tag}.fifo"
 
 
+_WIN_ENC_CACHE: dict[bool, str] = {}
+_WIN_ENC_LOCK = threading.Lock()
+
+
+def detect_win_encoder(ffmpeg: str, want_hevc: bool = False) -> str:
+    """Auto-detect best available Windows video encoder: NVENC -> Intel QSV -> AMD AMF -> CPU libx264."""
+    if not IS_WIN:
+        return "hevc_videotoolbox" if want_hevc else "h264_videotoolbox"
+    with _WIN_ENC_LOCK:
+        if want_hevc in _WIN_ENC_CACHE:
+            return _WIN_ENC_CACHE[want_hevc]
+    cands = (
+        ["hevc_nvenc", "hevc_qsv", "hevc_amf", "libx264"]
+        if want_hevc
+        else ["h264_nvenc", "h264_qsv", "h264_amf", "libx264"]
+    )
+    chosen = "libx264"
+    for enc in cands:
+        if enc == "libx264":
+            chosen = "libx264"
+            break
+        try:
+            r = subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=black:s=640x360:r=30",
+                    "-t", "0.1", "-pix_fmt", "nv12", "-c:v", enc, "-f", "null", "-",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4.0,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+            if r.returncode == 0:
+                chosen = enc
+                break
+        except Exception:
+            continue
+    with _WIN_ENC_LOCK:
+        _WIN_ENC_CACHE[want_hevc] = chosen
+    return chosen
+
+
 def _video_encode_args(
     codec: str,
     fps: int,
@@ -894,10 +937,12 @@ def _video_encode_args(
     is_record: bool = False,
     rec_cq: str = "21",
     rec_preset: str = "p4",
+    ffmpeg: Optional[str] = None,
 ) -> list[str]:
-    """Cross-platform hardware video encoder flags (Windows NVENC / macOS VideoToolbox)."""
+    """Cross-platform hardware video encoder flags (Windows NVENC/QSV/AMF/x264 & macOS VideoToolbox)."""
+    want_hevc = "hevc" in (codec or "").lower()
     if IS_MAC:
-        vt_codec = "hevc_videotoolbox" if "hevc" in (codec or "").lower() else "h264_videotoolbox"
+        vt_codec = "hevc_videotoolbox" if want_hevc else "h264_videotoolbox"
         args = [
             "-fps_mode", "cfr",
             "-r", str(fps),
@@ -917,45 +962,102 @@ def _video_encode_args(
         ]
         return args
 
-    # Windows NVIDIA NVENC hardware encoding
-    nv_codec = "hevc_nvenc" if "hevc" in (codec or "").lower() else "h264_nvenc"
-    if is_record:
+    # Windows: auto-select NVENC -> Intel QSV -> AMD AMF -> CPU libx264
+    enc = detect_win_encoder(ffmpeg or find_ffmpeg(), want_hevc=want_hevc)
+    if enc in ("h264_nvenc", "hevc_nvenc"):
+        if is_record:
+            return [
+                "-fps_mode", "cfr",
+                "-r", str(fps),
+                "-c:v", enc,
+                "-preset", rec_preset,
+                "-zerolatency", "1",
+                "-rc-lookahead", "0",
+                "-rc", "vbr",
+                "-cq", rec_cq,
+                "-b:v", "0",
+                "-maxrate", maxrate,
+                "-bufsize", bufsize,
+                "-g", str(gop),
+                "-bf", "0",
+                "-forced-idr", "1",
+                "-profile:v", "high" if enc == "h264_nvenc" else "main",
+            ]
         return [
             "-fps_mode", "cfr",
             "-r", str(fps),
-            "-c:v", nv_codec,
-            "-preset", rec_preset,
+            "-c:v", enc,
+            "-preset", "p1",
+            "-tune", "ull",
             "-zerolatency", "1",
             "-rc-lookahead", "0",
-            "-rc", "vbr",
-            "-cq", rec_cq,
-            "-b:v", "0",
+            "-spatial-aq", "0",
+            "-temporal-aq", "0",
+            "-delay", "0",
+            "-rc", "cbr",
+            "-b:v", bitrate,
             "-maxrate", maxrate,
             "-bufsize", bufsize,
             "-g", str(gop),
             "-bf", "0",
             "-forced-idr", "1",
-            "-profile:v", "high" if nv_codec == "h264_nvenc" else "main",
+            "-profile:v", "high" if enc == "h264_nvenc" else "main",
+        ]
+
+    if enc in ("h264_qsv", "hevc_qsv"):
+        return [
+            "-fps_mode", "cfr",
+            "-r", str(fps),
+            "-c:v", enc,
+            "-preset", "fast" if is_record else "veryfast",
+            "-async_depth", "1",
+            "-b:v", maxrate if is_record else bitrate,
+            "-maxrate", maxrate,
+            "-bufsize", bufsize,
+            "-g", str(gop),
+            "-bf", "0",
+        ]
+
+    if enc in ("h264_amf", "hevc_amf"):
+        return [
+            "-fps_mode", "cfr",
+            "-r", str(fps),
+            "-c:v", enc,
+            "-usage", "transcoding" if is_record else "ultralowlatency",
+            "-quality", "balanced" if is_record else "speed",
+            "-b:v", maxrate if is_record else bitrate,
+            "-maxrate", maxrate,
+            "-bufsize", bufsize,
+            "-g", str(gop),
+            "-bf", "0",
+        ]
+
+    # Universal CPU software fallback (libx264)
+    if is_record:
+        return [
+            "-fps_mode", "cfr",
+            "-r", str(fps),
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-maxrate", maxrate,
+            "-bufsize", bufsize,
+            "-g", str(gop),
+            "-bf", "0",
+            "-pix_fmt", "yuv420p",
         ]
     return [
         "-fps_mode", "cfr",
         "-r", str(fps),
-        "-c:v", nv_codec,
-        "-preset", "p1",
-        "-tune", "ull",
-        "-zerolatency", "1",
-        "-rc-lookahead", "0",
-        "-spatial-aq", "0",
-        "-temporal-aq", "0",
-        "-delay", "0",
-        "-rc", "cbr",
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-tune", "zerolatency",
         "-b:v", bitrate,
         "-maxrate", maxrate,
         "-bufsize", bufsize,
         "-g", str(gop),
         "-bf", "0",
-        "-forced-idr", "1",
-        "-profile:v", "high" if nv_codec == "h264_nvenc" else "main",
+        "-pix_fmt", "yuv420p",
     ]
 
 
@@ -1149,10 +1251,17 @@ class MediaEngine:
             if primary_aud_idx is not None:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
         elif dda_idx is not None:
+            # Non-NVENC encoders (Intel QSV / AMD AMF / libx264) require CPU-accessible nv12/yuv420p frames from ddagrab
+            active_win_enc = detect_win_encoder(ffmpeg, want_hevc=("hevc" in (codec if cast else rec_codec).lower()))
+            need_hwdown = active_win_enc not in ("h264_nvenc", "hevc_nvenc")
+            sw_fmt = "yuv420p" if active_win_enc == "libx264" else "nv12"
             if cast and record and rec_path:
                 fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={cast_fps}:draw_mouse=1,split=2[c0][r0]"]
                 if cast_scale:
-                    fg_parts.append(f"[c0]hwdownload,format=bgra,scale={cast_scale}:flags=fast_bilinear,format=nv12[v1]")
+                    fg_parts.append(f"[c0]hwdownload,format=bgra,scale={cast_scale}:flags=fast_bilinear,format={sw_fmt}[v1]")
+                    cast_map = "[v1]"
+                elif need_hwdown:
+                    fg_parts.append(f"[c0]hwdownload,format=bgra,format={sw_fmt}[v1]")
                     cast_map = "[v1]"
                 else:
                     cast_map = "[c0]"
@@ -1161,7 +1270,9 @@ class MediaEngine:
                 if rec_fps != cast_fps:
                     r_chain.append(f"fps={rec_fps}")
                 if rec_scale:
-                    r_chain.append(f"hwdownload,format=bgra,scale={rec_scale}:flags=fast_bilinear,format=nv12")
+                    r_chain.append(f"hwdownload,format=bgra,scale={rec_scale}:flags=fast_bilinear,format={sw_fmt}")
+                elif need_hwdown:
+                    r_chain.append(f"hwdownload,format=bgra,format={sw_fmt}")
                 if r_chain:
                     fg_parts.append(f"[r0]{','.join(r_chain)}[v2]")
                     rec_map_label = "[v2]"
@@ -1174,16 +1285,21 @@ class MediaEngine:
                 if enable_wifi_sub:
                     fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={capture_fps}:draw_mouse=1,split=2[c0][w0]"]
                     if active_scale:
-                        fg_parts.append(f"[c0]hwdownload,format=bgra,scale={active_scale}:flags=fast_bilinear,format=nv12[vout]")
+                        fg_parts.append(f"[c0]hwdownload,format=bgra,scale={active_scale}:flags=fast_bilinear,format={sw_fmt}[vout]")
+                        cast_map = "[vout]"
+                    elif need_hwdown:
+                        fg_parts.append(f"[c0]hwdownload,format=bgra,format={sw_fmt}[vout]")
                         cast_map = "[vout]"
                     else:
                         cast_map = "[c0]"
-                    fg_parts.append("[w0]fps=30,hwdownload,format=bgra,scale=1280:720:flags=fast_bilinear,format=nv12[vwifi]")
+                    fg_parts.append(f"[w0]fps=30,hwdownload,format=bgra,scale=1280:720:flags=fast_bilinear,format={sw_fmt}[vwifi]")
                     cmd += ["-filter_complex", ";".join(fg_parts), "-map", cast_map]
                 else:
                     base_vf = f"ddagrab=output_idx={dda_idx}:framerate={capture_fps}:draw_mouse=1"
                     if active_scale:
-                        base_vf += f",hwdownload,format=bgra,scale={active_scale}:flags=fast_bilinear,format=nv12"
+                        base_vf += f",hwdownload,format=bgra,scale={active_scale}:flags=fast_bilinear,format={sw_fmt}"
+                    elif need_hwdown:
+                        base_vf += f",hwdownload,format=bgra,format={sw_fmt}"
                     cmd += ["-filter_complex", f"{base_vf}[vout]", "-map", "[vout]"]
             if primary_aud_idx is not None:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
