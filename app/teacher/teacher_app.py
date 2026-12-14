@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.platform_utils import IS_MAC, IS_WIN, acquire_single_instance, open_path_in_os
 from common.protocol import (
     APP_VERSION,
     MulticastControlSender,
@@ -751,17 +752,18 @@ class TeacherMainWindow(QMainWindow):
         idx_a = self.cmb_audio.currentIndex()
         self.cfg["audio_mode"] = ["loopback", "both", "mic", "none"][idx_a]
         idx_q = self.cmb_quality.currentIndex()
+        hw_codec = "h264_videotoolbox" if IS_MAC else "h264_nvenc"
         if idx_q == 0:
             # Zero-copy 1080p60 GPU path (NO CPU hwdownload/scale -> lowest possible glass-to-glass latency!)
-            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "8M", "maxrate": "9M", "bufsize": "500k"})
+            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "8M", "maxrate": "9M", "bufsize": "500k"})
         elif idx_q == 1:
-            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "12M", "maxrate": "13M", "bufsize": "800k"})
+            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "12M", "maxrate": "13M", "bufsize": "800k"})
         elif idx_q == 2:
-            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "16M", "maxrate": "18M", "bufsize": "1M"})
+            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "16M", "maxrate": "18M", "bufsize": "1M"})
         elif idx_q == 3:
-            self.cfg.update({"codec": "h264_nvenc", "scale": "", "bitrate": "24M", "maxrate": "26M", "bufsize": "1500k"})
+            self.cfg.update({"codec": hw_codec, "scale": "", "bitrate": "24M", "maxrate": "26M", "bufsize": "1500k"})
         else:
-            self.cfg.update({"codec": "h264_nvenc", "scale": "1280:720", "bitrate": "5M", "maxrate": "6M", "bufsize": "300k"})
+            self.cfg.update({"codec": hw_codec, "scale": "1280:720", "bitrate": "5M", "maxrate": "6M", "bufsize": "300k"})
         mon_idx = self.cmb_monitor.currentData()
         mon_idx = int(mon_idx if mon_idx is not None else self.cmb_monitor.currentIndex())
         self.cfg["monitor_index"] = mon_idx
@@ -1164,11 +1166,11 @@ class TeacherMainWindow(QMainWindow):
     def _open_record_dir(self):
         rdir = get_default_record_dir(self.cfg)
         rdir.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(rdir))
+        open_path_in_os(rdir)
 
     def _open_homework_dir(self):
         self.homework_dir.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(self.homework_dir))
+        open_path_in_os(self.homework_dir)
 
     def _choose_homework_dir(self):
         d = QFileDialog.getExistingDirectory(self, "选择学生作业保存目录", str(self.homework_dir))
@@ -1950,19 +1952,17 @@ class TeacherMainWindow(QMainWindow):
 
 
 def main():
-    # Single-instance Win32 mutex so Teacher port 12345 is never opened twice
-    mutex = None
-    if os.name == "nt":
+    # Cross-platform single-instance lock so Teacher port 12345 is never opened twice
+    if IS_WIN:
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClassCast.Pro.Teacher.4")
         except Exception:
             pass
-        k32 = ctypes.windll.kernel32
-        mutex = k32.CreateMutexW(None, False, "Local\\ClassCastProTeacherSingleInstance")
-        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-            app = QApplication(sys.argv)
-            QMessageBox.information(None, "ClassCast Pro 教师端", "教师端已经在运行中，请检查任务栏或右下角托盘图标。")
-            sys.exit(0)
+    mutex = acquire_single_instance("ClassCastProTeacherSingleInstance")
+    if mutex is None:
+        app = QApplication(sys.argv)
+        QMessageBox.information(None, "ClassCast Pro 教师端", "教师端已经在运行中，请检查任务栏或菜单栏/托盘图标。")
+        sys.exit(0)
     app = QApplication(sys.argv)
     ico_path = get_app_icon_path("teacher.ico")
     if ico_path.exists():

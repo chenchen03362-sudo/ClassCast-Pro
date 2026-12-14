@@ -1,11 +1,18 @@
 # Build outputs & installers (large binaries)
 dist/
+dist_macos/
 build_tmp/
+build_macos/
 Release_安装包/
+Release_macOS/
 *.spec
 *.exe
 *.dll
 *.zip
+*.dmg
+*.app/
+*.icns
+*.iconset/
 
 # Third-party bundled runtimes (download separately, see README)
 bin/

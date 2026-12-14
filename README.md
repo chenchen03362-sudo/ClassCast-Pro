@@ -1,11 +1,11 @@
 # ClassCast Pro
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-0078D6.svg)](#系统要求)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.4-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro)
+[![Version](https://img.shields.io/badge/Version-v7.5-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro)
 
-**ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **Windows 60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC / mpv / WASAPI），用于全面替代老旧电子教室软件，同时支持 **有线千兆台式机 + 校园 Wi-Fi 笔记本** 混合教室环境。
+**ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
 > 📖 完整图文操作手册请查看：**[ClassCast Pro 使用说明书（教师端 + 学生端 + 运维排错）](docs/使用说明书.md)**
 
@@ -25,11 +25,13 @@
 
 ## 核心特性
 
-### 1. 几乎无延迟 60FPS 高清投屏（音画解耦 + GPU 零拷贝）
-- **DXGI 多显示器硬件直采**：自动匹配任意主屏/副屏的 DXGI 输出索引，配合 NVIDIA NVENC 超低延迟编码（`preset=p1`、`tune=ull`、`zerolatency=1`、`bf=0`），零 CPU 抓屏开销。
+### 1. 几乎无延迟 60FPS 高清投屏（音画解耦 + 硬件编码）
+- **双平台硬件零拷贝直采**：
+  - **Windows**：DXGI 多显示器硬件直采（`ddagrab`）+ NVIDIA NVENC 超低延迟编码（`preset=p1`、`tune=ull`、`zerolatency=1`、`bf=0`）。
+  - **macOS (Apple Silicon / Intel)**：AVFoundation 原生采屏 + Apple **VideoToolbox**（`h264_videotoolbox` / `hevc_videotoolbox`）硬件编解码与 `mpv` VideoToolbox 硬解，与 Windows 教室完全协议互通。
 - **音画解耦直通架构**：
   - 视频通道（`/live.ts`）：纯视频 MPEG-TS，内置 PAT/PMT + IDR 关键帧秒开缓存与 `2.4 MB` 突发防丢帧队列，学生端 `mpv` 以真正无缓冲 `--untimed=yes` 硬解上屏，稳态端到端延迟 **~30–50 ms**。
-  - 声音通道（`/live_audio.pcm`）：教师端 WASAPI 10ms 无损 48kHz 立体声 PCM 直传学生端非阻塞 WASAPI 回调播放，绕过 AAC 编解码延迟，无爆音、无卡顿。
+  - 声音通道（`/live_audio.pcm`）：教师端 10ms 无损 48kHz 立体声 PCM（Windows WASAPI / macOS CoreAudio + BlackHole 2ch）直传学生端非阻塞回调播放，绕过 AAC 编解码延迟，无爆音、无卡顿。
 - **有线 + Wi-Fi 硬件双流并发**：同一块 GPU 并发输出 **有线 1080p60（8–24M）** 与 **Wi-Fi 720p30（1.8M + 24kHz 单声道 48KB/s）**，学生端自动识别 `802.11` 无线网卡并支持笔记本双显卡自动安全回退；全程强制绕过 Clash Verge 等系统代理。
 - **强制全屏防切屏 & 自由小窗**：支持低级键盘钩子拦截 `Win` / `Alt+Tab` / `Alt+F4`（保留 `Ctrl+Alt+Shift+U` 教师紧急解锁），投屏中可随时一键切换全屏/小窗。
 
@@ -81,8 +83,9 @@ flowchart LR
 
 | 角色 | 推荐配置 |
 | --- | --- |
-| **教师端** | Windows 10 / 11 (x64)，千兆有线网卡，NVIDIA 独显（支持 NVENC） |
-| **学生端** | Windows 10 / 11 (x64)，有线或 Wi-Fi 均可，核显/独显均可 |
+| **Windows 教师端** | Windows 10 / 11 (x64)，千兆有线网卡，NVIDIA 独显（支持 NVENC） |
+| **Windows 学生端** | Windows 10 / 11 (x64)，有线或 Wi-Fi 均可，核显/独显均可 |
+| **macOS 教师端 / 学生端** | macOS 12+（Apple Silicon M1/M2/M3/M4 或 Intel Mac），原生 VideoToolbox 硬件编解码，支持与 Windows 混合教室完全互通 |
 
 ### 局域网端口（安装程序自动放行公用/专用防火墙）
 | 端口 | 协议 | 用途 |
@@ -95,37 +98,60 @@ flowchart LR
 
 ## 快速部署（教室使用）
 
-1. **教师机**：运行打包好的 `ClassCastPro_教师端安装程序_v7.4.exe`（默认安装至 `C:\Program Files\ClassCastPro\Teacher` 并自动配置防火墙与开机自启）。
-2. **学生机**：运行 `ClassCastPro_学生端安装程序_v7.4.exe`（支持 `--silent` 静默部署）；已安装旧版学生机的教室，只需在教师端右上角点击 **「更新学生端」** 即可全班自动升级。
-3. **日常使用**：详细操作请见 [docs/使用说明书.md](docs/使用说明书.md)。
+### Windows 教室
+1. **教师机**：运行打包好的 `ClassCastPro_教师端安装程序_v7.5.exe`（默认安装至 `C:\Program Files\ClassCastPro\Teacher` 并自动配置防火墙与开机自启）。
+2. **学生机**：运行 `ClassCastPro_学生端安装程序_v7.5.exe`（支持 `--silent` 静默部署）；已安装旧版学生机的教室，只需在教师端右上角点击 **「更新学生端」** 即可全班自动升级。
+
+### macOS 教室（Apple Silicon & Intel）
+1. **方式 A：安装 `.dmg` 安装包**（支持从 GitHub Actions / Releases 获取或本机执行 `python3 app/build_macos.py` 生成）
+   - 将 `ClassCast Pro 教师端.app` 或 `ClassCast Pro 学生端.app` 拖入 `Applications`（应用程序）；
+   - 双击 DMG 内的 **`安装运行依赖(首次使用双击).command`** 自动安装 `ffmpeg`、`mpv`、`blackhole-2ch`。
+2. **方式 B：终端一键脚本运行（开发者 / 尝鲜）**
+   ```bash
+   git clone https://github.com/chenchen03362-sudo/ClassCast-Pro.git
+   cd ClassCast-Pro
+   bash scripts/setup_macos.sh
+
+   # 启动教师端或学生端
+   python3 app/teacher/teacher_app.py
+   python3 app/student/student_app.py
+   ```
+3. **macOS 首次权限授权**：在「系统设置 → 隐私与安全性」勾选 **屏幕录制**（必需）、**辅助功能**（学生端被远程控制时必需）及 **麦克风**（声音采集时必需）。详细图文指引请见 [docs/使用说明书.md](docs/使用说明书.md#三macos-版本部署与权限配置)。
 
 ---
 
 ## 开发者：从源码运行与打包
 
-### 1. 安装依赖
+### Windows 开发与打包
 ```bash
+# 1. 安装依赖
 pip install -r requirements.txt
-```
 
-### 2. 放置多媒体运行时（仓库不含大体积二进制）
-- 下载支持 `ddagrab` 与 `h264_nvenc` 的 Windows 版 `ffmpeg.exe`，放入 `bin/ffmpeg.exe`
-- 下载 Windows 版 `mpv`（含 `mpv.exe`），放入 `student/mpv/`
+# 2. 放置多媒体运行时（仓库不含大体积二进制）
+#    - Windows 版 ffmpeg.exe（支持 ddagrab + h264_nvenc） -> bin/ffmpeg.exe
+#    - Windows 版 mpv（含 mpv.exe） -> student/mpv/
 
-### 3. 直接运行源码
-```bash
-# 启动教师端
+# 3. 直接运行源码
 python app/teacher/teacher_app.py
-
-# 启动学生端
 python app/student/student_app.py
-```
 
-### 4. 编译单文件安装程序
-```bash
+# 4. 编译单文件安装程序（输出至 Release_安装包/）
 python app/build_apps.py
 ```
-脚本将自动调用 `make_assets.py`、`PyInstaller` 与 Windows 自带 `.NET Framework csc.exe`，在 `Release_安装包/` 目录生成独立的教师端与学生端单文件安装程序。
+
+### macOS 开发与 `.app` / `.dmg` 打包
+```bash
+# 1. 一键安装 Homebrew (ffmpeg / mpv / portaudio / blackhole-2ch) 与 Python 依赖
+bash scripts/setup_macos.sh
+
+# 2. 直接运行源码
+python3 app/teacher/teacher_app.py
+python3 app/student/student_app.py
+
+# 3. 一键构建原生 .app 与 .dmg 安装包（自动生成 .icns、写入隐私 Info.plist 并 Ad-hoc 签名）
+python3 app/build_macos.py
+# 输出位于 Release_macOS/ClassCastPro_Teacher_v7.5_macOS_<arch>.dmg 与 Student .dmg
+```
 
 ---
 

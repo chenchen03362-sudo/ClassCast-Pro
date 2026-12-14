@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.platform_utils import IS_MAC, open_path_in_os
 from common.protocol import (
     APP_VERSION,
     channel_to_multicast_ip,
@@ -88,7 +89,7 @@ class UnifiedSettingsDialog(QDialog):
         self.tabs.addTab(self._build_general_tab(), "班级频道与常规")
         self.tabs.addTab(self._build_record_tab(), "录屏设置")
         self.tabs.addTab(self._build_system_tab(), "权限与开机自启")
-        self.tabs.addTab(self._build_av_tab(), "防误报指引")
+        self.tabs.addTab(self._build_av_tab(), "macOS 权限与音频指引" if IS_MAC else "防误报指引")
         root.addWidget(self.tabs, 1)
 
         btns = QHBoxLayout()
@@ -297,14 +298,28 @@ class UnifiedSettingsDialog(QDialog):
         c1 = QFrame()
         c1.setObjectName("Card")
         l1 = QVBoxLayout(c1)
-        admin_now = is_admin()
-        priv_str = "管理员高权限（支持系统计划任务与防火墙配置）" if admin_now else "标准桌面权限（日常投屏/录屏/控制已完全可用）"
-        l1.addWidget(QLabel(f"<b>当前教师端权限：</b>{priv_str}"))
-        if not admin_now:
-            btn_elev = QPushButton("一键以管理员身份重新启动教师端")
-            btn_elev.setObjectName("PrimaryBtn")
-            btn_elev.clicked.connect(self._do_elevate)
-            l1.addWidget(btn_elev)
+        if IS_MAC:
+            l1.addWidget(QLabel("<b>macOS 系统权限快速入口：</b>投屏、远程控制与音频需要以下系统授权"))
+            mac_btns = QHBoxLayout()
+            for title, uri in [
+                ("打开屏幕录制权限", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"),
+                ("打开辅助功能权限", "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+                ("打开麦克风权限", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"),
+            ]:
+                b = QPushButton(title)
+                b.clicked.connect(lambda _=False, u=uri: open_path_in_os(u))
+                mac_btns.addWidget(b)
+            mac_btns.addStretch()
+            l1.addLayout(mac_btns)
+        else:
+            admin_now = is_admin()
+            priv_str = "管理员高权限（支持系统计划任务与防火墙配置）" if admin_now else "标准桌面权限（日常投屏/录屏/控制已完全可用）"
+            l1.addWidget(QLabel(f"<b>当前教师端权限：</b>{priv_str}"))
+            if not admin_now:
+                btn_elev = QPushButton("一键以管理员身份重新启动教师端")
+                btn_elev.setObjectName("PrimaryBtn")
+                btn_elev.clicked.connect(self._do_elevate)
+                l1.addWidget(btn_elev)
         lay.addWidget(c1)
 
         c2 = QFrame()
@@ -314,7 +329,7 @@ class UnifiedSettingsDialog(QDialog):
         l2.addWidget(self.lbl_auto)
 
         row_auto = QHBoxLayout()
-        btn_on = QPushButton("开启教师端开机自启（管理员计划任务）")
+        btn_on = QPushButton("开启教师端开机自启（macOS LaunchAgent）" if IS_MAC else "开启教师端开机自启（管理员计划任务）")
         btn_on.setObjectName("PrimaryBtn")
         btn_on.clicked.connect(self._enable_autostart)
         btn_off = QPushButton("关闭开机自启")
@@ -326,10 +341,16 @@ class UnifiedSettingsDialog(QDialog):
 
         total_stu = len(self.online_students)
         adm_stu = sum(1 for v in self.online_students.values() if v.get("admin"))
-        lbl_stu = QLabel(
-            f"学生端开机自启：采用 Windows 官方计划任务机制（无时间上限，不写注册表 Run 键）。"
-            f"当前在线 {total_stu} 台学生机中，{adm_stu} 台处于管理员高权限。"
-        )
+        if IS_MAC:
+            lbl_stu = QLabel(
+                f"macOS 开机自启采用系统原生 LaunchAgents（~/Library/LaunchAgents）。"
+                f"当前在线 {total_stu} 台学生机（支持 Windows 与 macOS 混合教室互联）。"
+            )
+        else:
+            lbl_stu = QLabel(
+                f"学生端开机自启：采用 Windows 官方计划任务机制（无时间上限，不写注册表 Run 键）。"
+                f"当前在线 {total_stu} 台学生机中，{adm_stu} 台处于管理员高权限。"
+            )
         lbl_stu.setWordWrap(True)
         lbl_stu.setStyleSheet("color: #94a3b8; font-size: 12px;")
         l2.addWidget(lbl_stu)
@@ -347,29 +368,42 @@ class UnifiedSettingsDialog(QDialog):
         c3.setObjectName("Card")
         l3 = QVBoxLayout(c3)
         app_dir = str(get_app_root())
-        guide = QLabel(
-            f"<b>360 安全卫士 / 杀毒软件防误报说明：</b><br><br>"
-            f"1. 本软件 {APP_VERSION} 采用未加壳（<code>--noupx</code>）原生目录架构、完整 Windows PE 数字版本信息、"
-            f"标准安装目录与 Windows 计划任务自启，已消除常规注册表启动项与命令行误报。<br><br>"
-            f"2. 若学生机或教师机装有 360 安全卫士，建议将其安装目录加入<b>信任区</b>一次即可永久免打扰：<br>"
-            f"   打开 <b>360 安全卫士 -&gt; 木马查杀 -&gt; 左下角「信任区」-&gt; 添加信任目录</b>：<br>"
-            f"   - 教师端目录：<code>{app_dir}</code><br>"
-            f"   - 学生端目录：<code>C:\\Program Files\\ClassCastPro\\Student</code>（或 <code>C:\\Program Files (x86)\\ClassCastPro\\Student</code>）<br><br>"
-            f"3. <b>与腾讯会议同时使用：</b>全程使用 DXGI 并发抓屏与 WASAPI 共享音频模式，可与腾讯会议同时远程共享屏幕与声音，互不抢占。"
-        )
-        guide.setWordWrap(True)
-        guide.setStyleSheet("font-size: 12px;")
-        l3.addWidget(guide)
+        if IS_MAC:
+            guide = QLabel(
+                f"<b>macOS (Apple Silicon / Intel) 权限与电脑内录声音配置指南 ({APP_VERSION})：</b><br><br>"
+                f"1. <b>屏幕录制（必需）：</b>系统设置 -&gt; 隐私与安全性 -&gt; 屏幕录制，勾选 ClassCast Pro 后重启应用。<br><br>"
+                f"2. <b>辅助功能（学生端被远程控制时必需）：</b>系统设置 -&gt; 隐私与安全性 -&gt; 辅助功能，勾选 ClassCast Pro 学生端。<br><br>"
+                f"3. <b>采集 Mac 电脑系统内录声音：</b>macOS 原生不开放扬声器内录，推荐安装开源虚拟声卡 "
+                f"<code>brew install blackhole-2ch</code>，并在「音频 MIDI 设置」创建「多输出设备」（勾选 扬声器 + BlackHole 2ch）设为系统默认输出，然后在录屏设置中选择 BlackHole 2ch 即可。<br><br>"
+                f"4. <b>硬件加速：</b>本机自动启用 Apple <b>VideoToolbox</b>（<code>h264_videotoolbox</code> / <code>hevc_videotoolbox</code>）硬件编解码，支持与 Windows 教师端/学生端完全互通。"
+            )
+            guide.setWordWrap(True)
+            guide.setStyleSheet("font-size: 12px;")
+            l3.addWidget(guide)
+        else:
+            guide = QLabel(
+                f"<b>360 安全卫士 / 杀毒软件防误报说明：</b><br><br>"
+                f"1. 本软件 {APP_VERSION} 采用未加壳（<code>--noupx</code>）原生目录架构、完整 Windows PE 数字版本信息、"
+                f"标准安装目录与 Windows 计划任务自启，已消除常规注册表启动项与命令行误报。<br><br>"
+                f"2. 若学生机或教师机装有 360 安全卫士，建议将其安装目录加入<b>信任区</b>一次即可永久免打扰：<br>"
+                f"   打开 <b>360 安全卫士 -&gt; 木马查杀 -&gt; 左下角「信任区」-&gt; 添加信任目录</b>：<br>"
+                f"   - 教师端目录：<code>{app_dir}</code><br>"
+                f"   - 学生端目录：<code>C:\\Program Files\\ClassCastPro\\Student</code>（或 <code>C:\\Program Files (x86)\\ClassCastPro\\Student</code>）<br><br>"
+                f"3. <b>与腾讯会议同时使用：</b>全程使用 DXGI 并发抓屏与 WASAPI 共享音频模式，可与腾讯会议同时远程共享屏幕与声音，互不抢占。"
+            )
+            guide.setWordWrap(True)
+            guide.setStyleSheet("font-size: 12px;")
+            l3.addWidget(guide)
 
-        row_cp = QHBoxLayout()
-        btn_cp_t = QPushButton("复制教师端目录")
-        btn_cp_t.clicked.connect(lambda: QGuiApplication.clipboard().setText(app_dir))
-        btn_cp_s = QPushButton("复制学生端目录")
-        btn_cp_s.clicked.connect(lambda: QGuiApplication.clipboard().setText(r"C:\Program Files (x86)\ClassCastPro\Student"))
-        row_cp.addWidget(btn_cp_t)
-        row_cp.addWidget(btn_cp_s)
-        row_cp.addStretch()
-        l3.addLayout(row_cp)
+            row_cp = QHBoxLayout()
+            btn_cp_t = QPushButton("复制教师端目录")
+            btn_cp_t.clicked.connect(lambda: QGuiApplication.clipboard().setText(app_dir))
+            btn_cp_s = QPushButton("复制学生端目录")
+            btn_cp_s.clicked.connect(lambda: QGuiApplication.clipboard().setText(r"C:\Program Files (x86)\ClassCastPro\Student"))
+            row_cp.addWidget(btn_cp_t)
+            row_cp.addWidget(btn_cp_s)
+            row_cp.addStretch()
+            l3.addLayout(row_cp)
         lay.addWidget(c3)
         lay.addStretch()
         return w
@@ -382,7 +416,7 @@ class UnifiedSettingsDialog(QDialog):
     def _open_hw_dir(self):
         d = Path(self.ed_hw_dir.text().strip() or str(Path.home() / "Desktop" / "学生提交作业"))
         d.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(d))
+        open_path_in_os(d)
 
     def _browse_rec_dir(self):
         d = QFileDialog.getExistingDirectory(self, "选择录屏保存目录", self.ed_rec_dir.text().strip() or str(Path.home() / "Desktop"))
@@ -392,7 +426,7 @@ class UnifiedSettingsDialog(QDialog):
     def _open_rec_dir(self):
         d = Path(self.ed_rec_dir.text().strip() or str(Path.home() / "Desktop" / "课堂录屏"))
         d.mkdir(parents=True, exist_ok=True)
-        os.startfile(str(d))
+        open_path_in_os(d)
 
     def _on_mode_changed(self):
         self.ed_tpl.setEnabled(self.cmb_mode.currentData() == "custom")
@@ -450,7 +484,14 @@ class UnifiedSettingsDialog(QDialog):
         self.lbl_auto.setText(f"<b>教师端开机自动启动：</b><span style='color:{color};'>{desc}</span>")
 
     def _enable_autostart(self):
-        target = Path(sys.executable) if getattr(sys, "frozen", False) else (get_app_root() / "dist" / "ClassCast教师端" / "ClassCast教师端.exe")
+        if getattr(sys, "frozen", False):
+            target = Path(sys.executable)
+        elif IS_MAC:
+            target = Path("/Applications/ClassCast Pro 教师端.app/Contents/MacOS/ClassCastTeacher")
+            if not target.exists():
+                target = Path(sys.executable)
+        else:
+            target = get_app_root() / "dist" / "ClassCast教师端" / "ClassCast教师端.exe"
         ok, desc = register_autostart_task(TEACHER_TASK_NAME, target, highest=True, interactive_elevate=True)
         if ok:
             QMessageBox.information(self, "设置成功", f"已开启教师端开机自动启动：\n{desc}")

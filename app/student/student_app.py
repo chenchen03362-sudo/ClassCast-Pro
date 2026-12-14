@@ -1,7 +1,6 @@
 import base64
 import collections
 import ctypes
-import ctypes.wintypes as wt
 import http.client
 import io
 import json
@@ -52,6 +51,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.platform_utils import (
+    IS_MAC,
+    IS_WIN,
+    SUBPROCESS_FLAGS,
+    acquire_single_instance,
+    detect_is_wifi_os,
+    exec_input_event_mac,
+    find_ffmpeg_bin,
+    find_mpv_bin,
+    get_mac_screen_size,
+    get_os_config_dir,
+    list_avfoundation_screens,
+    open_path_in_os,
+)
 from common.protocol import (
     APP_VERSION,
     MulticastControlListener,
@@ -71,8 +84,6 @@ from common.win_integration import (
     remove_legacy_run_key,
 )
 
-user32 = ctypes.windll.user32
-
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
@@ -82,44 +93,50 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_SHOWWINDOW = 0x0040
 
+user32 = None
+if IS_WIN:
+    import ctypes.wintypes as wt
 
-class _KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wt.DWORD),
-        ("scanCode", wt.DWORD),
-        ("flags", wt.DWORD),
-        ("time", wt.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
+    user32 = ctypes.windll.user32
 
+    class _KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", wt.DWORD),
+            ("scanCode", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ]
 
-_HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM, wt.LPARAM)
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    _HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+    _WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wt.HINSTANCE, wt.DWORD]
-user32.SetWindowsHookExW.restype = wt.HHOOK
-user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
-user32.CallNextHookEx.restype = ctypes.c_longlong
-user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
-user32.UnhookWindowsHookEx.restype = wt.BOOL
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.GetAsyncKeyState.restype = ctypes.c_short
-user32.GetForegroundWindow.restype = wt.HWND
-user32.SetForegroundWindow.argtypes = [wt.HWND]
-user32.SetForegroundWindow.restype = wt.BOOL
-user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wt.BOOL
-user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-user32.SetWindowPos.restype = wt.BOOL
-user32.IsIconic.argtypes = [wt.HWND]
-user32.IsIconic.restype = wt.BOOL
-user32.IsWindowVisible.argtypes = [wt.HWND]
-user32.IsWindowVisible.restype = wt.BOOL
-user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, _HOOKPROC, wt.HINSTANCE, wt.DWORD]
+    user32.SetWindowsHookExW.restype = wt.HHOOK
+    user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_longlong
+    user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+    user32.UnhookWindowsHookEx.restype = wt.BOOL
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.GetForegroundWindow.restype = wt.HWND
+    user32.SetForegroundWindow.argtypes = [wt.HWND]
+    user32.SetForegroundWindow.restype = wt.BOOL
+    user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wt.BOOL
+    user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    user32.SetWindowPos.restype = wt.BOOL
+    user32.IsIconic.argtypes = [wt.HWND]
+    user32.IsIconic.restype = wt.BOOL
+    user32.IsWindowVisible.argtypes = [wt.HWND]
+    user32.IsWindowVisible.restype = wt.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
 
 
 def _find_window_by_pid(pid: int) -> int:
+    if not IS_WIN or user32 is None:
+        return 0
     found = [0]
 
     def _cb(hwnd, _lp):
@@ -139,34 +156,24 @@ def _find_window_by_pid(pid: int) -> int:
 
 
 def _get_mpv_conf_root() -> Path:
-    base = Path(os.environ.get("APPDATA", str(Path.home()))) / "ClassCastPro"
     try:
-        base.mkdir(parents=True, exist_ok=True)
-        return base
+        return get_os_config_dir()
     except Exception:
         return get_app_root()
 
 
 def find_mpv() -> Path:
-    root = get_app_root()
-    for cand in [
-        root / "mpv" / "mpv.exe",
-        root.parent / "student" / "mpv" / "mpv.exe",
-    ]:
-        if cand.exists():
-            return cand
-    return root / "mpv" / "mpv.exe"
+    found = find_mpv_bin(get_app_root())
+    if found is not None:
+        return found
+    return get_app_root() / "mpv" / ("mpv.exe" if IS_WIN else "mpv")
 
 
 def find_ffmpeg() -> Path:
-    root = get_app_root()
-    for cand in [
-        root / "bin" / "ffmpeg.exe",
-        root.parent / "bin" / "ffmpeg.exe",
-    ]:
-        if cand.exists():
-            return cand
-    return root / "bin" / "ffmpeg.exe"
+    found = find_ffmpeg_bin(get_app_root())
+    if found is not None:
+        return found
+    return get_app_root() / "bin" / ("ffmpeg.exe" if IS_WIN else "ffmpeg")
 
 
 class StudentNvencStreamer:
@@ -263,7 +270,23 @@ class StudentNvencStreamer:
     def _detect_profile(self, ff: Path) -> str:
         if self.detected_profile:
             return self.detected_profile
-        cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        cf = SUBPROCESS_FLAGS
+        if IS_MAC:
+            screens = list_avfoundation_screens(str(ff))
+            avf_idx = screens[0][0] if screens else 0
+            mac_tests = [
+                ("avf_vt", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-f", "avfoundation", "-framerate", "30", "-pixel_format", "uyvy422", "-i", f"{avf_idx}:none", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p", "-c:v", "h264_videotoolbox", "-allow_sw", "1", "-f", "null", "-"]),
+            ]
+            for name, cmd in mac_tests:
+                try:
+                    r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4.0, creationflags=cf)
+                    if r.returncode == 0:
+                        self.detected_profile = name
+                        return name
+                except Exception:
+                    continue
+            self.detected_profile = "avf_x264"
+            return self.detected_profile
         tests = [
             ("dda_nvenc", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30", "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-f", "null", "-"]),
             ("dda_nvenc_nv12", [str(ff), "-hide_banner", "-loglevel", "error", "-t", "0.2", "-filter_complex", "ddagrab=output_idx=0:framerate=30,hwdownload,format=bgra,format=nv12", "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-f", "null", "-"]),
@@ -302,7 +325,29 @@ class StudentNvencStreamer:
         if has_audio:
             cmd += ["-f", "s16le", "-ar", str(rate), "-ac", str(out_ch), "-i", "pipe:0"]
 
-        if prof in ("dda_nvenc", "dda_nvenc_nv12"):
+        if prof in ("avf_vt", "avf_x264"):
+            screens = list_avfoundation_screens(str(ff))
+            avf_idx = screens[0][0] if screens else 0
+            cmd += ["-f", "avfoundation", "-capture_cursor", "1", "-framerate", fps_s, "-pixel_format", "uyvy422", "-i", f"{avf_idx}:none"]
+            v_in = "1:v" if has_audio else "0:v"
+            s_expr = f"scale={p_cfg['scale']}:flags=fast_bilinear" if p_cfg["scale"] else "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear"
+            cmd += ["-filter_complex", f"[{v_in}]{s_expr},format=yuv420p[vout]", "-map", "[vout]"]
+            if has_audio:
+                cmd += ["-map", "0:a"]
+            if prof == "avf_vt":
+                cmd += [
+                    "-fps_mode", "cfr", "-r", fps_s,
+                    "-c:v", "h264_videotoolbox", "-realtime", "1", "-allow_sw", "1",
+                    "-b:v", bv, "-maxrate", maxr, "-bufsize", buf, "-g", "30", "-bf", "0", "-profile:v", "baseline",
+                ]
+            else:
+                cmd += [
+                    "-fps_mode", "cfr", "-r", fps_s,
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                    "-x264-params", "sliced-threads=1:ref=1:repeat-headers=1:annexb=1:keyint=15:min-keyint=15:scenecut=0:rc-lookahead=0:sync-lookahead=0:bframes=0",
+                    "-b:v", bv, "-maxrate", maxr, "-bufsize", buf, "-g", "15", "-bf", "0", "-threads", "4",
+                ]
+        elif prof in ("dda_nvenc", "dda_nvenc_nv12"):
             vf = f"ddagrab=output_idx=0:framerate={fps_s}:draw_mouse=1"
             if prof == "dda_nvenc_nv12" or p_cfg["scale"]:
                 vf += f",hwdownload,format=bgra{scale_f},format=nv12"
@@ -810,7 +855,12 @@ def capture_jpeg(max_width: int = 0, quality: int = 60, sct=None) -> bytes:
 
 
 def exec_input_event(evt: dict) -> None:
-    """Execute a normalized mouse/keyboard input event on the local Windows desktop."""
+    """Execute a normalized mouse/keyboard input event on the local desktop (Windows Win32 / macOS Quartz)."""
+    if IS_MAC:
+        exec_input_event_mac(evt)
+        return
+    if not IS_WIN or user32 is None:
+        return
     sw = max(1, int(user32.GetSystemMetrics(0)))
     sh = max(1, int(user32.GetSystemMetrics(1)))
     t = evt.get("type")
@@ -944,25 +994,6 @@ class StudentPcmHub:
         stream = None
         _winmm = None
         try:
-            import pyaudiowpatch as pyaudio
-
-            p = pyaudio.PyAudio()
-            wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-            default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-            loopback = None
-            for dev in p.get_loopback_device_info_generator():
-                if default_spk["name"] in dev["name"]:
-                    loopback = dev
-                    break
-            if loopback is None:
-                for dev in p.get_loopback_device_info_generator():
-                    loopback = dev
-                    break
-            if loopback is None:
-                return
-
-            in_rate = int(loopback["defaultSampleRate"])
-            in_ch = int(loopback["maxInputChannels"])
             target_rate = 48000
             tick_frames = 480  # 10ms @ 48kHz
             max_buf_frames = target_rate // 12  # ~83ms cap
@@ -970,20 +1001,7 @@ class StudentPcmHub:
             ring: collections.deque = collections.deque()
             ring_lock = threading.Lock()
             ring_len = [0]
-
-            def _cb(in_data, frame_count, time_info, status):
-                try:
-                    st = self._to_stereo_48k(in_data, in_ch, in_rate, target_rate)
-                    if len(st) > 0:
-                        with ring_lock:
-                            ring.append(st)
-                            ring_len[0] += len(st)
-                            while ring_len[0] > max_buf_frames and len(ring) > 1:
-                                dropped = ring.popleft()
-                                ring_len[0] -= len(dropped)
-                except Exception:
-                    pass
-                return (None, pyaudio.paContinue)
+            silence = b"\x00" * (tick_frames * 2 * 2)
 
             def _pull(n: int) -> bytes:
                 with ring_lock:
@@ -1008,24 +1026,107 @@ class StudentPcmHub:
                     out = np.concatenate([out, pad], axis=0)
                 return out.tobytes()
 
-            silence = b"\x00" * (tick_frames * 2 * 2)
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=in_ch,
-                rate=in_rate,
-                input=True,
-                input_device_index=int(loopback["index"]),
-                frames_per_buffer=max(128, int(in_rate * 0.01)),
-                stream_callback=_cb,
-            )
-            stream.start_stream()
+            if IS_WIN:
+                import pyaudiowpatch as pyaudio
 
-            if os.name == "nt":
+                p = pyaudio.PyAudio()
+                wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+                loopback = None
+                for dev in p.get_loopback_device_info_generator():
+                    if default_spk["name"] in dev["name"]:
+                        loopback = dev
+                        break
+                if loopback is None:
+                    for dev in p.get_loopback_device_info_generator():
+                        loopback = dev
+                        break
+                if loopback is None:
+                    return
+
+                in_rate = int(loopback["defaultSampleRate"])
+                in_ch = int(loopback["maxInputChannels"])
+
+                def _cb(in_data, frame_count, time_info, status):
+                    try:
+                        st = self._to_stereo_48k(in_data, in_ch, in_rate, target_rate)
+                        if len(st) > 0:
+                            with ring_lock:
+                                ring.append(st)
+                                ring_len[0] += len(st)
+                                while ring_len[0] > max_buf_frames and len(ring) > 1:
+                                    dropped = ring.popleft()
+                                    ring_len[0] -= len(dropped)
+                    except Exception:
+                        pass
+                    return (None, pyaudio.paContinue)
+
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=in_ch,
+                    rate=in_rate,
+                    input=True,
+                    input_device_index=int(loopback["index"]),
+                    frames_per_buffer=max(128, int(in_rate * 0.01)),
+                    stream_callback=_cb,
+                )
+                stream.start_stream()
+
                 try:
                     _winmm = ctypes.windll.winmm
                     _winmm.timeBeginPeriod(1)
                 except Exception:
                     _winmm = None
+            else:
+                # macOS / POSIX CoreAudio input via sounddevice (prefers BlackHole/Loopback virtual device)
+                import sounddevice as sd
+
+                devs = sd.query_devices()
+                chosen = None
+                chosen_idx = None
+                for i, d in enumerate(devs):
+                    if int(d.get("max_input_channels", 0)) > 0:
+                        nm = str(d.get("name", "")).lower()
+                        if any(k in nm for k in ("blackhole", "loopback", "soundflower", "vb-cable", "virtual", "aggregate")):
+                            chosen = d
+                            chosen_idx = i
+                            break
+                if chosen is None:
+                    try:
+                        di = sd.default.device[0]
+                        if di is not None and di >= 0 and int(devs[di].get("max_input_channels", 0)) > 0:
+                            chosen = devs[di]
+                            chosen_idx = di
+                    except Exception:
+                        pass
+                if chosen is None:
+                    return
+
+                in_rate = int(chosen.get("default_samplerate", 48000))
+                in_ch = min(2, max(1, int(chosen.get("max_input_channels", 2))))
+
+                def _sd_cb(indata, frames, time_info, status):
+                    try:
+                        st = self._to_stereo_48k(bytes(indata), in_ch, in_rate, target_rate)
+                        if len(st) > 0:
+                            with ring_lock:
+                                ring.append(st)
+                                ring_len[0] += len(st)
+                                while ring_len[0] > max_buf_frames and len(ring) > 1:
+                                    dropped = ring.popleft()
+                                    ring_len[0] -= len(dropped)
+                    except Exception:
+                        pass
+
+                stream = sd.RawInputStream(
+                    samplerate=in_rate,
+                    channels=in_ch,
+                    dtype="int16",
+                    device=chosen_idx,
+                    blocksize=max(128, int(in_rate * 0.01)),
+                    callback=_sd_cb,
+                )
+                stream.start()
 
             tick_sec = tick_frames / float(target_rate)
             next_t = time.perf_counter()
@@ -1049,7 +1150,10 @@ class StudentPcmHub:
                     pass
             if stream is not None:
                 try:
-                    stream.stop_stream()
+                    if hasattr(stream, "stop_stream"):
+                        stream.stop_stream()
+                    else:
+                        stream.stop()
                     stream.close()
                 except Exception:
                     pass
@@ -1101,10 +1205,11 @@ class RemoteControlServer:
                     return
 
                 if self.path == "/screen_info":
-                    info = json.dumps({
-                        "w": int(user32.GetSystemMetrics(0)),
-                        "h": int(user32.GetSystemMetrics(1)),
-                    }).encode("utf-8")
+                    if IS_WIN and user32 is not None:
+                        sw, sh = int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+                    else:
+                        sw, sh = get_mac_screen_size()
+                    info = json.dumps({"w": sw, "h": sh}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(info)))
@@ -1670,7 +1775,7 @@ class StudentReceiveProgressDialog(QDialog):
     def _open_dest(self):
         try:
             self.dest_root.mkdir(parents=True, exist_ok=True)
-            os.startfile(str(self.dest_root))
+            open_path_in_os(self.dest_root)
         except Exception:
             pass
 
@@ -2049,10 +2154,6 @@ class PcmAudioPlayer:
                 pass
 
     def _run(self) -> None:
-        try:
-            import pyaudiowpatch as pyaudio
-        except Exception:
-            return
         parsed = urllib.parse.urlparse(self.url)
         host = parsed.hostname or "192.168.1.0"
         port = parsed.port or 12345
@@ -2069,32 +2170,53 @@ class PcmAudioPlayer:
         chunk_bytes = chunk_frames * fb
         max_bytes = (sr * fb * self.max_ms // 1000)
         trim_bytes = (sr * fb * self.trim_ms // 1000)
+
+        def _pop_bytes(need: int) -> bytes:
+            with self._lock:
+                avail = len(self._buf)
+                if avail >= need:
+                    out = bytes(self._buf[:need])
+                    del self._buf[:need]
+                    return out
+                if avail > 0:
+                    out = bytes(self._buf) + (b"\x00" * (need - avail))
+                    self._buf.clear()
+                    return out
+            return b"\x00" * need
+
         try:
-            p = pyaudio.PyAudio()
+            if IS_WIN:
+                import pyaudiowpatch as pyaudio
 
-            def _cb(in_data, frame_count, time_info, status):
-                need = frame_count * fb
-                with self._lock:
-                    avail = len(self._buf)
-                    if avail >= need:
-                        out = bytes(self._buf[:need])
-                        del self._buf[:need]
-                    elif avail > 0:
-                        out = bytes(self._buf) + (b"\x00" * (need - avail))
-                        self._buf.clear()
-                    else:
-                        out = b"\x00" * need
-                return (out, pyaudio.paContinue)
+                p = pyaudio.PyAudio()
 
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=ch,
-                rate=sr,
-                output=True,
-                frames_per_buffer=chunk_frames,
-                stream_callback=_cb,
-            )
-            stream.start_stream()
+                def _cb(in_data, frame_count, time_info, status):
+                    return (_pop_bytes(frame_count * fb), pyaudio.paContinue)
+
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=ch,
+                    rate=sr,
+                    output=True,
+                    frames_per_buffer=chunk_frames,
+                    stream_callback=_cb,
+                )
+                stream.start_stream()
+            else:
+                import sounddevice as sd
+
+                def _sd_cb(outdata, frames, time_info, status):
+                    outdata[:] = _pop_bytes(frames * fb)
+
+                stream = sd.RawOutputStream(
+                    samplerate=sr,
+                    channels=ch,
+                    dtype="int16",
+                    blocksize=chunk_frames,
+                    latency="low",
+                    callback=_sd_cb,
+                )
+                stream.start()
 
             while not self._stop.is_set():
                 conn = None
@@ -2139,7 +2261,10 @@ class PcmAudioPlayer:
         finally:
             if stream is not None:
                 try:
-                    stream.stop_stream()
+                    if hasattr(stream, "stop_stream"):
+                        stream.stop_stream()
+                    else:
+                        stream.stop()
                     stream.close()
                 except Exception:
                     pass
@@ -2151,23 +2276,8 @@ class PcmAudioPlayer:
 
 
 def _detect_is_wifi(ip: str) -> bool:
-    """Detect whether the active Windows NIC holding `ip` is a Wi-Fi (802.11) wireless adapter."""
-    if os.name != "nt" or not ip or ip.startswith(("127.", "169.254.")):
-        return False
-    try:
-        ps = (
-            f"$a = Get-NetIPAddress -IPAddress '{ip}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1; "
-            "if ($a) { $n = Get-NetAdapter -InterfaceIndex $a.InterfaceIndex -ErrorAction SilentlyContinue; "
-            "if ($n) { Write-Output ($n.PhysicalMediaType + '|' + $n.InterfaceDescription + '|' + $n.MediaType) } }"
-        )
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", ps],
-            creationflags=subprocess.CREATE_NO_WINDOW,
-            timeout=3.0,
-        ).decode("utf-8", "ignore").lower()
-        return any(k in out for k in ("802.11", "wireless", "wi-fi", "wifi", "wlan"))
-    except Exception:
-        return False
+    """Detect whether the active NIC holding `ip` is a Wi-Fi (802.11) wireless adapter (Windows & macOS)."""
+    return detect_is_wifi_os(ip)
 
 
 class StudentAgent:
@@ -2192,6 +2302,8 @@ class StudentAgent:
         self._mpv_safe_mode: bool = False
         self._mpv_fail_times: collections.deque = collections.deque(maxlen=6)
         self._hb_tick: int = 0
+        self._mac_focus_tick: int = 0
+        self._mac_power_cancel = threading.Event()
         self._lock_hook_handle = None
         self._lock_hook_proc = None
         self._unlock_dialog_open = False
@@ -2280,6 +2392,21 @@ class StudentAgent:
         (base / "mpv_free" / "scripts").mkdir(parents=True, exist_ok=True)
         (base / "mpv_locked" / "scripts").mkdir(parents=True, exist_ok=True)
 
+        if IS_MAC:
+            hw_block = (
+                "hwdec=videotoolbox\n"
+                "vo=gpu\n"
+                "gpu-api=auto\n"
+                "macos-fs-animation-duration=0\n"
+            )
+        else:
+            hw_block = (
+                "hwdec=d3d11va\n"
+                "vo=gpu\n"
+                "gpu-api=d3d11\n"
+                "d3d11-sync-interval=0\n"
+                "swapchain-depth=1\n"
+            )
         common_conf = (
             "profile=low-latency\n"
             "untimed=yes\n"
@@ -2294,16 +2421,12 @@ class StudentAgent:
             "vd-lavc-threads=1\n"
             "vd-lavc-fast=yes\n"
             "vd-lavc-o=flags=+low_delay\n"
-            "hwdec=d3d11va\n"
-            "vo=gpu\n"
-            "gpu-api=d3d11\n"
-            "d3d11-sync-interval=0\n"
-            "swapchain-depth=1\n"
-            "video-sync=desync\n"
-            "framedrop=vo\n"
-            "osc=no\n"
-            "osd-level=1\n"
-            "keep-open=no\n"
+            + hw_block
+            + "video-sync=desync\n"
+            + "framedrop=vo\n"
+            + "osc=no\n"
+            + "osd-level=1\n"
+            + "keep-open=no\n"
         )
         # Live-edge catch-up Lua script: even with audio clock active, prevents lag from ever drifting >100ms!
         catchup_lua = (
@@ -2591,14 +2714,13 @@ class StudentAgent:
                 "--demuxer-lavf-o=probesize=32768,analyzeduration=20000,fflags=+nobuffer+discardcorrupt,flags=+low_delay",
             ]
             if self._mpv_safe_mode:
-                # Ultimate universal software fallback for broken laptop/Optimus GPU drivers!
-                args += ["--hwdec=no", "--vo=direct3d"]
+                args += ["--hwdec=no", "--vo=gpu" if IS_MAC else "--vo=direct3d"]
             else:
-                args += ["--hwdec=auto-safe"]
+                args += ["--hwdec=videotoolbox" if IS_MAC else "--hwdec=auto-safe"]
         else:
             args += ["--network-timeout=6"]
             if self._mpv_safe_mode:
-                args += ["--hwdec=no", "--vo=direct3d"]
+                args += ["--hwdec=no", "--vo=gpu" if IS_MAC else "--vo=direct3d"]
 
         if locked:
             args += ["--fs", "--ontop", "--no-border", "--no-input-default-bindings"]
@@ -2666,15 +2788,29 @@ class StudentAgent:
                         self._force_wifi_stream = True
                         self._mpv_safe_mode = True
                 self._launch_mpv()
-            elif self.cast_locked and not self._unlock_dialog_open and os.name == "nt":
-                hwnd = _find_window_by_pid(self.mpv_proc.pid)
-                if hwnd:
-                    if user32.IsIconic(hwnd):
-                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                    fg = int(user32.GetForegroundWindow() or 0)
-                    if fg != hwnd:
-                        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
-                        user32.SetForegroundWindow(hwnd)
+            elif self.cast_locked and not self._unlock_dialog_open:
+                if IS_WIN and user32 is not None:
+                    hwnd = _find_window_by_pid(self.mpv_proc.pid)
+                    if hwnd:
+                        if user32.IsIconic(hwnd):
+                            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        fg = int(user32.GetForegroundWindow() or 0)
+                        if fg != hwnd:
+                            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                            user32.SetForegroundWindow(hwnd)
+                elif IS_MAC:
+                    self._mac_focus_tick += 1
+                    if self._mac_focus_tick % 4 == 0:  # every ~1.2s keep mpv frontmost when locked
+                        pid = self.mpv_proc.pid
+                        threading.Thread(
+                            target=lambda: subprocess.run(
+                                ["osascript", "-e", f'tell application "System Events" to set frontmost of first process whose unix id is {pid} to true'],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=1.5,
+                            ),
+                            daemon=True,
+                        ).start()
         elif self.overlay.isVisible() and not self.overlay._unlocking:
             self.overlay.raise_()
 
@@ -2835,7 +2971,7 @@ class StudentAgent:
                             target.mkdir(parents=True, exist_ok=True)
                     else:
                         target = Path(os.path.expandvars(raw_p))
-                    os.startfile(str(target))
+                    open_path_in_os(target)
                 except Exception as e:
                     self._show_toast("打开目录失败", f"{raw_p}\n{e}")
             return
@@ -2870,7 +3006,32 @@ class StudentAgent:
             return
 
     def _exec_power_action(self, act: str):
-        cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        if IS_MAC:
+            if act == "abort":
+                self._mac_power_cancel.set()
+                self.bridge.notify.emit("电源控制", "教师端已取消倒计时关机/重启。")
+                return
+            self._mac_power_cancel.clear()
+            if act == "shutdown":
+                self.bridge.notify.emit("10秒倒计时关机", "教师端已下发关机指令，Mac 将在 10 秒后自动关机。")
+                if self._mac_power_cancel.wait(10.0):
+                    return
+                act = "shutdown_now"
+            elif act == "reboot":
+                self.bridge.notify.emit("10秒倒计时重启", "教师端已下发重启指令，Mac 将在 10 秒后自动重启。")
+                if self._mac_power_cancel.wait(10.0):
+                    return
+                act = "reboot_now"
+            try:
+                if act == "shutdown_now":
+                    subprocess.run(["osascript", "-e", 'tell app "System Events" to shut down'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                elif act == "reboot_now":
+                    subprocess.run(["osascript", "-e", 'tell app "System Events" to restart'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            except Exception:
+                pass
+            return
+
+        cf = SUBPROCESS_FLAGS
         sysroot = os.environ.get("SystemRoot", r"C:\Windows")
         sd_exe = os.path.join(sysroot, "System32", "shutdown.exe")
         if not os.path.exists(sd_exe):
@@ -3096,6 +3257,20 @@ class StudentAgent:
 
     def _run_self_update(self, url: str, ver: str):
         try:
+            if IS_MAC:
+                if url.lower().endswith(".dmg"):
+                    self.bridge.notify.emit("正在下载 macOS 更新", f"正在下载最新版本 {ver or ''}...")
+                    dst = Path.home() / "Downloads" / f"ClassCastPro_Student_{ver or 'latest'}.dmg"
+                    with urllib.request.urlopen(url, timeout=180) as resp, open(dst, "wb") as fp:
+                        while True:
+                            chunk = resp.read(1048576)
+                            if not chunk:
+                                break
+                            fp.write(chunk)
+                    open_path_in_os(dst)
+                else:
+                    self.bridge.notify.emit("发现新版本", f"教师端推送了 {ver or '新版本'}，macOS 请安装最新 .dmg 安装包。")
+                return
             self.bridge.notify.emit("正在更新学生端", f"正在下载最新版本 {ver or ''}，完成后将自动重启...")
             tmp_dir = Path(os.environ.get("TEMP", str(Path.home())))
             setup_exe = tmp_dir / "ClassCastStudentSetup_update.exe"
@@ -3106,7 +3281,7 @@ class StudentAgent:
                         break
                     fp.write(chunk)
             if setup_exe.exists() and setup_exe.stat().st_size > 1_000_000:
-                cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                cf = SUBPROCESS_FLAGS
                 subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)
         except Exception as e:
             self.bridge.notify.emit("学生端更新失败", str(e))
@@ -3208,16 +3383,14 @@ class StudentAgent:
 
 
 def main():
-    mutex = None
-    if os.name == "nt":
+    if IS_WIN:
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClassCast.Pro.Student.4")
         except Exception:
             pass
-        k32 = ctypes.windll.kernel32
-        mutex = k32.CreateMutexW(None, False, "Local\\ClassCastProStudentSingleInstance")
-        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-            sys.exit(0)
+    mutex = acquire_single_instance("ClassCastProStudentSingleInstance")
+    if mutex is None:
+        sys.exit(0)
     app = QApplication(sys.argv)
     ico_path = get_app_icon_path("student.ico")
     if ico_path.exists():
@@ -3227,7 +3400,7 @@ def main():
     agent._single_mutex = mutex
 
     def _cleanup():
-        if os.name == "nt":
+        if IS_WIN and user32 is not None:
             try:
                 user32.UnregisterHotKey(None, 1001)
             except Exception:

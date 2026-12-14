@@ -12,10 +12,13 @@ STUDENT_TASK_NAME = "ClassCastProStudent"
 
 
 def is_admin() -> bool:
-    if os.name != "nt":
-        return False
+    if os.name == "nt":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        return os.geteuid() == 0
     except Exception:
         return False
 
@@ -39,14 +42,24 @@ def relaunch_as_admin(extra_args: list[str] | None = None) -> bool:
 
 def get_app_icon_path(filename: str) -> Path:
     root = get_app_root()
-    for cand in [
-        root / "assets" / filename,
-        root / "_internal" / "assets" / filename,
-        root.parent / "assets" / filename,
-    ]:
-        if cand.exists():
-            return cand
+    names = [filename]
+    if sys.platform == "darwin" and filename.endswith(".ico"):
+        names = [filename[:-4] + ".icns", filename[:-4] + ".png", filename]
+    for nm in names:
+        for cand in [
+            root / "assets" / nm,
+            root / "_internal" / "assets" / nm,
+            root.parent / "Resources" / "assets" / nm,
+            root.parent / "assets" / nm,
+        ]:
+            if cand.exists():
+                return cand
     return root / "assets" / filename
+
+
+def _mac_launch_agent_path(task_name: str) -> Path:
+    label = f"com.classcastpro.{task_name.lower()}"
+    return Path.home() / "Library" / "LaunchAgents" / f"{label}.plist"
 
 
 def _startup_lnk_path(name: str) -> Path:
@@ -100,9 +113,36 @@ def remove_legacy_run_key(value_name: str = "ClassCastStudent") -> None:
 
 
 def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True, interactive_elevate: bool = False) -> tuple[bool, str]:
-    """Register official Windows Logon Scheduled Task (with HighestAvailable privileges when admin)."""
+    """Register OS login autostart (Windows Scheduled Task or macOS LaunchAgent)."""
+    if sys.platform == "darwin":
+        try:
+            plist_path = _mac_launch_agent_path(task_name)
+            plist_path.parent.mkdir(parents=True, exist_ok=True)
+            label = plist_path.stem
+            target = str(exe_path.resolve())
+            plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{target}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>
+"""
+            plist_path.write_text(plist, encoding="utf-8")
+            return True, "macOS LaunchAgent 开机自启"
+        except Exception as e:
+            return False, f"创建 macOS LaunchAgent 失败：{e}"
     if os.name != "nt":
-        return False, "仅支持 Windows"
+        return False, "当前系统不支持自动启动配置"
 
     exe_str = str(exe_path.resolve())
     work_str = str(exe_path.resolve().parent)
@@ -216,6 +256,15 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
 
 
 def unregister_autostart_task(task_name: str, interactive_elevate: bool = False) -> bool:
+    if sys.platform == "darwin":
+        p = _mac_launch_agent_path(task_name)
+        if p.exists():
+            try:
+                p.unlink()
+                return True
+            except Exception:
+                return False
+        return False
     if os.name != "nt":
         return False
     ok = False
@@ -248,6 +297,10 @@ def unregister_autostart_task(task_name: str, interactive_elevate: bool = False)
 
 
 def is_autostart_registered(task_name: str) -> tuple[bool, str]:
+    if sys.platform == "darwin":
+        if _mac_launch_agent_path(task_name).exists():
+            return True, "已启用（macOS LaunchAgent 开机自启）"
+        return False, "未启用"
     if os.name != "nt":
         return False, "未启用"
     try:

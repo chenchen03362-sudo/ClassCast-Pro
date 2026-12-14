@@ -12,6 +12,14 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from common.platform_utils import (
+    IS_MAC,
+    IS_WIN,
+    SUBPROCESS_FLAGS,
+    find_ffmpeg_bin,
+    list_avfoundation_screens,
+    list_mac_audio_devices,
+)
 from common.protocol import get_app_root
 
 
@@ -85,17 +93,11 @@ def _resolve_dda_output_idx(mon_rect) -> Optional[int]:
 
 
 def find_ffmpeg() -> str:
-    root = get_app_root()
-    for cand in [
-        root / "bin" / "ffmpeg.exe",
-        root.parent / "bin" / "ffmpeg.exe",
-    ]:
-        if cand.exists():
-            return str(cand)
-    in_path = shutil.which("ffmpeg")
-    if in_path:
-        return in_path
-    raise FileNotFoundError("未找到 ffmpeg.exe，请确认 bin\\ffmpeg.exe 存在。")
+    found = find_ffmpeg_bin(get_app_root())
+    if found is not None:
+        return str(found)
+    hint = "bin\\ffmpeg.exe" if IS_WIN else "ffmpeg（可通过 brew install ffmpeg 安装）"
+    raise FileNotFoundError(f"未找到 ffmpeg，请确认 {hint} 存在。")
 
 
 _PA_LOCK = threading.Lock()
@@ -112,6 +114,8 @@ def _get_shared_pa():
 
 def list_audio_devices() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Return (loopback_devices, mic_devices) as [(device_name_key, display_label), ...]."""
+    if IS_MAC or not IS_WIN:
+        return list_mac_audio_devices()
     loopbacks: list[tuple[str, str]] = [("", "自动跟随系统默认扬声器")]
     mics: list[tuple[str, str]] = [("", "自动跟随系统默认麦克风")]
     try:
@@ -144,101 +148,155 @@ def list_audio_devices() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
 
 
 class NamedPipeWriter:
-    """Minimal Windows outbound named pipe with file-like .write() / .close() for secondary FFmpeg audio inputs."""
+    """Cross-platform outbound named pipe (Windows CreateNamedPipeW / macOS POSIX FIFO)."""
 
     def __init__(self, pipe_name: str):
         self.pipe_name = pipe_name
-        self._k32 = ctypes.windll.kernel32
-        self._k32.CreateNamedPipeW.argtypes = [
-            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_uint32, ctypes.c_void_p,
-        ]
-        self._k32.CreateNamedPipeW.restype = ctypes.c_void_p
-        self._k32.ConnectNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        self._k32.WriteFile.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
-        ]
-        self._k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        PIPE_ACCESS_OUTBOUND = 0x00000002
-        self._handle = self._k32.CreateNamedPipeW(
-            pipe_name, PIPE_ACCESS_OUTBOUND, 0, 1, 65536, 65536, 0, None
-        )
         self._connected = False
         self._closed = False
-        if not self._handle or self._handle == ctypes.c_void_p(-1).value:
-            raise OSError(f"CreateNamedPipeW failed for {pipe_name}")
+        self._fp = None
+        if IS_WIN:
+            self._k32 = ctypes.windll.kernel32
+            self._k32.CreateNamedPipeW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            self._k32.CreateNamedPipeW.restype = ctypes.c_void_p
+            self._k32.ConnectNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._k32.WriteFile.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
+            ]
+            self._k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            PIPE_ACCESS_OUTBOUND = 0x00000002
+            self._handle = self._k32.CreateNamedPipeW(
+                pipe_name, PIPE_ACCESS_OUTBOUND, 0, 1, 65536, 65536, 0, None
+            )
+            if not self._handle or self._handle == ctypes.c_void_p(-1).value:
+                raise OSError(f"CreateNamedPipeW failed for {pipe_name}")
+        else:
+            self._handle = None
+            try:
+                if os.path.exists(pipe_name):
+                    os.unlink(pipe_name)
+                os.mkfifo(pipe_name)
+            except Exception as e:
+                raise OSError(f"mkfifo failed for {pipe_name}: {e}")
 
     def wait_connected(self) -> bool:
         if self._closed:
             return False
         if not self._connected:
-            ok = self._k32.ConnectNamedPipe(self._handle, None)
-            err = self._k32.GetLastError()
-            if ok or err == 535:  # ERROR_PIPE_CONNECTED
-                self._connected = True
+            if IS_WIN:
+                ok = self._k32.ConnectNamedPipe(self._handle, None)
+                err = self._k32.GetLastError()
+                if ok or err == 535:  # ERROR_PIPE_CONNECTED
+                    self._connected = True
+                else:
+                    return False
             else:
-                return False
+                try:
+                    self._fp = open(self.pipe_name, "wb", buffering=0)
+                    self._connected = True
+                except Exception:
+                    return False
         return True
 
     def write(self, data: bytes) -> int:
         if self._closed or not self._connected:
             raise BrokenPipeError("Named pipe closed")
-        written = ctypes.c_uint32(0)
-        ok = self._k32.WriteFile(self._handle, data, len(data), ctypes.byref(written), None)
-        if not ok:
-            raise BrokenPipeError("WriteFile failed")
-        return int(written.value)
+        if IS_WIN:
+            written = ctypes.c_uint32(0)
+            ok = self._k32.WriteFile(self._handle, data, len(data), ctypes.byref(written), None)
+            if not ok:
+                raise BrokenPipeError("WriteFile failed")
+            return int(written.value)
+        if self._fp is None:
+            raise BrokenPipeError("FIFO closed")
+        return int(self._fp.write(data))
 
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            try:
-                self._k32.CloseHandle(self._handle)
-            except Exception:
-                pass
+            if IS_WIN:
+                try:
+                    self._k32.CloseHandle(self._handle)
+                except Exception:
+                    pass
+            else:
+                if self._fp is not None:
+                    try:
+                        self._fp.close()
+                    except Exception:
+                        pass
+                    self._fp = None
+                try:
+                    if os.path.exists(self.pipe_name):
+                        os.unlink(self.pipe_name)
+                except Exception:
+                    pass
 
 
 class NamedPipeReader:
-    """Minimal Windows inbound named pipe (FFmpeg writes -> Python reads) for secondary Wi-Fi sub-stream."""
+    """Cross-platform inbound named pipe (Windows CreateNamedPipeW / macOS POSIX FIFO) for Wi-Fi sub-stream."""
 
     def __init__(self, pipe_name: str):
         self.pipe_name = pipe_name
-        self._k32 = ctypes.windll.kernel32
-        self._k32.CreateNamedPipeW.argtypes = [
-            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_uint32, ctypes.c_void_p,
-        ]
-        self._k32.CreateNamedPipeW.restype = ctypes.c_void_p
-        self._k32.ConnectNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        self._k32.ReadFile.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
-        ]
-        self._k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        PIPE_ACCESS_INBOUND = 0x00000001
-        self._handle = self._k32.CreateNamedPipeW(
-            pipe_name, PIPE_ACCESS_INBOUND, 0, 1, 65536, 65536, 0, None
-        )
         self._closed = False
-        if not self._handle or self._handle == ctypes.c_void_p(-1).value:
-            raise OSError(f"CreateNamedPipeW(INBOUND) failed for {pipe_name}")
+        self._fp = None
+        if IS_WIN:
+            self._k32 = ctypes.windll.kernel32
+            self._k32.CreateNamedPipeW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            self._k32.CreateNamedPipeW.restype = ctypes.c_void_p
+            self._k32.ConnectNamedPipe.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self._k32.ReadFile.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p,
+            ]
+            self._k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            PIPE_ACCESS_INBOUND = 0x00000001
+            self._handle = self._k32.CreateNamedPipeW(
+                pipe_name, PIPE_ACCESS_INBOUND, 0, 1, 65536, 65536, 0, None
+            )
+            if not self._handle or self._handle == ctypes.c_void_p(-1).value:
+                raise OSError(f"CreateNamedPipeW(INBOUND) failed for {pipe_name}")
+        else:
+            self._handle = None
+            try:
+                if os.path.exists(pipe_name):
+                    os.unlink(pipe_name)
+                os.mkfifo(pipe_name)
+            except Exception as e:
+                raise OSError(f"mkfifo failed for {pipe_name}: {e}")
 
     def pump_to(self, callback: Callable[[bytes], None], chunk_size: int = 3760) -> None:
         try:
-            ok = self._k32.ConnectNamedPipe(self._handle, None)
-            err = self._k32.GetLastError()
-            if not ok and err != 535:
-                return
-            buf = ctypes.create_string_buffer(chunk_size)
-            rd = ctypes.c_uint32(0)
-            while not self._closed:
-                ok_r = self._k32.ReadFile(self._handle, buf, chunk_size, ctypes.byref(rd), None)
-                if not ok_r or rd.value == 0:
-                    break
-                callback(buf.raw[: rd.value])
+            if IS_WIN:
+                ok = self._k32.ConnectNamedPipe(self._handle, None)
+                err = self._k32.GetLastError()
+                if not ok and err != 535:
+                    return
+                buf = ctypes.create_string_buffer(chunk_size)
+                rd = ctypes.c_uint32(0)
+                while not self._closed:
+                    ok_r = self._k32.ReadFile(self._handle, buf, chunk_size, ctypes.byref(rd), None)
+                    if not ok_r or rd.value == 0:
+                        break
+                    callback(buf.raw[: rd.value])
+            else:
+                with open(self.pipe_name, "rb", buffering=0) as fp:
+                    self._fp = fp
+                    fd = fp.fileno()
+                    while not self._closed:
+                        data = os.read(fd, chunk_size)
+                        if not data:
+                            break
+                        callback(data)
         except Exception:
             pass
         finally:
@@ -247,10 +305,23 @@ class NamedPipeReader:
     def close(self) -> None:
         if not self._closed:
             self._closed = True
-            try:
-                self._k32.CloseHandle(self._handle)
-            except Exception:
-                pass
+            if IS_WIN:
+                try:
+                    self._k32.CloseHandle(self._handle)
+                except Exception:
+                    pass
+            else:
+                if self._fp is not None:
+                    try:
+                        self._fp.close()
+                    except Exception:
+                        pass
+                    self._fp = None
+                try:
+                    if os.path.exists(self.pipe_name):
+                        os.unlink(self.pipe_name)
+                except Exception:
+                    pass
 
 
 class _CallbackPipe:
@@ -295,10 +366,16 @@ class WasapiDualAudioFeeder:
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> bool:
-        try:
-            import pyaudiowpatch as pyaudio  # noqa: F401
-        except Exception:
-            return False
+        if IS_WIN:
+            try:
+                import pyaudiowpatch as pyaudio  # noqa: F401
+            except Exception:
+                return False
+        else:
+            try:
+                import sounddevice as sd  # noqa: F401
+            except Exception:
+                return False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -376,7 +453,13 @@ class WasapiDualAudioFeeder:
         return all_mics[0]
 
     def _run(self) -> None:
-        import pyaudiowpatch as pyaudio
+        use_pa = IS_WIN
+        pyaudio = None
+        sd = None
+        if use_pa:
+            import pyaudiowpatch as pyaudio
+        else:
+            import sounddevice as sd
 
         p = None
         streams = []
@@ -398,20 +481,28 @@ class WasapiDualAudioFeeder:
             mic_lock = threading.Lock()
             mic_len = [0]
 
+            def _push_pcm(buf, lock, cur_len, raw: bytes, in_ch: int, in_rate: int):
+                try:
+                    st = self._to_stereo_48k(raw, in_ch, in_rate, target_rate)
+                    if len(st) > 0:
+                        with lock:
+                            buf.append(st)
+                            cur_len[0] += len(st)
+                            while cur_len[0] > max_buf_frames and len(buf) > 1:
+                                dropped = buf.popleft()
+                                cur_len[0] -= len(dropped)
+                except Exception:
+                    pass
+
             def _make_cb(buf, lock, cur_len, in_ch, in_rate):
                 def _cb(in_data, frame_count, time_info, status):
-                    try:
-                        st = self._to_stereo_48k(in_data, in_ch, in_rate, target_rate)
-                        if len(st) > 0:
-                            with lock:
-                                buf.append(st)
-                                cur_len[0] += len(st)
-                                while cur_len[0] > max_buf_frames and len(buf) > 1:
-                                    dropped = buf.popleft()
-                                    cur_len[0] -= len(dropped)
-                    except Exception:
-                        pass
+                    _push_pcm(buf, lock, cur_len, in_data, in_ch, in_rate)
                     return (None, pyaudio.paContinue)
+                return _cb
+
+            def _make_sd_cb(buf, lock, cur_len, in_ch, in_rate):
+                def _cb(indata, frames, time_info, status):
+                    _push_pcm(buf, lock, cur_len, bytes(indata), in_ch, in_rate)
                 return _cb
 
             def _pull(buf, lock, cur_len, n: int):
@@ -437,46 +528,100 @@ class WasapiDualAudioFeeder:
                     out = np.concatenate([out, pad], axis=0)
                 return out
 
-            # Open WASAPI devices FIRST so audio starts aligned with ddagrab video frame 0!
-            with _PA_LOCK:
-                p = _get_shared_pa()
-                wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+            # Open audio input devices FIRST so audio starts aligned with video frame 0!
+            if use_pa and pyaudio is not None:
+                with _PA_LOCK:
+                    p = _get_shared_pa()
+                    wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                    if want_lb:
+                        lb = self._pick_loopback(p, wasapi)
+                        if lb is not None:
+                            try:
+                                lb_ch = int(lb["maxInputChannels"])
+                                lb_rate = int(lb["defaultSampleRate"])
+                                s_lb = p.open(
+                                    format=pyaudio.paInt16,
+                                    channels=lb_ch,
+                                    rate=lb_rate,
+                                    input=True,
+                                    input_device_index=int(lb["index"]),
+                                    frames_per_buffer=max(128, int(lb_rate * 0.01)),
+                                    stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_ch, lb_rate),
+                                )
+                                s_lb.start_stream()
+                                streams.append(s_lb)
+                            except Exception:
+                                pass
+
+                    if want_mic:
+                        mic = self._pick_mic(p, wasapi)
+                        if mic is not None:
+                            try:
+                                mic_ch = int(mic["maxInputChannels"])
+                                mic_rate = int(mic["defaultSampleRate"])
+                                s_mic = p.open(
+                                    format=pyaudio.paInt16,
+                                    channels=mic_ch,
+                                    rate=mic_rate,
+                                    input=True,
+                                    input_device_index=int(mic["index"]),
+                                    frames_per_buffer=max(128, int(mic_rate * 0.01)),
+                                    stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_ch, mic_rate),
+                                )
+                                s_mic.start_stream()
+                                streams.append(s_mic)
+                            except Exception:
+                                pass
+            elif sd is not None:
+                all_devs = sd.query_devices()
+                def _pick_sd_dev(wanted_name: str, is_lb: bool):
+                    cands = [(i, d) for i, d in enumerate(all_devs) if int(d.get("max_input_channels", 0)) > 0]
+                    if wanted_name:
+                        for i, d in cands:
+                            if wanted_name in str(d.get("name", "")):
+                                return i, d
+                    if is_lb:
+                        for i, d in cands:
+                            if any(k in str(d.get("name", "")).lower() for k in ("blackhole", "soundflower", "loopback", "virtual")):
+                                return i, d
+                        return None
+                    try:
+                        def_in = sd.default.device[0]
+                        if def_in is not None and def_in >= 0:
+                            return int(def_in), all_devs[int(def_in)]
+                    except Exception:
+                        pass
+                    return cands[0] if cands else None
+
                 if want_lb:
-                    lb = self._pick_loopback(p, wasapi)
-                    if lb is not None:
+                    picked = _pick_sd_dev(self.loopback_name, True)
+                    if picked is not None:
+                        idx, d = picked
                         try:
-                            lb_ch = int(lb["maxInputChannels"])
-                            lb_rate = int(lb["defaultSampleRate"])
-                            s_lb = p.open(
-                                format=pyaudio.paInt16,
-                                channels=lb_ch,
-                                rate=lb_rate,
-                                input=True,
-                                input_device_index=int(lb["index"]),
-                                frames_per_buffer=max(128, int(lb_rate * 0.01)),
-                                stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_ch, lb_rate),
+                            in_ch = min(2, max(1, int(d.get("max_input_channels", 2))))
+                            in_rate = int(d.get("default_samplerate", 48000))
+                            s_lb = sd.RawInputStream(
+                                samplerate=in_rate, channels=in_ch, dtype="int16",
+                                device=idx, blocksize=max(128, int(in_rate * 0.01)),
+                                callback=_make_sd_cb(lb_buf, lb_lock, lb_len, in_ch, in_rate),
                             )
-                            s_lb.start_stream()
+                            s_lb.start()
                             streams.append(s_lb)
                         except Exception:
                             pass
-
                 if want_mic:
-                    mic = self._pick_mic(p, wasapi)
-                    if mic is not None:
+                    picked = _pick_sd_dev(self.mic_name, False)
+                    if picked is not None:
+                        idx, d = picked
                         try:
-                            mic_ch = int(mic["maxInputChannels"])
-                            mic_rate = int(mic["defaultSampleRate"])
-                            s_mic = p.open(
-                                format=pyaudio.paInt16,
-                                channels=mic_ch,
-                                rate=mic_rate,
-                                input=True,
-                                input_device_index=int(mic["index"]),
-                                frames_per_buffer=max(128, int(mic_rate * 0.01)),
-                                stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_ch, mic_rate),
+                            in_ch = min(2, max(1, int(d.get("max_input_channels", 1))))
+                            in_rate = int(d.get("default_samplerate", 48000))
+                            s_mic = sd.RawInputStream(
+                                samplerate=in_rate, channels=in_ch, dtype="int16",
+                                device=idx, blocksize=max(128, int(in_rate * 0.01)),
+                                callback=_make_sd_cb(mic_buf, mic_lock, mic_len, in_ch, in_rate),
                             )
-                            s_mic.start_stream()
+                            s_mic.start()
                             streams.append(s_mic)
                         except Exception:
                             pass
@@ -581,7 +726,10 @@ class WasapiDualAudioFeeder:
                         pass
             for st in streams:
                 try:
-                    st.stop_stream()
+                    if hasattr(st, "stop_stream"):
+                        st.stop_stream()
+                    else:
+                        st.stop()
                     st.close()
                 except Exception:
                     pass
@@ -729,6 +877,88 @@ def finalize_mp4_metadata(mp4_path: Path) -> bool:
             _FINALIZING_PATHS.discard(key)
 
 
+def _make_pipe_path(prefix: str) -> str:
+    tag = f"{prefix}_{os.getpid()}_{int(time.time()*1000)%100000}"
+    if IS_WIN:
+        return rf"\\.\pipe\{tag}"
+    return f"/tmp/{tag}.fifo"
+
+
+def _video_encode_args(
+    codec: str,
+    fps: int,
+    gop: int,
+    bitrate: str,
+    maxrate: str,
+    bufsize: str,
+    is_record: bool = False,
+    rec_cq: str = "21",
+    rec_preset: str = "p4",
+) -> list[str]:
+    """Cross-platform hardware video encoder flags (Windows NVENC / macOS VideoToolbox)."""
+    if IS_MAC:
+        vt_codec = "hevc_videotoolbox" if "hevc" in (codec or "").lower() else "h264_videotoolbox"
+        args = [
+            "-fps_mode", "cfr",
+            "-r", str(fps),
+            "-c:v", vt_codec,
+            "-allow_sw", "1",
+        ]
+        if not is_record:
+            args += ["-realtime", "1", "-b:v", bitrate]
+        else:
+            args += ["-b:v", maxrate]
+        args += [
+            "-maxrate", maxrate,
+            "-bufsize", bufsize,
+            "-g", str(gop),
+            "-bf", "0",
+            "-profile:v", "high" if vt_codec == "h264_videotoolbox" else "main",
+        ]
+        return args
+
+    # Windows NVIDIA NVENC hardware encoding
+    nv_codec = "hevc_nvenc" if "hevc" in (codec or "").lower() else "h264_nvenc"
+    if is_record:
+        return [
+            "-fps_mode", "cfr",
+            "-r", str(fps),
+            "-c:v", nv_codec,
+            "-preset", rec_preset,
+            "-zerolatency", "1",
+            "-rc-lookahead", "0",
+            "-rc", "vbr",
+            "-cq", rec_cq,
+            "-b:v", "0",
+            "-maxrate", maxrate,
+            "-bufsize", bufsize,
+            "-g", str(gop),
+            "-bf", "0",
+            "-forced-idr", "1",
+            "-profile:v", "high" if nv_codec == "h264_nvenc" else "main",
+        ]
+    return [
+        "-fps_mode", "cfr",
+        "-r", str(fps),
+        "-c:v", nv_codec,
+        "-preset", "p1",
+        "-tune", "ull",
+        "-zerolatency", "1",
+        "-rc-lookahead", "0",
+        "-spatial-aq", "0",
+        "-temporal-aq", "0",
+        "-delay", "0",
+        "-rc", "cbr",
+        "-b:v", bitrate,
+        "-maxrate", maxrate,
+        "-bufsize", bufsize,
+        "-g", str(gop),
+        "-bf", "0",
+        "-forced-idr", "1",
+        "-profile:v", "high" if nv_codec == "h264_nvenc" else "main",
+    ]
+
+
 class MediaEngine:
     """Manages 60FPS NVENC multicast casting and/or hardware MP4 screen recording."""
 
@@ -815,7 +1045,7 @@ class MediaEngine:
         wifi_pipe_reader: Optional[NamedPipeReader] = None
         if enable_wifi_sub:
             try:
-                wp_name = rf"\\.\pipe\cc_wifi_ts_{os.getpid()}_{int(time.time()*1000)%100000}"
+                wp_name = _make_pipe_path("cc_wifi_ts")
                 wifi_pipe_reader = NamedPipeReader(wp_name)
             except Exception:
                 wifi_pipe_reader = None
@@ -848,7 +1078,7 @@ class MediaEngine:
                         rec_aud_idx = next_in_idx
                         next_in_idx += 1
                     else:
-                        pname = rf"\\.\pipe\cc_rec_aud_{os.getpid()}_{int(time.time()*1000)%100000}"
+                        pname = _make_pipe_path("cc_rec_aud")
                         npw = NamedPipeWriter(pname)
                         cmd += ["-probesize", "32768", "-analyzeduration", "0", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", pname]
                         named_pipe_spec = (npw, rec_audio_mode)
@@ -867,19 +1097,58 @@ class MediaEngine:
 
         use_audio_pipe = (stdin_mode is not None) or (named_pipe_spec is not None)
 
-        # Multi-monitor capture: match ANY physical monitor to zero-copy GPU ddagrab via DXGI output_idx;
-        # fall back to gdigrab ONLY for non-DXGI / virtual monitors.
+        # Multi-monitor capture:
+        # - macOS: AVFoundation native screen capture -> Apple VideoToolbox hardware encode
+        # - Windows: Zero-copy GPU ddagrab via DXGI output_idx (fallback to gdigrab for virtual displays)
         mon_rect = cfg.get("monitor_rect")
         is_primary = cfg.get("monitor_is_primary", monitor_idx == 0)
         primary_aud_idx = cast_aud_idx if cast else rec_aud_idx
 
-        dda_idx = _resolve_dda_output_idx(mon_rect) if mon_rect else (0 if is_primary else None)
-        if dda_idx is None and (is_primary or not mon_rect):
-            dda_idx = 0
+        dda_idx = None
+        if IS_WIN:
+            dda_idx = _resolve_dda_output_idx(mon_rect) if mon_rect else (0 if is_primary else None)
+            if dda_idx is None and (is_primary or not mon_rect):
+                dda_idx = 0
 
         cast_scale = cfg.get("scale", "")
         rec_map_label = "[v2]"
-        if dda_idx is not None:
+        if IS_MAC:
+            screens = list_avfoundation_screens(ffmpeg)
+            avf_idx = screens[monitor_idx][0] if (0 <= monitor_idx < len(screens)) else (screens[0][0] if screens else monitor_idx)
+            cmd += [
+                "-f", "avfoundation",
+                "-capture_cursor", "1",
+                "-framerate", str(capture_fps),
+                "-pixel_format", "uyvy422",
+                "-i", f"{avf_idx}:none",
+            ]
+            v_in = f"{next_in_idx}:v"
+            even_f = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear"
+            if cast and record and rec_path:
+                fg_parts = [f"[{v_in}]split=2[c0][r0]"]
+                c_sc = f"scale={cast_scale}:flags=fast_bilinear" if cast_scale else even_f
+                fg_parts.append(f"[c0]{c_sc},format=yuv420p[v1]")
+                r_parts = []
+                if rec_fps != cast_fps:
+                    r_parts.append(f"fps={rec_fps}")
+                r_parts.append(f"scale={rec_scale}:flags=fast_bilinear" if rec_scale else even_f)
+                r_parts.append("format=yuv420p")
+                fg_parts.append(f"[r0]{','.join(r_parts)}[v2]")
+                rec_map_label = "[v2]"
+                cmd += ["-filter_complex", ";".join(fg_parts), "-map", "[v1]"]
+            elif enable_wifi_sub:
+                fg_parts = [f"[{v_in}]split=2[c0][w0]"]
+                c_sc = f"scale={cast_scale}:flags=fast_bilinear" if cast_scale else even_f
+                fg_parts.append(f"[c0]{c_sc},format=yuv420p[vout]")
+                fg_parts.append("[w0]fps=30,scale=1280:720:flags=fast_bilinear,format=yuv420p[vwifi]")
+                cmd += ["-filter_complex", ";".join(fg_parts), "-map", "[vout]"]
+            else:
+                active_scale = cast_scale if cast else rec_scale
+                s_expr = f"scale={active_scale}:flags=fast_bilinear" if active_scale else even_f
+                cmd += ["-filter_complex", f"[{v_in}]{s_expr},format=yuv420p[vout]", "-map", "[vout]"]
+            if primary_aud_idx is not None:
+                cmd += ["-map", f"{primary_aud_idx}:a"]
+        elif dda_idx is not None:
             if cast and record and rec_path:
                 fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={cast_fps}:draw_mouse=1,split=2[c0][r0]"]
                 if cast_scale:
@@ -961,47 +1230,12 @@ class MediaEngine:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
 
         if cast:
-            # NVENC true zero-latency hardware video encode (zero lookahead, zero B-frames, 0.33s IDR)
-            cmd += [
-                "-fps_mode", "cfr",
-                "-r", str(cast_fps),
-                "-c:v", codec,
-                "-preset", preset,
-                "-tune", "ull",
-                "-zerolatency", "1",
-                "-rc-lookahead", "0",
-                "-spatial-aq", "0",
-                "-temporal-aq", "0",
-                "-delay", "0",
-                "-rc", "cbr",
-                "-b:v", bitrate,
-                "-maxrate", maxrate,
-                "-bufsize", bufsize,
-                "-g", str(gop),
-                "-bf", "0",
-                "-forced-idr", "1",
-                "-profile:v", "high" if codec == "h264_nvenc" else "main",
-            ]
+            cmd += _video_encode_args(codec, cast_fps, gop, bitrate, maxrate, bufsize, is_record=False)
         else:
-            # Standalone hardware MP4 recording using user's dedicated recording quality & FPS
-            # Note: -rc-lookahead 0 -zerolatency 1 prevents NVENC from exhausting ddagrab's D3D11 texture pool!
-            cmd += [
-                "-fps_mode", "cfr",
-                "-r", str(rec_fps),
-                "-c:v", rec_codec,
-                "-preset", "p4",
-                "-zerolatency", "1",
-                "-rc-lookahead", "0",
-                "-rc", "vbr",
-                "-cq", rec_cq,
-                "-b:v", "0",
-                "-maxrate", rec_maxrate,
-                "-bufsize", rec_bufsize,
-                "-g", str(rec_gop),
-                "-bf", "0",
-                "-forced-idr", "1",
-                "-profile:v", "high" if rec_codec == "h264_nvenc" else "main",
-            ]
+            cmd += _video_encode_args(
+                rec_codec, rec_fps, rec_gop, rec_maxrate, rec_maxrate, rec_bufsize,
+                is_record=True, rec_cq=rec_cq, rec_preset="p4",
+            )
 
         if primary_aud_idx is not None:
             cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
@@ -1022,23 +1256,10 @@ class MediaEngine:
             ]
             if rec_aud_idx is not None:
                 cmd += ["-map", f"{rec_aud_idx}:a"]
-            cmd += [
-                "-fps_mode", "cfr",
-                "-r", str(rec_fps),
-                "-c:v", rec_codec,
-                "-preset", "p3",
-                "-zerolatency", "1",
-                "-rc-lookahead", "0",
-                "-rc", "vbr",
-                "-cq", rec_cq,
-                "-b:v", "0",
-                "-maxrate", rec_maxrate,
-                "-bufsize", rec_bufsize,
-                "-g", str(rec_gop),
-                "-bf", "0",
-                "-forced-idr", "1",
-                "-profile:v", "high" if rec_codec == "h264_nvenc" else "main",
-            ]
+            cmd += _video_encode_args(
+                rec_codec, rec_fps, rec_gop, rec_maxrate, rec_maxrate, rec_bufsize,
+                is_record=True, rec_cq=rec_cq, rec_preset="p3",
+            )
             if rec_aud_idx is not None:
                 cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
             if use_audio_pipe:
@@ -1056,27 +1277,10 @@ class MediaEngine:
                 ts_target,
             ]
             if enable_wifi_sub and wifi_pipe_reader is not None:
-                # Secondary ultra-lightweight 720p30 1.8M NVENC stream for campus Wi-Fi laptops!
+                # Secondary ultra-lightweight 720p30 1.8M hardware stream for campus Wi-Fi laptops!
+                cmd += ["-map", "[vwifi]"]
+                cmd += _video_encode_args("h264", 30, 30, "1800k", "2000k", "400k", is_record=False)
                 cmd += [
-                    "-map", "[vwifi]",
-                    "-fps_mode", "cfr",
-                    "-r", "30",
-                    "-c:v", "h264_nvenc",
-                    "-preset", "p1",
-                    "-tune", "ull",
-                    "-zerolatency", "1",
-                    "-rc-lookahead", "0",
-                    "-spatial-aq", "0",
-                    "-temporal-aq", "0",
-                    "-delay", "0",
-                    "-rc", "cbr",
-                    "-b:v", "1800k",
-                    "-maxrate", "2000k",
-                    "-bufsize", "400k",
-                    "-g", "30",
-                    "-bf", "0",
-                    "-forced-idr", "1",
-                    "-profile:v", "main",
                     "-max_interleave_delta", "0",
                     "-flush_packets", "1",
                     "-f", "mpegts",
@@ -1267,7 +1471,7 @@ class MediaEngine:
         wifi_pipe_reader: Optional[NamedPipeReader] = None
         if enable_wifi_sub:
             try:
-                wp_name = rf"\\.\pipe\cc_demo_wifi_{os.getpid()}_{int(time.time()*1000)%100000}"
+                wp_name = _make_pipe_path("cc_demo_wifi")
                 wifi_pipe_reader = NamedPipeReader(wp_name)
             except Exception:
                 wifi_pipe_reader = None
@@ -1295,24 +1499,8 @@ class MediaEngine:
                 "-map", "[vwired]",
             ]
 
+        cmd += _video_encode_args(codec, 30, 30, "10M", "12M", "800k", is_record=False)
         cmd += [
-            "-fps_mode", "cfr", "-r", "30",
-            "-c:v", codec,
-            "-preset", "p1",
-            "-tune", "ull",
-            "-zerolatency", "1",
-            "-rc-lookahead", "0",
-            "-spatial-aq", "0",
-            "-temporal-aq", "0",
-            "-delay", "0",
-            "-rc", "cbr",
-            "-b:v", "10M",
-            "-maxrate", "12M",
-            "-bufsize", "800k",
-            "-g", "30",
-            "-bf", "0",
-            "-forced-idr", "1",
-            "-profile:v", "high" if codec == "h264_nvenc" else "main",
             "-max_interleave_delta", "0",
             "-flush_packets", "1",
             "-f", "mpegts",
@@ -1322,25 +1510,9 @@ class MediaEngine:
             ts_target,
         ]
         if enable_wifi_sub and wifi_pipe_reader is not None:
+            cmd += ["-map", "[vwifi]"]
+            cmd += _video_encode_args("h264", 30, 30, "1800k", "2000k", "400k", is_record=False)
             cmd += [
-                "-map", "[vwifi]",
-                "-fps_mode", "cfr", "-r", "30",
-                "-c:v", "h264_nvenc",
-                "-preset", "p1",
-                "-tune", "ull",
-                "-zerolatency", "1",
-                "-rc-lookahead", "0",
-                "-spatial-aq", "0",
-                "-temporal-aq", "0",
-                "-delay", "0",
-                "-rc", "cbr",
-                "-b:v", "1800k",
-                "-maxrate", "2000k",
-                "-bufsize", "400k",
-                "-g", "30",
-                "-bf", "0",
-                "-forced-idr", "1",
-                "-profile:v", "main",
                 "-max_interleave_delta", "0",
                 "-flush_packets", "1",
                 "-f", "mpegts",

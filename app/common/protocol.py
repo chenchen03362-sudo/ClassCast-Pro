@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.4"
+APP_VERSION = "v7.5"
 
 
 def channel_to_multicast_ip(channel: int) -> str:
@@ -34,7 +34,7 @@ DEFAULT_CONFIG = {
     "ttl": 4,
     "monitor_index": 0,
     "fps": 60,
-    "codec": "h264_nvenc",
+    "codec": "h264_videotoolbox" if sys.platform == "darwin" else "h264_nvenc",
     "bitrate": "16M",
     "maxrate": "18M",
     "bufsize": "1M",
@@ -67,7 +67,12 @@ def get_app_root() -> Path:
 
 
 def get_config_path() -> Path:
-    base = Path(os.environ.get("APPDATA", str(Path.home()))) / "ClassCastPro"
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support" / "ClassCastPro"
+    elif os.name == "nt":
+        base = Path(os.environ.get("APPDATA", str(Path.home()))) / "ClassCastPro"
+    else:
+        base = Path.home() / ".config" / "ClassCastPro"
     try:
         base.mkdir(parents=True, exist_ok=True)
         return base / "classcast_config.json"
@@ -129,17 +134,40 @@ def normalize_mac(mac: str) -> str:
 
 
 def resolve_mac_via_arp(ip: str) -> str:
-    """Resolve an IPv4 address on the LAN (or local NIC) to its MAC address via Windows SendARP."""
-    if os.name != "nt" or not ip or ip.startswith("127."):
+    """Resolve an IPv4 address on the LAN (or local NIC) to its MAC address on Windows or macOS."""
+    if not ip or ip.startswith("127."):
         return ""
+    if os.name == "nt":
+        try:
+            dest_ip = struct.unpack("<I", socket.inet_aton(ip))[0]
+            mac_buf = (ctypes.c_ubyte * 6)()
+            mac_len = ctypes.c_ulong(6)
+            iphlpapi = ctypes.windll.iphlpapi
+            res = iphlpapi.SendARP(ctypes.c_ulong(dest_ip), ctypes.c_ulong(0), ctypes.byref(mac_buf), ctypes.byref(mac_len))
+            if res == 0 and mac_len.value == 6:
+                return ":".join(f"{b:02X}" for b in mac_buf)
+        except Exception:
+            pass
+        return ""
+    # macOS / POSIX: arp -n <ip> (and ifconfig for local IP)
     try:
-        dest_ip = struct.unpack("<I", socket.inet_aton(ip))[0]
-        mac_buf = (ctypes.c_ubyte * 6)()
-        mac_len = ctypes.c_ulong(6)
-        iphlpapi = ctypes.windll.iphlpapi
-        res = iphlpapi.SendARP(ctypes.c_ulong(dest_ip), ctypes.c_ulong(0), ctypes.byref(mac_buf), ctypes.byref(mac_len))
-        if res == 0 and mac_len.value == 6:
-            return ":".join(f"{b:02X}" for b in mac_buf)
+        import subprocess
+        out = subprocess.check_output(["arp", "-n", ip], timeout=2.0).decode("utf-8", "ignore")
+        m = re.search(r"([0-9a-fA-F]{1,2}(?::[0-9a-fA-F]{1,2}){5})", out)
+        if m:
+            parts = [p.zfill(2).upper() for p in m.group(1).split(":")]
+            return normalize_mac(":".join(parts))
+        out_if = subprocess.check_output(["ifconfig"], timeout=2.0).decode("utf-8", "ignore")
+        cur_mac = ""
+        for line in out_if.splitlines():
+            if not line.startswith(("\t", " ")):
+                cur_mac = ""
+            m_eth = re.search(r"ether\s+([0-9a-fA-F:]{11,17})", line)
+            if m_eth:
+                cur_mac = m_eth.group(1)
+            if f"inet {ip} " in line and cur_mac:
+                parts = [p.zfill(2).upper() for p in cur_mac.split(":")]
+                return normalize_mac(":".join(parts))
     except Exception:
         pass
     return ""

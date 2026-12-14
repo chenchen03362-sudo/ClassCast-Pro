@@ -1,11 +1,11 @@
 import ctypes
-import ctypes.wintypes as wt
 import http.client
 import json
 import os
 import queue
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -29,9 +29,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.platform_utils import IS_WIN, find_mpv_bin
 from common.protocol import get_app_root
-
-user32 = ctypes.windll.user32
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
@@ -41,37 +40,56 @@ WM_SYSKEYUP = 0x0105
 LLKHF_EXTENDED = 0x0001
 LLKHF_INJECTED = 0x0010
 
+user32 = None
+if IS_WIN:
+    import ctypes.wintypes as wt
 
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wt.DWORD),
-        ("scanCode", wt.DWORD),
-        ("flags", wt.DWORD),
-        ("time", wt.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
+    user32 = ctypes.windll.user32
+
+    class KBDLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("vkCode", wt.DWORD),
+            ("scanCode", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM, wt.LPARAM)
+
+    user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
+    user32.SetWindowsHookExW.restype = wt.HHOOK
+    user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
+    user32.CallNextHookEx.restype = ctypes.c_longlong
+    user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
+    user32.UnhookWindowsHookEx.restype = wt.BOOL
+    user32.GetForegroundWindow.restype = wt.HWND
 
 
-HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM, wt.LPARAM)
-
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
-user32.SetWindowsHookExW.restype = wt.HHOOK
-user32.CallNextHookEx.argtypes = [wt.HHOOK, ctypes.c_int, wt.WPARAM, wt.LPARAM]
-user32.CallNextHookEx.restype = ctypes.c_longlong
-user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
-user32.UnhookWindowsHookEx.restype = wt.BOOL
-user32.GetForegroundWindow.restype = wt.HWND
+def _qt_key_to_vk(key: int) -> int:
+    """Translate Qt.Key values to Windows VK codes for cross-platform macOS -> Student keyboard control."""
+    if 0x30 <= key <= 0x39 or 0x41 <= key <= 0x5A:
+        return key
+    mapping = {
+        Qt.Key_Return: 0x0D, Qt.Key_Enter: 0x0D, Qt.Key_Escape: 0x1B, Qt.Key_Tab: 0x09,
+        Qt.Key_Backspace: 0x08, Qt.Key_Space: 0x20, Qt.Key_Delete: 0x2E,
+        Qt.Key_Left: 0x25, Qt.Key_Up: 0x26, Qt.Key_Right: 0x27, Qt.Key_Down: 0x28,
+        Qt.Key_Home: 0x24, Qt.Key_End: 0x23, Qt.Key_PageUp: 0x21, Qt.Key_PageDown: 0x22,
+        Qt.Key_Shift: 0x10, Qt.Key_Control: 0x11, Qt.Key_Alt: 0x12, Qt.Key_Meta: 0x5B,
+        Qt.Key_CapsLock: 0x14, Qt.Key_Comma: 0xBC, Qt.Key_Period: 0xBE, Qt.Key_Slash: 0xBF,
+        Qt.Key_Semicolon: 0xBA, Qt.Key_Apostrophe: 0xDE, Qt.Key_BracketLeft: 0xDB,
+        Qt.Key_BracketRight: 0xDD, Qt.Key_Backslash: 0xDC, Qt.Key_Minus: 0xBD, Qt.Key_Equal: 0xBB,
+        Qt.Key_QuoteLeft: 0xC0,
+        Qt.Key_F1: 0x70, Qt.Key_F2: 0x71, Qt.Key_F3: 0x72, Qt.Key_F4: 0x73,
+        Qt.Key_F5: 0x74, Qt.Key_F6: 0x75, Qt.Key_F7: 0x76, Qt.Key_F8: 0x77,
+        Qt.Key_F9: 0x78, Qt.Key_F10: 0x79, Qt.Key_F11: 0x7A, Qt.Key_F12: 0x7B,
+    }
+    return mapping.get(key, 0)
 
 
 def find_teacher_mpv() -> Path:
-    root = get_app_root()
-    for cand in [
-        root / "mpv" / "mpv.exe",
-        root.parent / "student" / "mpv" / "mpv.exe",
-    ]:
-        if cand.exists():
-            return cand
-    return root / "mpv" / "mpv.exe"
+    found = find_mpv_bin(get_app_root())
+    return found if found is not None else (get_app_root() / "mpv" / ("mpv.exe" if IS_WIN else "mpv"))
 
 
 class DirectPcmAudioPlayer:
@@ -101,10 +119,20 @@ class DirectPcmAudioPlayer:
                 pass
 
     def _run(self) -> None:
-        try:
-            import pyaudiowpatch as pyaudio
-        except Exception:
-            return
+        use_pa = False
+        pyaudio = None
+        sd = None
+        if IS_WIN:
+            try:
+                import pyaudiowpatch as pyaudio
+                use_pa = True
+            except Exception:
+                pass
+        if not use_pa:
+            try:
+                import sounddevice as sd
+            except Exception:
+                return
         parsed = urllib.parse.urlparse(self.url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 12346
@@ -123,39 +151,67 @@ class DirectPcmAudioPlayer:
                 return
             if stream is not None:
                 try:
-                    stream.stop_stream()
+                    if use_pa:
+                        stream.stop_stream()
+                    else:
+                        stream.stop()
                     stream.close()
                 except Exception:
                     pass
                 stream = None
-            if p is None:
-                p = pyaudio.PyAudio()
             fb = max(2, ch * 2)
             chunk_frames = max(120, sr // 100)  # 10ms
 
-            def _cb(in_data, frame_count, time_info, status):
-                need = frame_count * fb
-                with self._lock:
-                    avail = len(self._buf)
-                    if avail >= need:
-                        out = bytes(self._buf[:need])
-                        del self._buf[:need]
-                    elif avail > 0:
-                        out = bytes(self._buf) + (b"\x00" * (need - avail))
-                        self._buf.clear()
-                    else:
-                        out = b"\x00" * need
-                return (out, pyaudio.paContinue)
+            if use_pa and pyaudio is not None:
+                if p is None:
+                    p = pyaudio.PyAudio()
 
-            stream = p.open(
-                format=pyaudio.paInt16,
-                channels=ch,
-                rate=sr,
-                output=True,
-                frames_per_buffer=chunk_frames,
-                stream_callback=_cb,
-            )
-            stream.start_stream()
+                def _cb(in_data, frame_count, time_info, status):
+                    need = frame_count * fb
+                    with self._lock:
+                        avail = len(self._buf)
+                        if avail >= need:
+                            out = bytes(self._buf[:need])
+                            del self._buf[:need]
+                        elif avail > 0:
+                            out = bytes(self._buf) + (b"\x00" * (need - avail))
+                            self._buf.clear()
+                        else:
+                            out = b"\x00" * need
+                    return (out, pyaudio.paContinue)
+
+                stream = p.open(
+                    format=pyaudio.paInt16,
+                    channels=ch,
+                    rate=sr,
+                    output=True,
+                    frames_per_buffer=chunk_frames,
+                    stream_callback=_cb,
+                )
+                stream.start_stream()
+            elif sd is not None:
+                def _sd_cb(outdata, frames, time_info, status):
+                    need = frames * fb
+                    with self._lock:
+                        avail = len(self._buf)
+                        if avail >= need:
+                            out = bytes(self._buf[:need])
+                            del self._buf[:need]
+                        elif avail > 0:
+                            out = bytes(self._buf) + (b"\x00" * (need - avail))
+                            self._buf.clear()
+                        else:
+                            out = b"\x00" * need
+                    outdata[:] = out
+
+                stream = sd.RawOutputStream(
+                    samplerate=sr,
+                    channels=ch,
+                    dtype="int16",
+                    blocksize=chunk_frames,
+                    callback=_sd_cb,
+                )
+                stream.start()
             opened_spec = (sr, ch)
 
         try:
@@ -213,7 +269,10 @@ class DirectPcmAudioPlayer:
         finally:
             if stream is not None:
                 try:
-                    stream.stop_stream()
+                    if use_pa:
+                        stream.stop_stream()
+                    else:
+                        stream.stop()
                     stream.close()
                 except Exception:
                     pass
@@ -582,6 +641,8 @@ class RemoteControlDialog(QDialog):
                 pass
 
     def _install_kb_hook(self):
+        if not IS_WIN or user32 is None:
+            return
         try:
             def _ll_cb(nCode, wParam, lParam):
                 if nCode == 0 and self.control_enabled and not self._stop.is_set():
@@ -610,7 +671,7 @@ class RemoteControlDialog(QDialog):
             self._hook_handle = None
 
     def _uninstall_kb_hook(self):
-        if self._hook_handle:
+        if self._hook_handle and user32 is not None:
             try:
                 user32.UnhookWindowsHookEx(self._hook_handle)
             except Exception:
@@ -766,6 +827,16 @@ class RemoteControlDialog(QDialog):
             elif etype == event.Type.Wheel:
                 delta = event.angleDelta().y()
                 self._send_input({"type": "wheel", "delta": delta})
+            elif not IS_WIN and etype == event.Type.KeyPress:
+                vk = _qt_key_to_vk(event.key())
+                if vk:
+                    self._send_input({"type": "key_down", "vk": vk, "scan": 0, "ext": False})
+                    return True
+            elif not IS_WIN and etype == event.Type.KeyRelease:
+                vk = _qt_key_to_vk(event.key())
+                if vk:
+                    self._send_input({"type": "key_up", "vk": vk, "scan": 0, "ext": False})
+                    return True
         return super().eventFilter(obj, event)
 
     def changeEvent(self, event):
