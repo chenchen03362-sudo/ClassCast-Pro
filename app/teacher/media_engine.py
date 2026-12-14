@@ -535,23 +535,29 @@ class WasapiDualAudioFeeder:
                     wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
                     if want_lb:
                         lb = self._pick_loopback(p, wasapi)
-                        if lb is not None:
+                        lb_cands = [lb] if lb is not None else []
+                        if not self.loopback_name:
+                            for d in p.get_loopback_device_info_generator():
+                                if all(int(d["index"]) != int(x["index"]) for x in lb_cands):
+                                    lb_cands.append(d)
+                        for cand in lb_cands:
                             try:
-                                lb_ch = int(lb["maxInputChannels"])
-                                lb_rate = int(lb["defaultSampleRate"])
+                                lb_ch = int(cand["maxInputChannels"])
+                                lb_rate = int(cand["defaultSampleRate"])
                                 s_lb = p.open(
                                     format=pyaudio.paInt16,
                                     channels=lb_ch,
                                     rate=lb_rate,
                                     input=True,
-                                    input_device_index=int(lb["index"]),
+                                    input_device_index=int(cand["index"]),
                                     frames_per_buffer=max(128, int(lb_rate * 0.01)),
                                     stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_ch, lb_rate),
                                 )
                                 s_lb.start_stream()
                                 streams.append(s_lb)
+                                break
                             except Exception:
-                                pass
+                                continue
 
                     if want_mic:
                         mic = self._pick_mic(p, wasapi)

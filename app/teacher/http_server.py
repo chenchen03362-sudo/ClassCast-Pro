@@ -114,11 +114,6 @@ class TeacherHttpServer:
         self._stu_lock = threading.Lock()
         self._stu_relay_ev: Optional[threading.Event] = None
         self._stu_relay_gen: int = 0
-
-    def set_channel_redirect(self, old_channel: int, new_channel: int, duration: float = 8.0) -> None:
-        """Keep a short migration window so students still heartbeating on old_channel smoothly switch."""
-        with self._lock:
-            self._channel_redirect = (int(old_channel), int(new_channel), time.time() + max(1.0, float(duration)))
         self._stu_relay_resp = None
         self._stu_relay_ip: Optional[str] = None
         self._cmd_lock = threading.Lock()
@@ -131,6 +126,11 @@ class TeacherHttpServer:
         self._rev_input_qs: dict[str, queue.Queue] = {}  # ip -> Queue of input event dicts
         self._rev_audio_qs: dict[str, set[queue.Queue]] = {}  # ip -> set of PCM subscriber queues
         self._server: Optional[ThreadingHTTPServer] = None
+
+    def set_channel_redirect(self, old_channel: int, new_channel: int, duration: float = 8.0) -> None:
+        """Keep a short migration window so students still heartbeating on old_channel smoothly switch."""
+        with self._lock:
+            self._channel_redirect = (int(old_channel), int(new_channel), time.time() + max(1.0, float(duration)))
 
     def _get_rev_cond(self, ip: str) -> threading.Condition:
         with self._rev_lock:

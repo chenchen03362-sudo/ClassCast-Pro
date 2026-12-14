@@ -204,7 +204,8 @@ class StudentNvencStreamer:
             ff = find_ffmpeg()
             if ff.exists():
                 self._detect_profile(ff)
-            self._detect_audio()
+            # Do NOT call _detect_audio() (PyAudio.terminate()) at boot: Pa_Terminate() is process-global
+            # and would kill any concurrent StudentPcmHub WASAPI stream!
         except Exception:
             pass
 
@@ -1031,46 +1032,53 @@ class StudentPcmHub:
 
                 p = pyaudio.PyAudio()
                 wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-                default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-                loopback = None
-                for dev in p.get_loopback_device_info_generator():
-                    if default_spk["name"] in dev["name"]:
-                        loopback = dev
-                        break
-                if loopback is None:
-                    for dev in p.get_loopback_device_info_generator():
-                        loopback = dev
-                        break
-                if loopback is None:
-                    return
+                try:
+                    default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+                    def_name = str(default_spk.get("name", ""))
+                except Exception:
+                    def_name = ""
 
-                in_rate = int(loopback["defaultSampleRate"])
-                in_ch = int(loopback["maxInputChannels"])
+                # Try default speaker loopback first; if that device throws WASAPI host error (-9999),
+                # automatically fall back to other available WASAPI loopbacks instead of hanging clients!
+                all_lbs = list(p.get_loopback_device_info_generator())
+                ordered_lbs = [d for d in all_lbs if def_name and def_name in str(d.get("name", ""))]
+                ordered_lbs += [d for d in all_lbs if d not in ordered_lbs]
 
-                def _cb(in_data, frame_count, time_info, status):
+                for cand in ordered_lbs:
                     try:
-                        st = self._to_stereo_48k(in_data, in_ch, in_rate, target_rate)
-                        if len(st) > 0:
-                            with ring_lock:
-                                ring.append(st)
-                                ring_len[0] += len(st)
-                                while ring_len[0] > max_buf_frames and len(ring) > 1:
-                                    dropped = ring.popleft()
-                                    ring_len[0] -= len(dropped)
-                    except Exception:
-                        pass
-                    return (None, pyaudio.paContinue)
+                        c_rate = int(cand["defaultSampleRate"])
+                        c_ch = int(cand["maxInputChannels"])
 
-                stream = p.open(
-                    format=pyaudio.paInt16,
-                    channels=in_ch,
-                    rate=in_rate,
-                    input=True,
-                    input_device_index=int(loopback["index"]),
-                    frames_per_buffer=max(128, int(in_rate * 0.01)),
-                    stream_callback=_cb,
-                )
-                stream.start_stream()
+                        def _make_cb(ch_v=c_ch, rate_v=c_rate):
+                            def _cb(in_data, frame_count, time_info, status):
+                                try:
+                                    st = self._to_stereo_48k(in_data, ch_v, rate_v, target_rate)
+                                    if len(st) > 0:
+                                        with ring_lock:
+                                            ring.append(st)
+                                            ring_len[0] += len(st)
+                                            while ring_len[0] > max_buf_frames and len(ring) > 1:
+                                                dropped = ring.popleft()
+                                                ring_len[0] -= len(dropped)
+                                except Exception:
+                                    pass
+                                return (None, pyaudio.paContinue)
+                            return _cb
+
+                        st_try = p.open(
+                            format=pyaudio.paInt16,
+                            channels=c_ch,
+                            rate=c_rate,
+                            input=True,
+                            input_device_index=int(cand["index"]),
+                            frames_per_buffer=max(128, int(c_rate * 0.01)),
+                            stream_callback=_make_cb(),
+                        )
+                        st_try.start_stream()
+                        stream = st_try
+                        break
+                    except Exception:
+                        continue
 
                 try:
                     _winmm = ctypes.windll.winmm
