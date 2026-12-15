@@ -333,7 +333,8 @@ class LiveScreenCanvas(QWidget):
         ox = (bw - pw) // 2
         oy = (bh - ph) // 2
         self.draw_rect = QRect(ox, oy, max(1, pw), max(1, ph))
-        p.setRenderHint(QPainter.SmoothPixmapTransform, False)
+        # High-quality smooth scaling so 1080p/2K text stays razor-sharp when viewed inside any window size!
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.drawImage(self.draw_rect, img)
 
 

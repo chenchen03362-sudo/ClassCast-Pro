@@ -89,9 +89,11 @@ WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
 LLKHF_ALTDOWN = 0x0020
 HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_SHOWWINDOW = 0x0040
+SWP_NOACTIVATE = 0x0010
 
 user32 = None
 if IS_WIN:
@@ -132,6 +134,42 @@ if IS_WIN:
     user32.IsWindowVisible.restype = wt.BOOL
     user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
     user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    user32.AttachThreadInput.restype = wt.BOOL
+    user32.BringWindowToTop.argtypes = [wt.HWND]
+    user32.BringWindowToTop.restype = wt.BOOL
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetCurrentThreadId.restype = wt.DWORD
+
+
+def _bring_dialog_to_front(widget: QWidget) -> None:
+    """Reliably surface & focus a student popup above all windows WITHOUT leaving it permanently topmost
+    (permanent WS_EX_TOPMOST traps native Windows QFileDialog/QMessageBox behind the parent dialog!).
+    """
+    widget.showNormal()
+    widget.show()
+    widget.raise_()
+    widget.activateWindow()
+    if IS_WIN and user32 is not None:
+        try:
+            hwnd = int(widget.winId())
+            fg = user32.GetForegroundWindow()
+            cur_tid = kernel32.GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            attached = False
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(fg_tid, cur_tid, True))
+            try:
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+        except Exception:
+            pass
 
 
 def _find_window_by_pid(pid: int) -> int:
@@ -1351,11 +1389,11 @@ class RemoteControlServer:
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                 qual = qs.get("q", ["hd"])[0]
                 if qual == "fast":
-                    max_w, jpeg_q = 1280, 65
+                    max_w, jpeg_q, sub = 1280, 74, 1
                 elif qual == "ultra":
-                    max_w, jpeg_q = 0, 84
+                    max_w, jpeg_q, sub = 0, 92, 0
                 else:
-                    max_w, jpeg_q = 0, 68
+                    max_w, jpeg_q, sub = 0, 84, 0
                 try:
                     self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 except Exception:
@@ -1377,9 +1415,9 @@ class RemoteControlServer:
                             img = capture_screen_pil(sct=sct)
                             if max_w and img.width > max_w:
                                 nh = int(img.height * (max_w / float(img.width)))
-                                img = img.resize((max_w, nh), Image.Resampling.NEAREST)
+                                img = img.resize((max_w, nh), Image.Resampling.BILINEAR)
                             buf = io.BytesIO()
-                            img.save(buf, format="JPEG", quality=jpeg_q, subsampling=2)
+                            img.save(buf, format="JPEG", quality=jpeg_q, subsampling=sub)
                             jpg = buf.getvalue()
                             packet = (
                                 b"--frame\r\n"
@@ -1531,34 +1569,44 @@ class HomeworkSubmitDialog(QDialog):
         self.item_groups: list[list[tuple[str, str]]] = []
         self._uploading = False
         self.setWindowTitle("提交作业给老师")
-        self.resize(500, 360)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
-        self.setStyleSheet("background: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei UI';")
+        self.resize(520, 390)
+        # Do NOT keep permanent WindowStaysOnTopHint: on Windows a topmost QDialog traps native
+        # QFileDialog/QMessageBox behind itself, leaving the submit popup completely unclickable!
+        self.setWindowFlags(self.windowFlags() & ~Qt.WindowStaysOnTopHint)
+        self.setAcceptDrops(True)
+        self.setStyleSheet(
+            "QDialog { background: #0f172a; color: #f8fafc; font-family: 'PingFang SC', 'Microsoft YaHei UI', sans-serif; }"
+            "QLabel { color: #e2e8f0; }"
+            "QListWidget { background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 4px; }"
+            "QPushButton { background: #334155; color: #ffffff; border: 1px solid #475569; padding: 8px 12px; border-radius: 6px; font-weight: 600; }"
+            "QPushButton:hover { background: #475569; }"
+            "QPushButton:pressed { background: #1e293b; }"
+            "QPushButton:disabled { background: #1e293b; color: #64748b; }"
+        )
 
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("请选择要提交的作业文件（支持多选及大视频流式上传）："))
+        lay.addWidget(QLabel("请选择或直接拖入要提交的作业文件/文件夹（支持多选及大视频流式上传）："))
         self.lst = QListWidget()
-        self.lst.setStyleSheet("background: #1e293b; border: 1px solid #334155;")
         lay.addWidget(self.lst, 1)
 
         row = QHBoxLayout()
         self.btn_add = QPushButton("添加文件...")
-        self.btn_add.setStyleSheet("background: #334155; padding: 8px; border-radius: 5px;")
+        self.btn_add.setCursor(Qt.PointingHandCursor)
         self.btn_add.clicked.connect(self._pick_files)
         row.addWidget(self.btn_add, 1)
 
         self.btn_add_dir = QPushButton("添加文件夹...")
-        self.btn_add_dir.setStyleSheet("background: #334155; padding: 8px; border-radius: 5px;")
+        self.btn_add_dir.setCursor(Qt.PointingHandCursor)
         self.btn_add_dir.clicked.connect(self._pick_folder)
         row.addWidget(self.btn_add_dir, 1)
 
         self.btn_rm = QPushButton("移除选中")
-        self.btn_rm.setStyleSheet("background: #475569; padding: 8px; border-radius: 5px;")
+        self.btn_rm.setCursor(Qt.PointingHandCursor)
         self.btn_rm.clicked.connect(self._remove_selected)
         row.addWidget(self.btn_rm)
         lay.addLayout(row)
 
-        self.lbl_prog = QLabel("就绪")
+        self.lbl_prog = QLabel("就绪（可直接点击「添加文件」或将文件/文件夹拖进窗口）")
         self.lbl_prog.setStyleSheet("color: #94a3b8; font-size: 12px;")
         lay.addWidget(self.lbl_prog)
 
@@ -1566,18 +1614,66 @@ class HomeworkSubmitDialog(QDialog):
         self.prog.setRange(0, 100)
         self.prog.setValue(0)
         self.prog.setStyleSheet(
-            "QProgressBar { background: #1e293b; border: 1px solid #334155; border-radius: 4px; text-align: center; height: 18px; }"
+            "QProgressBar { background: #1e293b; border: 1px solid #334155; border-radius: 4px; text-align: center; height: 18px; color: #ffffff; }"
             "QProgressBar::chunk { background: #2563eb; border-radius: 3px; }"
         )
         lay.addWidget(self.prog)
 
-        self.btn_send = QPushButton("📤 一键提交给老师")
-        self.btn_send.setStyleSheet("background: #2563eb; font-weight: bold; padding: 10px; border-radius: 5px;")
+        self.btn_send = QPushButton("一键提交给老师")
+        self.btn_send.setCursor(Qt.PointingHandCursor)
+        self.btn_send.setStyleSheet(
+            "QPushButton { background: #2563eb; color: #ffffff; border: none; font-weight: bold; padding: 10px; border-radius: 6px; font-size: 14px; }"
+            "QPushButton:hover { background: #1d4ed8; }"
+            "QPushButton:pressed { background: #1e40af; }"
+            "QPushButton:disabled { background: #334155; color: #94a3b8; }"
+        )
         self.btn_send.clicked.connect(self._upload_all)
         lay.addWidget(self.btn_send)
 
         self.progress_changed.connect(self._on_progress)
         self.upload_finished.connect(self._on_finished)
+
+    def dragEnterEvent(self, event):
+        if not self._uploading and event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        if self._uploading or not event.mimeData().hasUrls():
+            return
+        paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        self._add_local_paths(paths)
+        event.acceptProposedAction()
+
+    def _add_local_paths(self, paths: list[str]) -> None:
+        seen = self._existing_entries()
+        for raw in paths:
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.is_file():
+                entry = (p.name, str(p))
+                if entry not in seen:
+                    seen.add(entry)
+                    self.item_groups.append([entry])
+                    sz_mb = p.stat().st_size / (1024 * 1024)
+                    self.lst.addItem(f"[文件] {p.name}  ({sz_mb:.1f} MB)")
+            elif p.is_dir():
+                group: list[tuple[str, str]] = []
+                for dirpath, _dirnames, filenames in os.walk(p):
+                    dp = Path(dirpath)
+                    rel_dir = dp.relative_to(p).as_posix()
+                    prefix = p.name if rel_dir == "." else f"{p.name}/{rel_dir}"
+                    for fn in filenames:
+                        fp = dp / fn
+                        entry = (f"{prefix}/{fn}", str(fp))
+                        if entry not in seen:
+                            seen.add(entry)
+                            group.append(entry)
+                if group:
+                    self.item_groups.append(group)
+                    self.lst.addItem(f"[文件夹] {p.name}  (已展开 {len(group)} 个文件)")
 
     @property
     def files(self) -> list[tuple[str, str]]:
@@ -2624,12 +2720,40 @@ class StudentAgent:
     def _show_toast(self, title: str, msg: str):
         self.tray.showMessage(title, msg, QSystemTrayIcon.Information, 3000)
 
+    def _has_interactive_dialog(self) -> bool:
+        """Return True while any student-interactive popup (homework submit, poll, message, file recv) is open."""
+        if self._submit_dlg is not None and self._submit_dlg.isVisible():
+            return True
+        if self._poll_dlg is not None and self._poll_dlg.isVisible():
+            return True
+        if any(d.isVisible() for d in self._msg_dlgs):
+            return True
+        if any(d.isVisible() for d in self._recv_dlgs.values()):
+            return True
+        return False
+
+    def _demote_mpv_topmost(self) -> None:
+        """Temporarily drop mpv's HWND_TOPMOST flag so student popups & native QFileDialog stay 100% clickable."""
+        if IS_WIN and user32 is not None and self.mpv_proc and self.mpv_proc.poll() is None:
+            try:
+                hwnd = _find_window_by_pid(self.mpv_proc.pid)
+                if hwnd:
+                    user32.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            except Exception:
+                pass
+
     def _install_cast_lock_hook(self):
         if os.name != "nt" or self._lock_hook_handle is not None:
             return
         try:
             def _cb(nCode, wParam, lParam):
-                if nCode == 0 and self.casting and self.cast_locked and not self._unlock_dialog_open:
+                if (
+                    nCode == 0
+                    and self.casting
+                    and self.cast_locked
+                    and not self._unlock_dialog_open
+                    and not self._has_interactive_dialog()
+                ):
                     try:
                         kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                         vk = int(kb.vkCode)
@@ -2822,7 +2946,7 @@ class StudentAgent:
                         self._force_wifi_stream = True
                         self._mpv_safe_mode = True
                 self._launch_mpv()
-            elif self.cast_locked and not self._unlock_dialog_open:
+            elif self.cast_locked and not self._unlock_dialog_open and not self._has_interactive_dialog():
                 if IS_WIN and user32 is not None:
                     hwnd = _find_window_by_pid(self.mpv_proc.pid)
                     if hwnd:
@@ -2845,7 +2969,7 @@ class StudentAgent:
                             ),
                             daemon=True,
                         ).start()
-        elif self.overlay.isVisible() and not self.overlay._unlocking:
+        elif self.overlay.isVisible() and not self.overlay._unlocking and not self._has_interactive_dialog():
             self.overlay.raise_()
 
     def _handle_cmd_ui(self, msg: dict):
@@ -2919,16 +3043,17 @@ class StudentAgent:
 
         if cmd == "OPEN_SUBMIT_BOX":
             upload_url = msg.get("upload_url") or f"{self.teacher_http}/api/upload"
+            if self.overlay.isVisible():
+                self.overlay.hide()
+            self._demote_mpv_topmost()
             if self._submit_dlg is not None and self._submit_dlg.isVisible():
                 self._submit_dlg.upload_url = upload_url
-                self._submit_dlg.raise_()
-                self._submit_dlg.activateWindow()
+                _bring_dialog_to_front(self._submit_dlg)
                 return
             dlg = HomeworkSubmitDialog(upload_url, self.computer_name)
             self._submit_dlg = dlg
-            dlg.show()
-            dlg.raise_()
-            dlg.activateWindow()
+            dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_submit_dlg", None) if self._submit_dlg is _d else None)
+            _bring_dialog_to_front(dlg)
             return
 
         if cmd == "CLEAR_HAND":
@@ -2950,12 +3075,11 @@ class StudentAgent:
         if cmd == "SHOW_MSG":
             txt = str(msg.get("text", "") or "").strip()
             if txt:
+                self._demote_mpv_topmost()
                 dlg = MessagePopupDialog(txt)
                 self._msg_dlgs = [d for d in self._msg_dlgs if d.isVisible()]
                 self._msg_dlgs.append(dlg)
-                dlg.show()
-                dlg.raise_()
-                dlg.activateWindow()
+                _bring_dialog_to_front(dlg)
             return
 
         if cmd == "START_POLL":
@@ -2965,6 +3089,7 @@ class StudentAgent:
             multi = bool(msg.get("multi", False))
             vote_url = str(msg.get("vote_url") or f"{self.teacher_http}/api/poll_vote")
             if poll_id and question and options:
+                self._demote_mpv_topmost()
                 if self._poll_dlg is not None:
                     try:
                         self._poll_dlg.close()
@@ -2972,9 +3097,7 @@ class StudentAgent:
                         pass
                 dlg = PollVoteDialog(poll_id, question, options, multi, vote_url, self.computer_name, self.my_ip)
                 self._poll_dlg = dlg
-                dlg.show()
-                dlg.raise_()
-                dlg.activateWindow()
+                _bring_dialog_to_front(dlg)
             return
 
         if cmd == "CLOSE_POLL":

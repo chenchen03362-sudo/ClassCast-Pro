@@ -138,24 +138,59 @@ def test_4_channel_sync_multicast_and_http_redirect():
 
 
 def test_5_crash_cleanup_and_student_unlock():
-    # A. Teacher crash cleanup sends STOP_CAST, closes streams, stops auto-started recording
+    # A. Teacher crash cleanup sends STOP_CAST, closes streams; respects keep_record_on_cast_stop
     dummy = MagicMock(spec=ta.TeacherMainWindow)
     dummy._demo_student_ip = None
     dummy._open_remote_dialogs = {}
     dummy._active_cast_targets = ["ALL"]
     dummy._last_cast_stat = {"fps": "60"}
     dummy._auto_started_rec = True
+    dummy._rec_start_mono = time.monotonic() - 30.0
+    dummy._rec_seg_index = 1
+    dummy.cfg = {"keep_record_on_cast_stop": False, "record_min_seconds": 15}
     dummy.recorder = MagicMock()
     dummy.recorder.is_recording = True
     dummy.recorder.current_record_path = Path("test.mp4")
     dummy.http_srv = MagicMock()
     dummy.ctrl_sender = MagicMock()
+    dummy._stop_recording_with_min_check.side_effect = lambda msg="": ta.TeacherMainWindow._stop_recording_with_min_check(dummy, msg)
     ta.TeacherMainWindow._on_media_stopped(dummy, "exit=1: GPU lost")
     dummy.http_srv.close_all_ts_clients.assert_called_once()
     dummy.http_srv.close_all_wifi_ts_clients.assert_called_once()
     dummy.http_srv.close_all_pcm_clients.assert_called_once()
     dummy.ctrl_sender.send.assert_called_once_with("STOP_CAST", ["ALL"], repeat=3)
-    dummy.recorder.stop.assert_called_once()
+    dummy.recorder.stop.assert_called_once_with(discard=False)
+
+    # A1b. Short recording (<= 15s) MUST pass discard=True and delete the file on disk!
+    with tempfile.TemporaryDirectory(prefix="cc_short_rec_") as tmp:
+        eng_s = me.MediaEngine()
+        cfg_s = proto.load_config()
+        cfg_s["record_audio_mode"] = "none"
+        cfg_s["record_max_mb"] = 0
+        short_p = eng_s.start(cfg_s, cast=False, record=True, record_dir=Path(tmp))
+        time.sleep(1.5)
+        assert short_p.exists()
+        eng_s.stop(discard=True)
+        time.sleep(0.8)
+        assert not short_p.exists(), f"Short recording should have been discarded: {short_p}"
+
+    # A2. With keep_record_on_cast_stop=True, stopping cast keeps recording running uninterrupted!
+    dummy2 = MagicMock(spec=ta.TeacherMainWindow)
+    dummy2._demo_student_ip = None
+    dummy2._open_remote_dialogs = {}
+    dummy2._active_cast_targets = ["ALL"]
+    dummy2._active_rec_mon_idx = 0
+    dummy2._auto_started_rec = True
+    dummy2.cfg = {"keep_record_on_cast_stop": True}
+    dummy2.media = MagicMock()
+    dummy2.media.is_casting = True
+    dummy2.recorder = MagicMock()
+    dummy2.recorder.is_recording = True
+    dummy2.http_srv = MagicMock()
+    dummy2.ctrl_sender = MagicMock()
+    ta.TeacherMainWindow._toggle_cast(dummy2)
+    dummy2.media.stop.assert_called_once()
+    dummy2.recorder.stop.assert_not_called()
 
     # B. Student watchdog auto-releases fullscreen lock after 5 rapid mpv exits even with healthy heartbeat
     agent = MagicMock(spec=sa.StudentAgent)
@@ -234,7 +269,17 @@ def test_8_installer_lookup_and_labels_and_macos_script():
     sh_txt = (ROOT / "scripts" / "setup_macos.sh").read_text(encoding="utf-8")
     assert "brew install ffmpeg mpv portaudio\n" in sh_txt
     assert "sys.exit(" in sh_txt
-    print("[PASS 8] English/Chinese installer lookup, 30FPS label, and strict setup_macos.sh verified")
+
+    # v7.5.2 checks: non-topmost draggable HomeworkSubmitDialog + SmoothPixmapTransform + timer format
+    from PySide6.QtCore import Qt
+    hw_dlg = sa.HomeworkSubmitDialog("http://127.0.0.1:12345/api/upload", "STU")
+    assert not bool(hw_dlg.windowFlags() & Qt.WindowStaysOnTopHint), "Submit dialog must not stay permanently topmost!"
+    assert hw_dlg.acceptDrops() is True
+    hw_dlg.close()
+
+    assert "SmoothPixmapTransform, True" in rv_txt
+    assert ta.TeacherMainWindow._fmt_duration(3665) == "01:01:05"
+    print("[PASS 8] Installer lookup, 30FPS label, submit popup clickability, smooth remote view & timer verified")
 
 
 def main():

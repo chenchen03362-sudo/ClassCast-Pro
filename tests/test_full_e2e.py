@@ -111,7 +111,7 @@ def check_01_build_and_payloads():
             if fn.endswith(".py"):
                 py_compile.compile(os.path.join(root, fn), doraise=True)
                 py_cnt += 1
-    assert proto.APP_VERSION == "v7.5.1"
+    assert proto.APP_VERSION == "v7.5.2"
 
     # Verify built dist/ directories & embedded ZIP inside Release installers!
     t_dist = ROOT / "dist" / "ClassCast教师端"
@@ -122,8 +122,8 @@ def check_01_build_and_payloads():
         assert (d / "bin" / "ffmpeg.exe").exists(), f"Missing ffmpeg.exe in {d}"
         assert (d / "mpv" / "mpv.exe").exists(), f"Missing mpv.exe in {d}"
 
-    t_setup = ROOT / "Release_安装包" / "ClassCastPro_教师端安装程序_v7.5.1.exe"
-    s_setup = ROOT / "Release_安装包" / "ClassCastPro_学生端安装程序_v7.5.1.exe"
+    t_setup = ROOT / "Release_安装包" / f"ClassCastPro_教师端安装程序_{proto.APP_VERSION}.exe"
+    s_setup = ROOT / "Release_安装包" / f"ClassCastPro_学生端安装程序_{proto.APP_VERSION}.exe"
     assert t_setup.exists() and t_setup.stat().st_size > 100_000_000
     assert s_setup.exists() and s_setup.stat().st_size > 100_000_000
 
@@ -742,15 +742,19 @@ def check_11_lock_crash_and_watchdog():
     dummy._active_cast_targets = ["ALL"]
     dummy._last_cast_stat = {"fps": "60"}
     dummy._auto_started_rec = True
+    dummy._rec_start_mono = time.monotonic() - 30.0
+    dummy._rec_seg_index = 1
+    dummy.cfg = {"keep_record_on_cast_stop": False, "record_min_seconds": 15}
     dummy.recorder = MagicMock()
     dummy.recorder.is_recording = True
     dummy.recorder.current_record_path = Path("rec.mp4")
     dummy.http_srv = MagicMock()
     dummy.ctrl_sender = MagicMock()
+    dummy._stop_recording_with_min_check.side_effect = lambda msg="": ta.TeacherMainWindow._stop_recording_with_min_check(dummy, msg)
     ta.TeacherMainWindow._on_media_stopped(dummy, "exit=1: encoder crash")
     dummy.ctrl_sender.send.assert_called_once_with("STOP_CAST", ["ALL"], repeat=3)
     dummy.http_srv.close_all_ts_clients.assert_called_once()
-    dummy.recorder.stop.assert_called_once()
+    dummy.recorder.stop.assert_called_once_with(discard=False)
 
     # Student watchdog 5-fail auto-unlock
     agent = MagicMock(spec=sa.StudentAgent)

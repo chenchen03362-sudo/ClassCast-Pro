@@ -1818,7 +1818,7 @@ class MediaEngine:
                         detail = f"exit={code}" if not last_err else f"exit={code}: {last_err[:120]}"
                     self.on_stopped(detail)
 
-    def stop(self) -> None:
+    def stop(self, discard: bool = False) -> None:
         self._user_stopping = True
         feeders = self._audio_feeders
         self._audio_feeders = []
@@ -1851,4 +1851,20 @@ class MediaEngine:
         if wpr is not None:
             wpr.close()
         if rec_path is not None:
-            threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()
+            if discard:
+                def _del_short(p: Path):
+                    for _ in range(8):
+                        try:
+                            if p.exists():
+                                p.unlink()
+                            tmp_p = p.with_name(p.stem + ".__faststart__.mp4")
+                            if tmp_p.exists():
+                                tmp_p.unlink()
+                            break
+                        except PermissionError:
+                            time.sleep(0.2)
+                        except Exception:
+                            break
+                threading.Thread(target=_del_short, args=(rec_path,), daemon=True).start()
+            else:
+                threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()

@@ -360,6 +360,9 @@ class TeacherMainWindow(QMainWindow):
         self._last_cast_stat: dict = {}
         self._last_rec_stat: dict = {}
         self._auto_started_rec: bool = False
+        self._rec_start_mono: float | None = None
+        self._rec_seg_index: int = 1
+        self._active_rec_mon_idx: int = 0
 
         self.cards: dict[str, StudentCard] = {}
         self.selected_ips: set[str] = set()
@@ -421,6 +424,11 @@ class TeacherMainWindow(QMainWindow):
         self._timer.timeout.connect(self._tick)
         self._timer.start(3000)
 
+        # 1-second timer to keep recording elapsed duration pill & button live and accurate
+        self._rec_ui_timer = QTimer(self)
+        self._rec_ui_timer.timeout.connect(self._refresh_recording_ui)
+        self._rec_ui_timer.start(1000)
+
         self._log(f"教师端已启动 | 频道 {self.channel} ({self.cfg['multicast_ip']}) | 本机网卡: {self.cfg['teacher_ip']}")
 
     def _apply_theme(self):
@@ -466,6 +474,12 @@ class TeacherMainWindow(QMainWindow):
         self.rec_btn.setObjectName("RecBtn")
         self.rec_btn.clicked.connect(self._toggle_record)
         bar1.addWidget(self.rec_btn)
+
+        self.lbl_rec_badge = QLabel("")
+        self.lbl_rec_badge.setObjectName("RecTimerPill")
+        self.lbl_rec_badge.setVisible(False)
+        self.lbl_rec_badge.setToolTip("当前录屏累计时长与分段体积（跨 700MB 自动分段连续计时）")
+        bar1.addWidget(self.lbl_rec_badge)
 
         bar1.addWidget(self._make_divider())
 
@@ -819,6 +833,73 @@ class TeacherMainWindow(QMainWindow):
     def _get_wifi_audio_url(self) -> str:
         return f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/live_audio_wifi.pcm"
 
+    @staticmethod
+    def _fmt_duration(total_sec: float) -> str:
+        s = max(0, int(total_sec))
+        h = s // 3600
+        m = (s % 3600) // 60
+        sec = s % 60
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+
+    def _build_record_cfg(self) -> dict:
+        """Build dedicated recording config honoring the user's configured recording monitor
+        (either fixed record_monitor_index or saved default monitor_index), completely isolated from cast toggles.
+        """
+        rec_cfg = dict(self.cfg)
+        rm = int(self.cfg.get("record_monitor_index", -1))
+        mon_idx = rm if rm >= 0 else int(self.cfg.get("monitor_index", 0))
+        screens = QGuiApplication.screens()
+        primary = QGuiApplication.primaryScreen()
+        if 0 <= mon_idx < len(screens):
+            sc = screens[mon_idx]
+            g = sc.geometry()
+            rec_cfg["monitor_index"] = mon_idx
+            rec_cfg["monitor_rect"] = [g.x(), g.y(), g.width(), g.height()]
+            rec_cfg["monitor_is_primary"] = (sc == primary)
+        else:
+            rec_cfg["monitor_index"] = 0
+            rec_cfg["monitor_rect"] = None
+            rec_cfg["monitor_is_primary"] = True
+        self._active_rec_mon_idx = int(rec_cfg["monitor_index"])
+        return rec_cfg
+
+    def _get_rec_elapsed_str(self) -> str:
+        if self._rec_start_mono is not None:
+            return self._fmt_duration(time.monotonic() - self._rec_start_mono)
+        rs = self._last_rec_stat
+        return rs["time"] if rs and rs.get("time") else "00:00:00"
+
+    def _refresh_recording_ui(self):
+        if self.recorder.is_recording:
+            dur_str = self._get_rec_elapsed_str()
+            cur_mb = self.recorder.current_record_bytes / (1024 * 1024)
+            lim_mb = self.recorder.current_record_max_mb
+            seg_txt = f" · 第{self._rec_seg_index}段" if self._rec_seg_index > 1 else ""
+            sz_txt = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
+            self.rec_btn.setText(f"停止录屏 {dur_str}")
+            self.lbl_rec_badge.setText(f"REC {dur_str}{seg_txt}{sz_txt}")
+            self.lbl_rec_badge.setVisible(True)
+            self._refresh_status_bar()
+        else:
+            if self.lbl_rec_badge.isVisible():
+                self.lbl_rec_badge.setVisible(False)
+                self.rec_btn.setText("开始录屏")
+
+    def _stop_recording_with_min_check(self, saved_prefix: str = "录屏已保存") -> None:
+        """Stop active recording; automatically discard file if duration <= record_min_seconds (default 15s)."""
+        rec_file = self.recorder.current_record_path
+        elapsed_sec = (time.monotonic() - self._rec_start_mono) if self._rec_start_mono is not None else 999.0
+        dur_str = self._get_rec_elapsed_str()
+        min_sec = max(0, int(self.cfg.get("record_min_seconds", 15)))
+        should_discard = (self._rec_seg_index <= 1 and min_sec > 0 and elapsed_sec <= min_sec)
+        self._auto_started_rec = False
+        self._rec_start_mono = None
+        self.recorder.stop(discard=should_discard)
+        if should_discard:
+            self._log(f"录屏时长仅 {elapsed_sec:.1f} 秒（不超过 {min_sec} 秒），已自动丢弃不保存。")
+        else:
+            self._log(f"{saved_prefix}（总时长 {dur_str}）：{rec_file}")
+
     def _toggle_cast(self):
         if self.media.is_casting:
             if self._demo_student_ip:
@@ -837,13 +918,16 @@ class TeacherMainWindow(QMainWindow):
             self.http_srv.close_all_wifi_ts_clients()
             self.http_srv.close_all_pcm_clients()
             self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
-            # If recording was auto-started by "投屏时同步录屏", stop and save it cleanly too;
-            # manually started recordings stay running unless teacher clicks 停止录屏!
-            if self._auto_started_rec and self.recorder.is_recording:
-                rec_file = self.recorder.current_record_path
+            keep_rec = bool(self.cfg.get("keep_record_on_cast_stop", True))
+            # Respect "关闭投屏时不关闭录屏": only auto-stop synced recording when user disabled keep_rec!
+            if self._auto_started_rec and self.recorder.is_recording and not keep_rec:
+                self._stop_recording_with_min_check("同步录屏已保存")
+            elif self.recorder.is_recording:
                 self._auto_started_rec = False
-                self.recorder.stop()
-                self._log(f"同步录屏已保存：{rec_file}")
+                self._log(f"已停止 60FPS 高清投屏（录屏保持运行中，继续录制显示器 #{self._active_rec_mon_idx}）。")
+                self._update_media_buttons()
+                self._refresh_status_bar()
+                return
             self._update_media_buttons()
             self._refresh_status_bar()
             self._log("已停止 60FPS 高清投屏，全班学生端已自动收起。")
@@ -859,8 +943,11 @@ class TeacherMainWindow(QMainWindow):
         rec_path = None
         if self.chk_sync_rec.isChecked() and not self.recorder.is_recording:
             try:
-                rec_path = self.recorder.start(self.cfg, cast=False, record=True)
+                rec_cfg = self._build_record_cfg()
+                rec_path = self.recorder.start(rec_cfg, cast=False, record=True)
                 self._auto_started_rec = True
+                self._rec_start_mono = time.monotonic()
+                self._rec_seg_index = 1
             except Exception as e:
                 self._log(f"[警告] 同步录屏启动失败：{e}")
 
@@ -882,30 +969,33 @@ class TeacherMainWindow(QMainWindow):
             unlock_password=self.cfg.get("unlock_password", "admin"),
         )
         self._update_media_buttons()
-        extra = f" + 同步录屏({rec_path.name})" if rec_path else ""
+        self._refresh_recording_ui()
+        extra = f" + 同步录屏(显示器 #{self._active_rec_mon_idx}, {rec_path.name})" if rec_path else ""
         mode = "强制全屏" if self.cfg["force_fullscreen"] else "小窗模式"
         enc_tag = f", 编码 {self.media.active_encoder}" if self.media.active_encoder else ""
         self._log(f"开始 60FPS 高清投屏 ({mode}, {'含声音' if with_audio else '静音'}{enc_tag}){extra}")
 
     def _toggle_record(self):
         if self.recorder.is_recording:
-            rec_file = self.recorder.current_record_path
-            self._auto_started_rec = False
-            self.recorder.stop()
+            self._stop_recording_with_min_check("录屏已保存")
             self._update_media_buttons()
+            self._refresh_recording_ui()
             self._refresh_status_bar()
-            self._log(f"录屏已保存：{rec_file}")
             return
         self._sync_cfg_from_ui()
         try:
-            rec_path = self.recorder.start(self.cfg, cast=False, record=True)
+            rec_cfg = self._build_record_cfg()
+            rec_path = self.recorder.start(rec_cfg, cast=False, record=True)
             self._auto_started_rec = False
+            self._rec_start_mono = time.monotonic()
+            self._rec_seg_index = 1
             self._update_media_buttons()
+            self._refresh_recording_ui()
             q_lbl = RECORD_QUALITY_PRESETS.get(self.cfg.get("record_quality", "1080p_hd"), {}).get("label", "")
             r_fps = int(self.cfg.get("record_fps", 60))
             ctx = "（投屏中同步录制，不中断学生画面）" if self.media.is_casting else ""
             enc_tag = f" · {self.recorder.active_encoder}" if self.recorder.active_encoder else ""
-            self._log(f"开始录屏{ctx} ({r_fps} FPS · {q_lbl}{enc_tag})：{rec_path}")
+            self._log(f"开始录屏{ctx} (显示器 #{self._active_rec_mon_idx} · {r_fps} FPS · {q_lbl}{enc_tag})：{rec_path}")
         except Exception as e:
             QMessageBox.critical(self, "录屏启动失败", str(e))
 
@@ -1088,7 +1178,8 @@ class TeacherMainWindow(QMainWindow):
         self.cast_btn.style().polish(self.cast_btn)
 
         self.rec_btn.setProperty("active", "true" if self.recorder.is_recording else "false")
-        self.rec_btn.setText("停止录屏" if self.recorder.is_recording else "开始录屏")
+        self.rec_btn.setText(f"停止录屏 {self._get_rec_elapsed_str()}" if self.recorder.is_recording else "开始录屏")
+        self.lbl_rec_badge.setVisible(self.recorder.is_recording)
         self.rec_btn.style().unpolish(self.rec_btn)
         self.rec_btn.style().polish(self.rec_btn)
 
@@ -1846,6 +1937,18 @@ class TeacherMainWindow(QMainWindow):
 
     def _refresh_status_bar(self):
         parts = []
+        # Always put recording duration FIRST so cast bandwidth details never push it off-screen!
+        if self.recorder.is_recording:
+            rs = self._last_rec_stat
+            dur_str = self._get_rec_elapsed_str()
+            cur_mb = self.recorder.current_record_bytes / (1024 * 1024)
+            lim_mb = self.recorder.current_record_max_mb
+            sz_part = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
+            seg_part = f" · 第{self._rec_seg_index}段" if self._rec_seg_index > 1 else ""
+            if rs:
+                parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx} · {rs['fps']} FPS · {rs['bitrate']}{sz_part}")
+            else:
+                parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx}{sz_part}")
         if self.media.is_casting:
             cs = self._last_cast_stat
             ns = self.http_srv.get_cast_net_stats()
@@ -1856,15 +1959,6 @@ class TeacherMainWindow(QMainWindow):
                 parts.append(f"[60FPS 投屏中] {cs['fps']} FPS · {cs['bitrate']} · 时长 {cs['time']}{net_part}")
             else:
                 parts.append(f"[60FPS 投屏中]{net_part}")
-        if self.recorder.is_recording:
-            rs = self._last_rec_stat
-            cur_mb = self.recorder.current_record_bytes / (1024 * 1024)
-            lim_mb = self.recorder.current_record_max_mb
-            sz_part = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
-            if rs:
-                parts.append(f"[录屏中] {rs['fps']} FPS · {rs['bitrate']} · 时长 {rs['time']}{sz_part}")
-            else:
-                parts.append(f"[录屏中]{sz_part}")
         if parts:
             self.status_lbl.setText("  |  ".join(parts))
         else:
@@ -1875,9 +1969,11 @@ class TeacherMainWindow(QMainWindow):
         new_name = Path(new_path_str).name
         mb = final_bytes / (1024 * 1024)
         lim = int(self.cfg.get("record_max_mb", 700))
+        self._rec_seg_index += 1
         self._last_rec_stat = {}
+        self._refresh_recording_ui()
         self._refresh_status_bar()
-        self._log(f"录屏已达 {lim} MB 自动分段上限，已保存：{old_name} ({mb:.1f} MB)，自动开启新录屏：{new_name}")
+        self._log(f"录屏已达 {lim} MB 自动分段上限，已保存：{old_name} ({mb:.1f} MB)，自动开启第 {self._rec_seg_index} 段：{new_name}")
 
     def _on_media_stats(self, st: dict):
         self._last_cast_stat = st
@@ -1904,11 +2000,9 @@ class TeacherMainWindow(QMainWindow):
             self.http_srv.close_all_wifi_ts_clients()
             self.http_srv.close_all_pcm_clients()
             self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
-            if self._auto_started_rec and self.recorder.is_recording:
-                rec_file = self.recorder.current_record_path
-                self._auto_started_rec = False
-                self.recorder.stop()
-                self._log(f"同步录屏已随异常退出保存：{rec_file}")
+            keep_rec = bool(self.cfg.get("keep_record_on_cast_stop", True))
+            if self._auto_started_rec and self.recorder.is_recording and not keep_rec:
+                self._stop_recording_with_min_check("同步录屏已随异常退出保存")
         self._update_media_buttons()
         self._refresh_status_bar()
         if msg not in ("正常停止", "exit=0"):
@@ -1921,7 +2015,9 @@ class TeacherMainWindow(QMainWindow):
     def _on_rec_stopped(self, msg: str):
         self._last_rec_stat = {}
         self._auto_started_rec = False
+        self._rec_start_mono = None
         self._update_media_buttons()
+        self._refresh_recording_ui()
         self._refresh_status_bar()
         if msg not in ("正常停止", "exit=0"):
             self._log(f"[警告] 录屏引擎异常退出：{msg}")

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.5.1"
+APP_VERSION = "v7.5.2"
 
 
 def channel_to_multicast_ip(channel: int) -> str:
@@ -43,6 +43,8 @@ DEFAULT_CONFIG = {
     "audio_mode": "loopback",  # none | loopback | mic | both
     "force_fullscreen": True,
     "sync_record": False,
+    "keep_record_on_cast_stop": True,
+    "record_monitor_index": -1,
     "cast_quality_idx": 2,
     "unlock_password": "admin",
     "record_dir": "",
@@ -52,6 +54,7 @@ DEFAULT_CONFIG = {
     "record_quality": "1080p_hd",
     "record_fps": 60,
     "record_max_mb": 700,
+    "record_min_seconds": 15,
     "record_audio_mode": "both",
     "loopback_device": "",
     "mic_device": "",

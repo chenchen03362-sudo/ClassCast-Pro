@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ClassCast Classroom Systems")]
 [assembly: AssemblyProduct("ClassCast Pro 高清多媒体电子教室系统")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 ClassCast Classroom Systems")]
-[assembly: AssemblyVersion("7.5.1.0")]
-[assembly: AssemblyFileVersion("7.5.1.0")]
+[assembly: AssemblyVersion("7.5.2.0")]
+[assembly: AssemblyFileVersion("7.5.2.0")]
 
 namespace ClassCastSetup
 {
@@ -33,7 +33,7 @@ namespace ClassCastSetup
 
 #if ROLE_TEACHER
         public const bool IsTeacher = true;
-        public const string RoleTitle = "ClassCast Pro 教师端 v7.5.1";
+        public const string RoleTitle = "ClassCast Pro 教师端 v7.5.2";
         public const string SubFolder = "Teacher";
         public const string ExeName = "ClassCast教师端.exe";
         public const string TaskName = "ClassCastProTeacher";
@@ -41,7 +41,7 @@ namespace ClassCastSetup
         public const string ShortcutName = "ClassCast Pro 教师端";
 #else
         public const bool IsTeacher = false;
-        public const string RoleTitle = "ClassCast Pro 学生端 v7.5.1";
+        public const string RoleTitle = "ClassCast Pro 学生端 v7.5.2";
         public const string SubFolder = "Student";
         public const string ExeName = "ClassCast学生端.exe";
         public const string TaskName = "ClassCastProStudent";
@@ -246,7 +246,7 @@ namespace ClassCastSetup
                     if (uk != null)
                     {
                         uk.SetValue("DisplayName", RoleTitle);
-                        uk.SetValue("DisplayVersion", "6.7.0.0");
+                        uk.SetValue("DisplayVersion", "7.5.2.0");
                         uk.SetValue("Publisher", "ClassCast Classroom Systems");
                         uk.SetValue("DisplayIcon", mainExe);
                         uk.SetValue("InstallLocation", installDir);

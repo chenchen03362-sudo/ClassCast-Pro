@@ -47,6 +47,15 @@ QLabel#ChannelPill {
     font-size: 12px;
     font-weight: 600;
 }
+QLabel#RecTimerPill {
+    background-color: #FFF0F0;
+    color: #D70015;
+    border: 1px solid #FFC9C9;
+    border-radius: 11px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 700;
+}
 QLabel#SectionTitle {
     color: #1D1D1F;
     font-size: 14px;

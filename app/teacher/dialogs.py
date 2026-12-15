@@ -248,6 +248,26 @@ class UnifiedSettingsDialog(QDialog):
         self.cmb_fps.setCurrentIndex(sel_f)
         form.addRow("录屏帧率：", self.cmb_fps)
 
+        self.cmb_rec_mon = QComboBox()
+        self.cmb_rec_mon.addItem("跟随默认投屏显示器", -1)
+        screens_rec = QGuiApplication.screens()
+        primary_rec = QGuiApplication.primaryScreen()
+        saved_rm = int(self.cfg.get("record_monitor_index", -1))
+        sel_rm = 0
+        for i, sc in enumerate(screens_rec):
+            g = sc.geometry()
+            tag = " [主屏]" if sc == primary_rec else ""
+            self.cmb_rec_mon.addItem(f"固定录制 显示器 #{i} ({g.width()}x{g.height()}){tag}", i)
+            if i == saved_rm:
+                sel_rm = i + 1
+        self.cmb_rec_mon.setCurrentIndex(sel_rm)
+        self.cmb_rec_mon.setToolTip("指定录屏专用显示器：即使关闭投屏或切换投屏屏幕，录屏依然始终录制该显示器")
+        form.addRow("录屏显示器：", self.cmb_rec_mon)
+
+        self.chk_keep_rec_on_stop = QCheckBox("关闭投屏时不关闭录屏（保持原设定显示器继续录制，直到手动停止）")
+        self.chk_keep_rec_on_stop.setChecked(bool(self.cfg.get("keep_record_on_cast_stop", True)))
+        form.addRow("投屏联动：", self.chk_keep_rec_on_stop)
+
         self.spn_rec_max_mb = QSpinBox()
         self.spn_rec_max_mb.setRange(0, 10240)
         self.spn_rec_max_mb.setSingleStep(50)
@@ -256,6 +276,15 @@ class UnifiedSettingsDialog(QDialog):
         self.spn_rec_max_mb.setValue(max(0, int(self.cfg.get("record_max_mb", 700))))
         self.spn_rec_max_mb.setToolTip("单个录屏文件达到此上限时自动保存并无缝开启新录屏（默认 700 MB，设 0 为不限制）")
         form.addRow("单文件自动分段：", self.spn_rec_max_mb)
+
+        self.spn_rec_min_sec = QSpinBox()
+        self.spn_rec_min_sec.setRange(0, 300)
+        self.spn_rec_min_sec.setSingleStep(5)
+        self.spn_rec_min_sec.setSuffix(" 秒")
+        self.spn_rec_min_sec.setSpecialValueText("不限制（全部保存）")
+        self.spn_rec_min_sec.setValue(max(0, int(self.cfg.get("record_min_seconds", 15))))
+        self.spn_rec_min_sec.setToolTip("录屏总时长不超过此秒数时自动丢弃不保存（默认 15 秒，防误触；设 0 为全部保存）")
+        form.addRow("最短保存时长：", self.spn_rec_min_sec)
 
         self.cmb_rec_audio = QComboBox()
         rec_aud_items = [
@@ -535,7 +564,10 @@ class UnifiedSettingsDialog(QDialog):
         self.cfg["record_custom_pattern"] = draft["record_custom_pattern"]
         self.cfg["record_quality"] = draft["record_quality"]
         self.cfg["record_fps"] = draft["record_fps"]
+        self.cfg["record_monitor_index"] = int(self.cmb_rec_mon.currentData() if self.cmb_rec_mon.currentData() is not None else -1)
+        self.cfg["keep_record_on_cast_stop"] = bool(self.chk_keep_rec_on_stop.isChecked())
         self.cfg["record_max_mb"] = int(self.spn_rec_max_mb.value())
+        self.cfg["record_min_seconds"] = int(self.spn_rec_min_sec.value())
         self.cfg["record_audio_mode"] = draft["record_audio_mode"]
         self.cfg["loopback_device"] = draft["loopback_device"]
         self.cfg["mic_device"] = draft["mic_device"]
