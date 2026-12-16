@@ -2047,6 +2047,41 @@ class TeacherMainWindow(QMainWindow):
         if my_gi >= 0:
             chat_msgs = self.group_chat_store.get_messages(f"grp:{sid}:{my_gi}")
 
+        my_teammates: list[dict] = []
+        if 0 <= my_gi < len(buckets):
+            for m in buckets[my_gi]:
+                if str(m.get("oid") or "") != my_oid:
+                    my_teammates.append({
+                        "oid": str(m["oid"]),
+                        "name": str(m["name"]),
+                        "online": bool(m.get("online", True)),
+                    })
+
+        all_online: list[dict] = []
+        for oid, (_ip, disp) in online_dir.items():
+            if oid != my_oid:
+                all_online.append({"oid": oid, "name": disp, "online": True})
+        all_online.sort(key=lambda x: str(x.get("name") or "").lower())
+
+        # Collect all 24h 1-on-1 DM threads involving my_oid
+        dm_threads: dict[str, list[dict]] = {}
+        if my_oid:
+            candidate_peers: set[str] = {m["oid"] for m in my_teammates} | {u["oid"] for u in all_online}
+            for pk in self.group_chat_store.all_peers():
+                if pk.startswith("dm:") and "|" in pk:
+                    pair = pk[3:].split("|", 1)
+                    if my_oid == pair[0] and pair[1]:
+                        candidate_peers.add(pair[1])
+                    elif my_oid == pair[1] and pair[0]:
+                        candidate_peers.add(pair[0])
+            for p_oid in candidate_peers:
+                if not p_oid or p_oid == my_oid:
+                    continue
+                a, b = sorted((my_oid, p_oid))
+                d_msgs = self.group_chat_store.get_messages(f"dm:{a}|{b}")
+                if d_msgs:
+                    dm_threads[p_oid] = d_msgs
+
         return {
             "ok": True,
             "active": True,
@@ -2059,11 +2094,14 @@ class TeacherMainWindow(QMainWindow):
             "my_group_index": my_gi,
             "my_group_name": my_gname,
             "my_members": my_members,
+            "my_teammates": my_teammates,
+            "all_online": all_online,
             "groups": groups_out,
             "ungrouped": ungrouped_out,
             "incoming_invites": inc_invites,
             "outgoing_invites": out_invites,
             "chat_messages": chat_msgs,
+            "dm_threads": dm_threads,
         }
 
     def _resolve_req_card_and_oid(self, req: dict) -> tuple[str, str, str, str]:
@@ -2419,63 +2457,107 @@ class TeacherMainWindow(QMainWindow):
         return res
 
     def _handle_http_group_chat(self, req: dict) -> dict:
-        """Relay and persist teammate group chat messages (works across ALL grouping modes)."""
+        """Relay and persist teammate group chat & 1-on-1 DM messages (with unlimited file attachments)."""
+        chat_type = str(req.get("chat_type") or "group").strip().lower()
+        if chat_type not in ("group", "dm"):
+            chat_type = "group"
+        target_oid = str(req.get("target_oid") or "").strip()
         text = str(req.get("text") or "").strip()
-        if not text:
-            return {"ok": False, "error": "消息不能为空"}
         if len(text) > 1000:
             text = text[:1000]
+
+        raw_att = req.get("attachment")
+        attachment: dict | None = None
+        if isinstance(raw_att, dict) and str(raw_att.get("file_id") or "").strip():
+            fid = str(raw_att.get("file_id") or "").strip()
+            fname = str(raw_att.get("filename") or "附件文件").strip() or "附件文件"
+            fsize = int(raw_att.get("size") or 0)
+            furl = str(raw_att.get("url") or f"/chat_file/{fid}").strip()
+            attachment = {"file_id": fid, "filename": fname, "size": fsize, "url": furl}
+
+        if not text and attachment is None:
+            return {"ok": False, "error": "消息或附件不能为空"}
+
         my_oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
         ts_val = float(req.get("ts") or time.time())
         msg_id = str(req.get("msg_id") or uuid.uuid4().hex[:12])
 
         target_ips: list[str] = []
+        gi = -1
+        gn = ""
         with self._group_lock:
             if "student_note" in req:
                 self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
-            # Teammate chat strictly uses student-visible self-remark (NEVER leaks teacher's remark!)
+            # Student chat strictly uses student-visible self-remark (NEVER leaks teacher's remark!)
             my_name = self._student_visible_name(ip, raw_name, mac=mac)
             st = self.cfg.get("active_grouping") or {}
             if not st.get("active"):
                 return {"ok": False, "error": "当前未开启分组"}
             sid = str(st.get("session_id") or "")
             assignments = st.get("assignments") or {}
-            if my_oid not in assignments:
-                return {"ok": False, "error": "请先加入小组后再和队友聊天"}
-            gi = int(assignments[my_oid])
-            gnames = list(st.get("group_names") or [])
-            gn = gnames[gi] if 0 <= gi < len(gnames) else f"第 {gi + 1} 组"
-            entry = self.group_chat_store.append(
-                f"grp:{sid}:{gi}",
-                my_oid,
-                text,
-                ts=ts_val,
-                sender_name=my_name,
-                msg_id=msg_id,
-            )
-            online_dir = self._online_student_directory()
+            online_dir = self._online_student_directory(for_students=True)
             meta = st.get("student_meta") or {}
-            for m_oid, m_gi in assignments.items():
-                if int(m_gi) == gi and m_oid != my_oid:
-                    m_ip = online_dir[m_oid][0] if m_oid in online_dir else str((meta.get(m_oid) or {}).get("ip") or "")
-                    if m_ip and m_ip != ip:
-                        target_ips.append(m_ip)
+
+            if chat_type == "dm":
+                if not target_oid or target_oid == my_oid:
+                    return {"ok": False, "error": "请选择一位同学进行单聊"}
+                a, b = sorted((my_oid, target_oid))
+                entry = self.group_chat_store.append(
+                    f"dm:{a}|{b}",
+                    my_oid,
+                    text,
+                    ts=ts_val,
+                    sender_name=my_name,
+                    msg_id=msg_id,
+                    attachment=attachment,
+                )
+                t_ip = online_dir[target_oid][0] if target_oid in online_dir else str((meta.get(target_oid) or {}).get("ip") or "")
+                if t_ip and t_ip != ip:
+                    target_ips.append(t_ip)
+            else:
+                if my_oid not in assignments:
+                    return {"ok": False, "error": "请先加入小组后再使用小组群聊"}
+                gi = int(assignments[my_oid])
+                gnames = list(st.get("group_names") or [])
+                gn = gnames[gi] if 0 <= gi < len(gnames) else f"第 {gi + 1} 组"
+                entry = self.group_chat_store.append(
+                    f"grp:{sid}:{gi}",
+                    my_oid,
+                    text,
+                    ts=ts_val,
+                    sender_name=my_name,
+                    msg_id=msg_id,
+                    attachment=attachment,
+                )
+                for m_oid, m_gi in assignments.items():
+                    if int(m_gi) == gi and m_oid != my_oid:
+                        m_ip = online_dir[m_oid][0] if m_oid in online_dir else str((meta.get(m_oid) or {}).get("ip") or "")
+                        if m_ip and m_ip != ip:
+                            target_ips.append(m_ip)
 
         if target_ips:
-            self.ctrl_sender.send(
-                "GROUP_CHAT_MSG",
-                target_ips,
-                repeat=2,
-                session_id=sid,
-                group_index=gi,
-                group_name=gn,
-                sender_oid=my_oid,
-                sender_name=my_name,
-                text=text,
-                ts=ts_val,
-                msg_id=msg_id,
-            )
-        return {"ok": True, "message": entry}
+            cmd_kwargs = {
+                "session_id": sid,
+                "chat_type": chat_type,
+                "group_index": gi,
+                "group_name": gn,
+                "peer_oid": my_oid,
+                "target_oid": target_oid,
+                "sender_oid": my_oid,
+                "sender_name": my_name,
+                "text": text,
+                "ts": ts_val,
+                "msg_id": msg_id,
+            }
+            if attachment is not None:
+                cmd_kwargs["attachment"] = attachment
+            self.ctrl_sender.send("GROUP_CHAT_MSG", target_ips, repeat=2, **cmd_kwargs)
+        return {
+            "ok": True,
+            "chat_type": chat_type,
+            "target_oid": target_oid,
+            "message": entry,
+        }
 
     def _on_group_state_changed(self, evt: dict):
         self._refresh_group_ui()

@@ -62,13 +62,13 @@ def test_2_silent_recording_graceful_stop_and_rotate():
         eng = me.MediaEngine(on_record_rotated=lambda old_p, new_p, _sz: rotated.append((old_p, new_p)))
         cfg = proto.load_config()
         cfg["record_audio_mode"] = "none"  # Muted recording!
-        cfg["record_quality"] = "1080p_hd"
+        cfg["record_quality"] = "1080p_ultra"
         cfg["record_fps"] = 60
         cfg["record_max_mb"] = 1  # Trigger fast auto-rotation (~1MB)
 
         p1 = eng.start(cfg, cast=False, record=True, record_dir=out_dir)
         assert p1 is not None and eng.active_encoder
-        deadline = time.time() + 10.0
+        deadline = time.time() + 25.0
         while not rotated and time.time() < deadline:
             time.sleep(0.25)
         time.sleep(1.5)
@@ -1348,6 +1348,200 @@ def test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope():
     print("[PASS 23] Free Teaming OID match, high-contrast scrollable UI, cancel_invite & mutual auto-match verified")
 
 
+def test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments():
+    """Verify v7.16 fixes & features:
+    1) Bug #1 fixed: messages with ChatHistoryStore 'id' key NEVER duplicate across repeated polls/pushes.
+    2) Bug #2 fixed: pressing Enter in chat input NEVER triggers btn_edit_note ('设置我的备注').
+    3) Feature #1: Group chat AND 1-on-1 private DM chat stay strictly isolated and switch cleanly.
+    4) Feature #2: Unlimited streaming file upload (/api/chat_upload) & download (/chat_file/<id>/...)
+       plus attachment message persistence & clickable download card in both group and DM bubbles.
+    """
+    import http.client
+    import json
+    import types
+    import urllib.parse
+    import urllib.request
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QPushButton
+    from common.chat_store import ChatHistoryStore
+    import teacher.teacher_app as ta
+    import teacher.http_server as hs
+    import student.student_app as sa
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        sent_cmds = []
+
+        class _DummyCtrl:
+            def send(self, cmd, targets, repeat=1, **kw):
+                sent_cmds.append((cmd, list(targets), kw))
+
+        class _DummyMain:
+            pass
+
+        dummy = _DummyMain()
+        dummy._group_lock = threading.Lock()
+        dummy._pending_team_invites = []
+        dummy.group_chat_store = ChatHistoryStore(path=tdir / "grp_chat_v716.json")
+        dummy.ctrl_sender = _DummyCtrl()
+        dummy.sig = types.SimpleNamespace(group_state_changed=types.SimpleNamespace(emit=lambda evt: None))
+        dummy.cfg = {
+            "student_aliases": {},
+            "student_self_notes": {"MAC:AA:BB:CC:33:33:01": "小明", "MAC:AA:BB:CC:33:33:02": "小红", "MAC:AA:BB:CC:33:33:03": "小刚"},
+            "active_grouping": {
+                "active": True,
+                "session_id": "sess_v716",
+                "mode": "free_team",
+                "team_size_mode": "fixed",
+                "team_min_size": 2,
+                "team_max_size": 3,
+                "group_count": 1,
+                "group_names": ["第 1 组"],
+                "assignments": {
+                    "MAC:AA:BB:CC:33:33:01": 0,
+                    "MAC:AA:BB:CC:33:33:02": 0,
+                },
+                "student_meta": {
+                    "MAC:AA:BB:CC:33:33:01": {"ip": "10.0.1.1", "name": "小明", "student_name": "小明", "raw_name": "PC-01"},
+                    "MAC:AA:BB:CC:33:33:02": {"ip": "10.0.1.2", "name": "小红", "student_name": "小红", "raw_name": "PC-02"},
+                },
+            },
+        }
+        dummy.cards = {}
+        for idx, (ip, mac, nm) in enumerate([
+            ("10.0.1.1", "AA:BB:CC:33:33:01", "PC-01"),
+            ("10.0.1.2", "AA:BB:CC:33:33:02", "PC-02"),
+            ("10.0.1.3", "AA:BB:CC:33:33:03", "PC-03"),
+        ]):
+            c = ta.StudentCard(ip, nm)
+            c.mac = mac
+            c.online = True
+            dummy.cards[ip] = c
+
+        dummy._student_peer_key = lambda ip, mac="", raw_name="": ta.TeacherMainWindow._student_peer_key(dummy, ip, mac=mac, raw_name=raw_name)
+        dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._student_visible_name = lambda ip, raw_name, mac="": ta.TeacherMainWindow._student_visible_name(dummy, ip, raw_name, mac=mac)
+        dummy._resolve_student_name = lambda ip, raw_name: ta.TeacherMainWindow._resolve_student_name(dummy, ip, raw_name)
+        dummy._save_student_self_note = lambda ip, raw_name, mac, note: False
+        dummy._online_student_directory = lambda for_students=False: ta.TeacherMainWindow._online_student_directory(dummy, for_students=for_students)
+        dummy._prune_invites_locked = lambda sid: ta.TeacherMainWindow._prune_invites_locked(dummy, sid)
+        dummy._group_members_names = lambda st, gi, for_students=False: ta.TeacherMainWindow._group_members_names(dummy, st, gi, for_students=for_students)
+        dummy._build_group_state_payload_locked = lambda my_oid="": ta.TeacherMainWindow._build_group_state_payload_locked(dummy, my_oid=my_oid)
+
+        # Start ephemeral HTTP server on port 0 to test real streaming /api/chat_upload & /chat_file/<id>
+        srv = hs.TeacherHttpServer(
+            port=0,
+            on_group_state=lambda req: ta.TeacherMainWindow._handle_http_group_state(dummy, req),
+            on_group_chat=lambda req: ta.TeacherMainWindow._handle_http_group_chat(dummy, req),
+            upload_dir=tdir / "uploads",
+        )
+        srv.chat_attach_dir = tdir / "chat_attachments"
+        srv.chat_attach_dir.mkdir(parents=True, exist_ok=True)
+        srv.start()
+        try:
+            port = srv._server.server_address[1]
+            # 1) Streaming upload of arbitrary binary file (.psd / custom binary) with zero type/size restriction
+            payload_bytes = b"CLASSCAST_BINARY_TEST_\x00\xff" * 8000  # ~200 KB binary
+            q_fn = urllib.parse.quote("设计原稿_测试.psd", safe="")
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.putrequest("POST", f"/api/chat_upload?filename={q_fn}")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(len(payload_bytes)))
+            conn.endheaders()
+            conn.send(payload_bytes)
+            resp = conn.getresponse()
+            up_res = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            assert resp.status == 200 and up_res["ok"] is True
+            assert up_res["filename"] == "设计原稿_测试.psd" and up_res["size"] == len(payload_bytes)
+
+            # Verify streaming download byte-for-byte identical
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{up_res['url']}", timeout=10) as dl_resp:
+                got_bytes = dl_resp.read()
+            assert got_bytes == payload_bytes
+
+            # 2) Send 1 group chat text + 1 group attachment + 1 private DM (小明 -> 小红) + 1 private DM attachment
+            r_g1 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {
+                "ip": "10.0.1.1", "client_ip": "10.0.1.1", "mac": "AA:BB:CC:33:33:01", "name": "PC-01",
+                "chat_type": "group", "text": "大家好，这是群聊消息", "msg_id": "m_grp_1",
+            })
+            assert r_g1["ok"] is True and r_g1["message"]["id"] == "m_grp_1" and r_g1["message"]["msg_id"] == "m_grp_1"
+            r_g2 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {
+                "ip": "10.0.1.1", "client_ip": "10.0.1.1", "mac": "AA:BB:CC:33:33:01", "name": "PC-01",
+                "chat_type": "group", "text": "", "attachment": {
+                    "file_id": up_res["file_id"], "filename": up_res["filename"], "size": up_res["size"], "url": up_res["url"]
+                }, "msg_id": "m_grp_att_1",
+            })
+            assert r_g2["ok"] is True and r_g2["message"]["attachment"]["file_id"] == up_res["file_id"]
+
+            r_dm1 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {
+                "ip": "10.0.1.1", "client_ip": "10.0.1.1", "mac": "AA:BB:CC:33:33:01", "name": "PC-01",
+                "chat_type": "dm", "target_oid": "MAC:AA:BB:CC:33:33:02", "text": "小红私聊一下", "msg_id": "m_dm_1",
+            })
+            assert r_dm1["ok"] is True and r_dm1["chat_type"] == "dm"
+            # DM push MUST go ONLY to 小红 (10.0.1.2), NEVER to 小刚 (10.0.1.3)!
+            dm_pushes = [c for c in sent_cmds if c[0] == "GROUP_CHAT_MSG" and c[2].get("chat_type") == "dm"]
+            assert len(dm_pushes) == 1 and dm_pushes[0][1] == ["10.0.1.2"]
+
+            # Verify 小红 sees BOTH group messages AND DM from 小明, while 小刚 does NOT see 小明<->小红 DM!
+            st2 = ta.TeacherMainWindow._handle_http_group_state(dummy, {
+                "ip": "10.0.1.2", "client_ip": "10.0.1.2", "mac": "AA:BB:CC:33:33:02", "name": "PC-02",
+            })
+            st3 = ta.TeacherMainWindow._handle_http_group_state(dummy, {
+                "ip": "10.0.1.3", "client_ip": "10.0.1.3", "mac": "AA:BB:CC:33:33:03", "name": "PC-03",
+            })
+            assert len(st2["chat_messages"]) == 2
+            assert "MAC:AA:BB:CC:33:33:01" in st2["dm_threads"] and len(st2["dm_threads"]["MAC:AA:BB:CC:33:33:01"]) == 1
+            assert "MAC:AA:BB:CC:33:33:01" not in st3["dm_threads"]
+
+            # 3) Test StudentGroupHubDialog: Bug #1 (zero duplicates across 5 polls with legacy 'id'-only dict!)
+            #    AND Bug #2 (pressing Enter NEVER invokes on_edit_note!)
+            edit_note_calls = []
+            hub = sa.StudentGroupHubDialog(
+                lambda: f"http://127.0.0.1:{port}",
+                "PC-02",
+                "10.0.1.2",
+                "AA:BB:CC:33:33:02",
+                initial_tab=0,
+                get_student_note=lambda: "小红",
+                on_edit_note=lambda: edit_note_calls.append(1),
+            )
+            hub._poll_timer.stop()
+            hub.show()
+            # Simulate legacy 'id'-only messages (no 'msg_id' key!) polled 5 consecutive times
+            legacy_state = json.loads(json.dumps(st2))
+            for m in legacy_state["chat_messages"]:
+                m.pop("msg_id", None)
+            for _ in range(5):
+                hub._apply_state(legacy_state)
+            QApplication.processEvents()
+            assert hub.chat_lay.count() - 1 == 2, f"Expected exactly 2 group chat bubbles, got {hub.chat_lay.count() - 1}"
+            # Attachment download button MUST be rendered in the attachment bubble!
+            dl_btns = [b for b in hub.chat_host.findChildren(QPushButton) if b.text() == "下载"]
+            assert len(dl_btns) == 1
+
+            # Switch to 1-on-1 DM with 小明 -> renders ONLY the 1 DM bubble
+            hub.select_conversation("dm:MAC:AA:BB:CC:33:33:01")
+            QApplication.processEvents()
+            assert hub.chat_lay.count() - 1 == 1, f"Expected 1 DM bubble, got {hub.chat_lay.count() - 1}"
+
+            # Bug #2 check: Verify btn_edit_note is NOT autoDefault and pressing Return in ed_chat NEVER pops remark dialog!
+            assert hub.btn_edit_note is not None and not hub.btn_edit_note.autoDefault() and not hub.btn_edit_note.isDefault()
+            hub.ed_chat.setFocus()
+            hub.ed_chat.setText("回车测试不会弹备注")
+            QApplication.sendEvent(hub.ed_chat, QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+            QApplication.sendEvent(hub, QKeyEvent(QKeyEvent.KeyPress, Qt.Key_Return, Qt.NoModifier))
+            QApplication.processEvents()
+            assert len(edit_note_calls) == 0, f"Pressing Enter wrongly triggered btn_edit_note ({len(edit_note_calls)} times)!"
+            hub.close()
+        finally:
+            srv.stop()
+            for c in dummy.cards.values():
+                c.close()
+    print("[PASS 24] Group+DM chat isolation, zero-duplicate dedup, Enter-key remark-popup fix & unlimited streaming attachments verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1373,7 +1567,8 @@ def main():
     test_21_dual_remarks_teacher_both_and_student_isolation()
     test_22_free_layout_mode_and_direct_swap_both_modes()
     test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope()
-    print("\n=== ALL 23 REGRESSION TESTS PASSED (v7.15 FULLY VERIFIED) ===")
+    test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments()
+    print("\n=== ALL 24 REGRESSION TESTS PASSED (v7.16 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

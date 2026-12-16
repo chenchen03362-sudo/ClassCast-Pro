@@ -36,7 +36,10 @@ class ChatHistoryStore:
                     cleaned: dict[str, list[dict]] = {}
                     for k, v in raw.items():
                         if isinstance(v, list):
-                            cleaned[str(k)] = [m for m in v if isinstance(m, dict) and "text" in m and "ts" in m]
+                            cleaned[str(k)] = [
+                                m for m in v
+                                if isinstance(m, dict) and "ts" in m and ("text" in m or "attachment" in m)
+                            ]
                     self._data = cleaned
                 else:
                     self._data = {}
@@ -85,20 +88,25 @@ class ChatHistoryStore:
         ts: Optional[float] = None,
         sender_name: str = "",
         msg_id: str = "",
+        attachment: Optional[dict] = None,
     ) -> dict:
         t = time.time() if ts is None else float(ts)
+        mid = str(msg_id or uuid.uuid4().hex[:10])
         entry = {
-            "id": msg_id or uuid.uuid4().hex[:10],
+            "id": mid,
+            "msg_id": mid,
             "sender": str(sender),
             "sender_name": str(sender_name or ""),
-            "text": str(text),
+            "text": str(text or ""),
             "ts": t,
         }
+        if isinstance(attachment, dict) and attachment.get("file_id"):
+            entry["attachment"] = dict(attachment)
         with self._lock:
             self._prune_unlocked(max(t, time.time()))
             bucket = self._data.setdefault(str(peer_key), [])
             # Avoid accidental duplicate inserts for repeated UDP+HTTP messages with identical msg_id
-            if msg_id and any(m.get("id") == msg_id for m in bucket[-20:]):
+            if msg_id and any((m.get("id") == msg_id or m.get("msg_id") == msg_id) for m in bucket[-30:]):
                 return entry
             bucket.append(entry)
             if len(bucket) > MAX_MESSAGES_PER_PEER:

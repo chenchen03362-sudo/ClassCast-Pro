@@ -13,7 +13,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from common.protocol import get_app_root
+from common.protocol import get_app_root, get_config_path
 
 
 def _ts_scan_video_idr_and_tables(chunk: bytes) -> tuple[bool, bytes, bytes]:
@@ -98,6 +98,10 @@ class TeacherHttpServer:
         self.get_group_session_id = get_group_session_id
         self.students: dict[str, dict] = {}  # ip -> info dict
         self.shared_files: dict[str, Path] = {}  # file_id -> Path
+        self.chat_attach_dir = get_config_path().parent / "chat_attachments"
+        self.chat_attach_dir.mkdir(parents=True, exist_ok=True)
+        self.chat_files: dict[str, tuple[Path, str, int]] = {}  # file_id -> (path, orig_filename, size)
+        self._load_and_prune_chat_attachments()
         self.transfers: dict[str, dict] = {}  # tid -> {title, total_bytes, empty_dirs, items: [{idx, rel, path, size}]}
         self.upload_dir = upload_dir or (Path.home() / "Desktop" / "学生提交作业")
         self.upload_dir.mkdir(parents=True, exist_ok=True)
@@ -138,6 +142,28 @@ class TeacherHttpServer:
         self._rev_input_qs: dict[str, queue.Queue] = {}  # ip -> Queue of input event dicts
         self._rev_audio_qs: dict[str, set[queue.Queue]] = {}  # ip -> set of PCM subscriber queues
         self._server: Optional[ThreadingHTTPServer] = None
+
+    def _load_and_prune_chat_attachments(self) -> None:
+        """Load recent (<24h) student chat attachments and prune expired ones."""
+        now = time.time()
+        try:
+            for p in self.chat_attach_dir.iterdir():
+                if not p.is_file():
+                    continue
+                try:
+                    st = p.stat()
+                    if now - st.st_mtime > 24 * 3600:
+                        p.unlink(missing_ok=True)
+                        continue
+                    name = p.name
+                    if "_" in name:
+                        fid, orig = name.split("_", 1)
+                        if fid and orig:
+                            self.chat_files[fid] = (p, orig, int(st.st_size))
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     def set_channel_redirect(self, old_channel: int, new_channel: int, duration: float = 8.0) -> None:
         """Keep a short migration window so students still heartbeating on old_channel smoothly switch."""
@@ -1037,6 +1063,42 @@ class TeacherHttpServer:
                             except Exception:
                                 pass
 
+                if parsed.path.startswith("/chat_file/"):
+                    parts = parsed.path.strip("/").split("/")
+                    if len(parts) >= 2:
+                        fid = parts[1]
+                        rec = None
+                        with parent._lock:
+                            rec = parent.chat_files.get(fid)
+                        if rec is None:
+                            # Fallback disk scan (e.g. if written by another process or after restart)
+                            try:
+                                for cand in parent.chat_attach_dir.glob(f"{fid}_*"):
+                                    if cand.is_file():
+                                        orig_nm = cand.name.split("_", 1)[1] if "_" in cand.name else cand.name
+                                        rec = (cand, orig_nm, int(cand.stat().st_size))
+                                        with parent._lock:
+                                            parent.chat_files[fid] = rec
+                                        break
+                            except Exception:
+                                pass
+                        if rec is not None and rec[0].exists() and rec[0].is_file():
+                            fpath, orig_nm, _ = rec
+                            fsize = int(fpath.stat().st_size)
+                            q_nm = urllib.parse.quote(orig_nm, safe="")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(fsize))
+                            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{q_nm}")
+                            self.end_headers()
+                            with open(fpath, "rb") as f:
+                                while True:
+                                    chunk = f.read(1048576)  # 1 MB streaming chunks (no size limit)
+                                    if not chunk:
+                                        break
+                                    self.wfile.write(chunk)
+                            return
+
                 if parsed.path.startswith("/files/"):
                     parts = parsed.path.split("/")
                     if len(parts) >= 3:
@@ -1358,6 +1420,66 @@ class TeacherHttpServer:
                         self.send_response(400)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
+                    return
+
+                if parsed.path == "/api/chat_upload":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    raw_fn = qs.get("filename", [f"attachment_{int(time.time())}"])[0]
+                    orig_name = Path(raw_fn.replace("\\", "/")).name or f"attachment_{int(time.time())}"
+                    safe_name = "".join(c for c in orig_name if c not in r'\/:*?"<>|').strip() or f"file_{int(time.time())}"
+                    if len(safe_name) > 160:
+                        stem = Path(safe_name).stem[:120]
+                        suf = Path(safe_name).suffix[:30]
+                        safe_name = f"{stem}{suf}"
+                    fid = uuid.uuid4().hex[:12]
+                    parent.chat_attach_dir.mkdir(parents=True, exist_ok=True)
+                    dest = parent.chat_attach_dir / f"{fid}_{safe_name}"
+                    written = 0
+                    try:
+                        remaining = length
+                        with open(dest, "wb") as f:
+                            if remaining > 0:
+                                while remaining > 0:
+                                    chunk = self.rfile.read(min(1048576, remaining))
+                                    if not chunk:
+                                        break
+                                    f.write(chunk)
+                                    written += len(chunk)
+                                    remaining -= len(chunk)
+                            elif "Content-Length" not in self.headers:
+                                while True:
+                                    chunk = self.rfile.read(1048576)
+                                    if not chunk:
+                                        break
+                                    f.write(chunk)
+                                    written += len(chunk)
+                        with parent._lock:
+                            parent.chat_files[fid] = (dest, orig_name, written)
+                        q_nm = urllib.parse.quote(orig_name, safe="")
+                        res_obj = {
+                            "ok": True,
+                            "file_id": fid,
+                            "filename": orig_name,
+                            "size": written,
+                            "url": f"/chat_file/{fid}/{q_nm}",
+                        }
+                        resp_bytes = json.dumps(res_obj, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        try:
+                            dest.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/api/upload":
