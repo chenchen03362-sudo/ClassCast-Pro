@@ -1,4 +1,4 @@
-"""Automated regression test suite for ClassCast Pro v7.9 features & fixes."""
+"""Automated regression test suite for ClassCast Pro v7.10 features & fixes."""
 from __future__ import annotations
 
 import collections
@@ -677,23 +677,54 @@ def test_17_temporary_random_grouping_animations_and_persistence():
             finally:
                 srv.stop()
 
-        # Verify Teacher GroupingDialog + ShuffleStageWidget + Student Wheel & Dock Group Pill instantiate & animate cleanly
-        stage = dialogs.ShuffleStageWidget()
-        stage.start_auto_shuffle(["A", "B", "C"], ["第 1 组", "第 2 组"])
-        stage._on_anim_tick()
-        stage.flash_student_draw("学生1", "第 1 组", "#007AFF")
-        stage.close()
+        # Verify Teacher GroupingDialog uses the exact same 3D FlipCardWidget and EVERY card can flip!
+        g_dlg = dialogs.GroupingDialog(
+            get_state=lambda: st1,
+            get_participants=lambda: [(f"MAC:AA:BB:CC:00:00:0{i}", f"10.0.0.{i}", f"学生{i}") for i in range(1, 7)],
+            on_auto_group=lambda n, gn: st1,
+            on_start_student_draw=lambda n, gn: st1,
+            on_fill_remaining=lambda: st1,
+            on_disband=lambda: None,
+        )
+        assert len(g_dlg.flip_cards) == 3
+        assert all(c.can_flip and c.auto_toggle_on_click for c in g_dlg.flip_cards)
+        # Every card can be toggled individually or via flip_all
+        was_flipped = g_dlg.flip_cards[0].is_flipped
+        g_dlg.flip_cards[0].toggle_flip(duration_sec=0.3)
+        assert g_dlg.flip_cards[0].is_flipped == (not was_flipped)
+        g_dlg.flip_all(False, stagger_ms=0)
+        assert all(not c.is_flipped for c in g_dlg.flip_cards)
+        g_dlg.flip_all(True, stagger_ms=0)
+        assert all(c.is_flipped for c in g_dlg.flip_cards)
+        g_dlg.close()
 
-        wheel_dlg = sa.StudentGroupDrawDialog(
+        # Verify Student 3D FlipCardWidget & StudentGroupDrawDialog cleanly!
+        flip_dlg = sa.StudentGroupDrawDialog(
+            session_id="test_sid",
+            group_names=["第 1 组", "第 2 组", "第 3 组"],
+            group_colors=proto.GROUP_PALETTE[:3],
+            interactive=True,
+        )
+        assert len(flip_dlg.cards) == 3
+        c0 = flip_dlg.cards[0]
+        c0.set_back_data("第 2 组", "学生1 · 学生2", "02")
+        c0.flip_to(True, duration_sec=0.35)
+        c0._on_tick()
+        c0.repaint()
+        flip_dlg.close()
+
+        auto_dlg = sa.StudentGroupDrawDialog(
             session_id="test_sid",
             group_names=["第 1 组", "第 2 组", "第 3 组"],
             group_colors=proto.GROUP_PALETTE[:3],
             interactive=False,
             preassigned={"group_index": 1, "group_name": "第 2 组", "group_color": proto.GROUP_PALETTE[1], "members": ["学生1", "学生2"]},
         )
-        wheel_dlg.wheel.spin_to_index(1, duration_sec=0.8)
-        wheel_dlg.wheel._on_tick()
-        wheel_dlg.close()
+        assert len(auto_dlg.cards) == 1
+        auto_dlg.cards[0].flip_to(True, duration_sec=0.35)
+        auto_dlg.cards[0]._on_tick()
+        auto_dlg.cards[0].repaint()
+        auto_dlg.close()
 
         dock = sa.StudentEdgeDockBar(position="top")
         dock.set_group_info("第 2 组", "#34C759")
@@ -781,7 +812,7 @@ def main():
     test_16_poll_editable_persistent_presets()
     test_17_temporary_random_grouping_animations_and_persistence()
     test_18_student_dock_free_drag_edge_autohide_and_settings()
-    print("\n=== ALL 18 REGRESSION TESTS PASSED (v7.9 FULLY VERIFIED) ===")
+    print("\n=== ALL 18 REGRESSION TESTS PASSED (v7.10 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

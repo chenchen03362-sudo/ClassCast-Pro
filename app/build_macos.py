@@ -183,6 +183,7 @@ def _build_one_app(
         "Quartz",
         "Quartz.CoreGraphics",
         "common.chat_store",
+        "common.flip_card",
         "common.platform_utils",
         "common.protocol",
         "common.win_integration",

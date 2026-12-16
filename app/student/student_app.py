@@ -33,7 +33,7 @@ from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPo
 
 # Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-from PySide6.QtGui import QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QTransform
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -60,6 +61,7 @@ from PySide6.QtWidgets import (
 )
 
 from common.chat_store import ChatHistoryStore
+from common.flip_card import FlipCardWidget
 from common.platform_utils import (
     IS_MAC,
     IS_WIN,
@@ -2466,172 +2468,8 @@ class StudentChatDialog(QDialog):
                 self.ed_input.setText(str(entry.get("text") or ""))
 
 
-class GroupWheelWidget(QWidget):
-    """Smooth 60 FPS animated spinning wheel for random group assignment & celebration."""
-
-    spin_finished = Signal(int)
-
-    def __init__(self, group_names: list[str], group_colors: list[str], parent=None):
-        super().__init__(parent)
-        self.group_names = list(group_names) or ["第 1 组", "第 2 组", "第 3 组", "第 4 组"]
-        self.group_colors = [
-            group_colors[i] if i < len(group_colors) else GROUP_PALETTE[i % len(GROUP_PALETTE)]
-            for i in range(len(self.group_names))
-        ]
-        self.setFixedSize(310, 310)
-        self._angle_deg: float = 0.0
-        self._start_angle: float = 0.0
-        self._target_angle: float = 0.0
-        self._target_idx: int = -1
-        self._spinning: bool = False
-        self._celebrating: bool = False
-        self._spin_start_t: float = 0.0
-        self._spin_dur: float = 2.35
-        self._particles: list[dict] = []
-
-        self._timer = QTimer(self)
-        self._timer.setInterval(16)  # ~60 FPS
-        self._timer.timeout.connect(self._on_tick)
-
-    def spin_to_index(self, group_index: int, duration_sec: float = 2.35):
-        n = max(1, len(self.group_names))
-        gi = max(0, min(n - 1, int(group_index)))
-        slice_deg = 360.0 / n
-        # Pointer is at 12 o'clock (90 deg in standard math coords). Wedge i center is at (i + 0.5)*slice_deg + angle
-        desired_mod = (90.0 - (gi + 0.5) * slice_deg) % 360.0
-        cur_mod = self._angle_deg % 360.0
-        delta_mod = (desired_mod - cur_mod) % 360.0
-        extra_turns = 360.0 * random.randint(4, 5)
-        self._start_angle = self._angle_deg
-        self._target_angle = self._angle_deg + extra_turns + delta_mod
-        self._target_idx = gi
-        self._spin_dur = max(0.8, float(duration_sec))
-        self._spin_start_t = time.perf_counter()
-        self._spinning = True
-        self._celebrating = False
-        self._particles = []
-        self._timer.start()
-
-    def _spawn_confetti(self):
-        rng = random.SystemRandom()
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        self._particles = []
-        for i in range(28):
-            ang = rng.uniform(0, 2 * math.pi)
-            spd = rng.uniform(2.2, 6.0)
-            self._particles.append({
-                "x": cx,
-                "y": cy,
-                "vx": math.cos(ang) * spd,
-                "vy": math.sin(ang) * spd - 1.5,
-                "col": QColor(GROUP_PALETTE[i % len(GROUP_PALETTE)]),
-                "r": rng.uniform(3.0, 5.5),
-                "life": 1.0,
-            })
-
-    def _on_tick(self):
-        if self._spinning:
-            elapsed = time.perf_counter() - self._spin_start_t
-            t = min(1.0, elapsed / self._spin_dur)
-            # Smooth cubic ease-out physics
-            eased = 1.0 - (1.0 - t) ** 3
-            self._angle_deg = self._start_angle + (self._target_angle - self._start_angle) * eased
-            self.update()
-            if t >= 1.0:
-                self._spinning = False
-                self._celebrating = True
-                self._spawn_confetti()
-                self.spin_finished.emit(self._target_idx)
-            return
-        if self._celebrating:
-            alive = False
-            for pt in self._particles:
-                pt["x"] += pt["vx"]
-                pt["y"] += pt["vy"]
-                pt["vy"] += 0.14
-                pt["life"] -= 0.025
-                if pt["life"] > 0:
-                    alive = True
-            self.update()
-            if not alive:
-                self._celebrating = False
-                self._timer.stop()
-
-    def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        w, h = self.width(), self.height()
-        cx, cy = w / 2.0, h / 2.0 + 6.0
-        radius = min(w, h) / 2.0 - 24.0
-        rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
-
-        # Outer shadow ring
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 26))
-        p.drawEllipse(QRectF(cx - radius - 3, cy - radius + 1, (radius + 3) * 2, (radius + 3) * 2))
-
-        n = max(1, len(self.group_names))
-        slice_deg = 360.0 / n
-        for i, name in enumerate(self.group_names):
-            start_deg = self._angle_deg + i * slice_deg
-            col = QColor(self.group_colors[i])
-            if not self._spinning and self._target_idx >= 0 and i != self._target_idx:
-                col.setAlpha(155)
-            p.setBrush(col)
-            p.setPen(QPen(QColor("#FFFFFF"), 2.0))
-            p.drawPie(rect, int(round(start_deg * 16)), int(round(slice_deg * 16)))
-
-            # Draw group label cleanly along the slice bisector
-            mid_rad = math.radians(start_deg + slice_deg * 0.5)
-            tx = cx + math.cos(mid_rad) * (radius * 0.62)
-            ty = cy - math.sin(mid_rad) * (radius * 0.62)
-            p.save()
-            p.translate(tx, ty)
-            p.setPen(QColor("#FFFFFF"))
-            p.setFont(QFont("Microsoft YaHei UI", 10 if n <= 6 else 8, QFont.Bold))
-            short = name if len(name) <= 6 else (name[:5] + "…")
-            p.drawText(QRectF(-44, -14, 88, 28), Qt.AlignCenter, short)
-            p.restore()
-
-        # White rim border
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor("#FFFFFF"), 4.0))
-        p.drawEllipse(rect)
-
-        # Center glossy hub
-        hub_r = 26.0
-        p.setPen(QPen(QColor("#E5E5EA"), 2.0))
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(cx - hub_r, cy - hub_r, hub_r * 2, hub_r * 2))
-        p.setPen(QColor("#1D1D1F"))
-        p.setFont(QFont("Microsoft YaHei UI", 9, QFont.Bold))
-        p.drawText(QRectF(cx - hub_r, cy - hub_r, hub_r * 2, hub_r * 2), Qt.AlignCenter, "GO" if self._target_idx < 0 else "OK")
-
-        # Top 12 o'clock pointer triangle
-        tri = QPolygonF([
-            QPointF(cx, cy - radius + 12.0),
-            QPointF(cx - 11.0, cy - radius - 12.0),
-            QPointF(cx + 11.0, cy - radius - 12.0),
-        ])
-        p.setPen(QPen(QColor("#FFFFFF"), 2.0))
-        p.setBrush(QColor("#FF3B30"))
-        p.drawPolygon(tri)
-
-        # Celebration confetti burst
-        if self._celebrating:
-            p.setPen(Qt.NoPen)
-            for pt in self._particles:
-                if pt["life"] <= 0:
-                    continue
-                c = QColor(pt["col"])
-                c.setAlpha(max(0, min(255, int(pt["life"] * 255))))
-                p.setBrush(c)
-                r = pt["r"]
-                p.drawEllipse(QRectF(pt["x"] - r, pt["y"] - r, r * 2, r * 2))
-
-
 class StudentGroupDrawDialog(QDialog):
-    """Animated Student random grouping popup: supports BOTH interactive wheel draw and teacher auto-assign reveal."""
+    """Minimalist 21st.dev FlipCard random grouping popup for Student PC (interactive card pick & auto-assign reveal)."""
 
     draw_response = Signal(bool, dict, str)
 
@@ -2660,67 +2498,105 @@ class StudentGroupDrawDialog(QDialog):
         self.student_mac = student_mac
         self.on_assigned = on_assigned
         self._pending_result: dict | None = preassigned
+        self._picked_card_idx: int = -1
+        self._busy = False
         self._has_drawn = False
+        self.cards: list[FlipCardWidget] = []
 
-        self.setWindowTitle("课堂随机分组 - 幸运抽组转盘" if interactive else "课堂随机分组揭晓")
-        self.resize(410, 490)
+        self.setWindowTitle("随机分组" if interactive else "分组结果")
         self.setStyleSheet(
-            "QDialog { background: #F5F5F7; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; }"
-            "QLabel { color: #1D1D1F; background: transparent; }"
-            "QPushButton {"
-            "  background: #007AFF; color: #FFFFFF; border: none; border-radius: 10px;"
-            "  padding: 10px 22px; font-size: 14px; font-weight: 700;"
-            "}"
-            "QPushButton:hover { background: #0066D6; }"
-            "QPushButton:disabled { background: #AEAEB2; }"
+            "QDialog { background: #FAFAFA; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QLabel { color: #18181B; background: transparent; }"
+            "QPushButton { background: #18181B; color: #FAFAFA; border: none; border-radius: 10px; padding: 9px 26px; font-size: 13px; font-weight: 600; }"
+            "QPushButton:hover { background: #27272A; }"
+            "QPushButton:disabled { background: #A1A1AA; }"
         )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 16)
-        root.setSpacing(10)
+        root.setContentsMargins(24, 20, 24, 20)
+        root.setSpacing(12)
 
-        self.lbl_title = QLabel(
-            "<b>老师发起了临时作业分组，点击下方按钮随机抽取小组！</b>"
-            if interactive
-            else "<b>老师已完成随机分组，正在为你揭晓所属小组...</b>"
-        )
+        self.lbl_title = QLabel("点击任意一张卡片抽取小组" if interactive else "已分配小组")
         self.lbl_title.setAlignment(Qt.AlignCenter)
-        self.lbl_title.setWordWrap(True)
-        self.lbl_title.setStyleSheet("font-size: 14px; color: #1D1D1F;")
+        self.lbl_title.setStyleSheet("font-size: 15px; font-weight: 600; color: #18181B;")
         root.addWidget(self.lbl_title)
 
-        w_row = QHBoxLayout()
-        w_row.addStretch()
-        self.wheel = GroupWheelWidget(self.group_names, self.group_colors, self)
-        self.wheel.spin_finished.connect(self._on_spin_finished)
-        w_row.addWidget(self.wheel)
-        w_row.addStretch()
-        root.addLayout(w_row)
+        card_grid = QGridLayout()
+        card_grid.setSpacing(2)
+        card_grid.setAlignment(Qt.AlignCenter)
 
-        self.lbl_result = QLabel("点击下方按钮开始旋转转盘" if interactive else "转盘旋转中...")
+        if interactive:
+            n = len(self.group_names)
+            compact = n > 4
+            cw, ch = (168, 232) if compact else (196, 270)
+            cols = min(4, n) if n <= 4 else (3 if n <= 6 else 4)
+            for i in range(n):
+                c = FlipCardWidget(
+                    card_index=i,
+                    card_number=i + 1,
+                    card_w=cw,
+                    card_h=ch,
+                    can_flip=True,
+                    parent=self,
+                )
+                c.clicked.connect(self._on_card_clicked)
+                c.flip_finished.connect(self._on_flip_finished)
+                self.cards.append(c)
+                card_grid.addWidget(c, i // cols, i % cols)
+        else:
+            gi = int((preassigned or {}).get("group_index", 0))
+            gname = str((preassigned or {}).get("group_name") or (self.group_names[gi] if 0 <= gi < len(self.group_names) else f"第 {gi + 1} 组"))
+            mems = list((preassigned or {}).get("members") or [])
+            content = " · ".join(mems) if mems else "临时作业分组"
+            c = FlipCardWidget(
+                card_index=0,
+                card_number=gi + 1,
+                back_title=gname,
+                back_content=content,
+                back_badge_num=f"{gi + 1:02d}",
+                card_w=220,
+                card_h=300,
+                can_flip=False,
+                parent=self,
+            )
+            c.flip_finished.connect(self._on_flip_finished)
+            self.cards.append(c)
+            card_grid.addWidget(c, 0, 0)
+
+        root.addLayout(card_grid)
+
+        self.lbl_result = QLabel("")
         self.lbl_result.setAlignment(Qt.AlignCenter)
-        self.lbl_result.setWordWrap(True)
-        self.lbl_result.setStyleSheet("font-size: 13px; color: #6E6E73;")
+        self.lbl_result.setStyleSheet("font-size: 12px; color: #71717A;")
+        self.lbl_result.setVisible(False)
         root.addWidget(self.lbl_result)
 
-        self.btn_action = QPushButton("点击随机抽组" if interactive else "正在揭晓...")
-        self.btn_action.setEnabled(interactive)
-        self.btn_action.clicked.connect(self._on_action_clicked)
-        root.addWidget(self.btn_action)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.btn_action = QPushButton("确定")
+        self.btn_action.setVisible(False)
+        self.btn_action.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_action)
+        btn_row.addStretch()
+        root.addLayout(btn_row)
 
         self.draw_response.connect(self._on_draw_response)
+        self.adjustSize()
 
         if not interactive and preassigned is not None:
-            gi = int(preassigned.get("group_index", 0))
-            QTimer.singleShot(120, lambda: self.wheel.spin_to_index(gi, duration_sec=2.0))
+            self._picked_card_idx = 0
+            QTimer.singleShot(340, lambda: self.cards[0].flip_to(True, duration_sec=0.72))
 
-    def _on_action_clicked(self):
-        if self._has_drawn:
-            self.accept()
+    def _on_card_clicked(self, card_idx: int):
+        if self._busy or self._has_drawn or not (0 <= card_idx < len(self.cards)):
             return
-        self.btn_action.setEnabled(False)
-        self.btn_action.setText("正在随机抽组...")
-        self.lbl_result.setText("正在向老师端请求随机均衡分组...")
+        self._busy = True
+        self._picked_card_idx = card_idx
+        for i, c in enumerate(self.cards):
+            c.set_can_flip(False)
+            if i != card_idx:
+                c.set_dimmed(True)
+        self.lbl_result.setVisible(False)
 
         def _worker():
             try:
@@ -2749,29 +2625,33 @@ class StudentGroupDrawDialog(QDialog):
 
     def _on_draw_response(self, ok: bool, data: dict, err: str):
         if not ok:
-            self.btn_action.setEnabled(True)
-            self.btn_action.setText("重试随机抽组")
+            self._busy = False
+            for c in self.cards:
+                c.set_can_flip(True)
+                c.set_dimmed(False)
             self.lbl_result.setText(err)
-            self.lbl_result.setStyleSheet("font-size: 12px; color: #D70015;")
+            self.lbl_result.setStyleSheet("font-size: 12px; color: #DC2626;")
+            self.lbl_result.setVisible(True)
             return
         self._pending_result = data
-        self.lbl_result.setText("转盘飞速旋转中，即将揭晓你的小组...")
-        self.lbl_result.setStyleSheet("font-size: 13px; color: #007AFF; font-weight: 600;")
-        self.wheel.spin_to_index(int(data.get("group_index", 0)), duration_sec=2.3)
+        gi = int(data.get("group_index", 0))
+        gname = str(data.get("group_name") or (self.group_names[gi] if 0 <= gi < len(self.group_names) else f"第 {gi + 1} 组"))
+        mems = list(data.get("members") or [])
+        content = " · ".join(mems) if mems else "临时作业分组"
+        card = self.cards[self._picked_card_idx]
+        card.set_back_data(title=gname, content=content, badge_num=f"{gi + 1:02d}")
+        card.flip_to(True, duration_sec=0.68)
 
-    def _on_spin_finished(self, gi: int):
+    def _on_flip_finished(self, card_idx: int, is_flipped: bool):
+        if not is_flipped:
+            return
         self._has_drawn = True
+        self._busy = False
         info = self._pending_result or {}
+        gi = int(info.get("group_index", 0))
         gname = str(info.get("group_name") or (self.group_names[gi] if 0 <= gi < len(self.group_names) else f"第 {gi + 1} 组"))
-        gcol = str(info.get("group_color") or self.group_colors[gi % len(self.group_colors)])
-        members = list(info.get("members") or [])
-        mem_txt = f"\n当前同组成员：{'、'.join(members)}" if members else ""
-        self.lbl_title.setText(f"<span style='color:{gcol}; font-size:18px; font-weight:700;'>恭喜！你已进入【{gname}】</span>")
-        self.lbl_result.setText(f"临时分组已自动记住，重启后依然保持。{mem_txt}")
-        self.lbl_result.setStyleSheet("font-size: 13px; color: #1D1D1F;")
-        self.btn_action.setText("知道了")
-        self.btn_action.setStyleSheet(f"QPushButton {{ background: {gcol}; color: #FFFFFF; border: none; border-radius: 10px; padding: 10px 22px; font-size: 14px; font-weight: 700; }}")
-        self.btn_action.setEnabled(True)
+        self.lbl_title.setText(f"你已进入 {gname}")
+        self.btn_action.setVisible(True)
         if callable(self.on_assigned):
             self.on_assigned(info)
 

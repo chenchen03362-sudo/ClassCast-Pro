@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.flip_card import FlipCardWidget
 from common.platform_utils import IS_MAC, open_path_in_os
 from common.protocol import (
     APP_VERSION,
@@ -2198,7 +2199,11 @@ class ShuffleStageWidget(QFrame):
 
 
 class GroupingDialog(QDialog):
-    """Temporary homework random grouping console: Teacher auto-shuffle + Student interactive wheel draw, persisted across restarts."""
+    """Minimalist 21st.dev 3D FlipCard temporary grouping console for Teacher PC:
+    - Uses the exact same FlipCardWidget component as Student PC
+    - Every group card supports 3D mouse hover tilt (±15 deg) and click-to-flip (0 <-> 180 deg)
+    - Supports staggered 3D wave flip on auto-grouping, flip-all/unflip-all, live student draws, restart persistence & disband.
+    """
 
     def __init__(
         self,
@@ -2217,27 +2222,40 @@ class GroupingDialog(QDialog):
         self.on_start_student_draw = on_start_student_draw
         self.on_fill_remaining = on_fill_remaining
         self.on_disband = on_disband
-        self._highlight_group_idx: int = -1
         self._custom_names_touched = False
+        self.flip_cards: list[FlipCardWidget] = []
 
-        self.setWindowTitle("课堂临时随机分组（作业分组 · 重启保持）")
-        self.resize(820, 650)
-        self.setStyleSheet(DARK_DIALOG_STYLE)
+        self.setWindowTitle("课堂临时随机分组")
+        self.resize(940, 680)
+        self.setStyleSheet(
+            "QDialog { background: #FAFAFA; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QFrame#CtrlBar { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 14px; }"
+            "QLabel { color: #18181B; background: transparent; }"
+            "QSpinBox, QLineEdit { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 5px 10px; font-size: 12px; }"
+            "QSpinBox:focus, QLineEdit:focus { border: 1px solid #18181B; background: #FFFFFF; }"
+            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #E4E4E7; }"
+            "QPushButton:disabled { color: #A1A1AA; background: #F4F4F5; }"
+            "QPushButton#PrimaryBtn { background: #18181B; color: #FAFAFA; border: none; }"
+            "QPushButton#PrimaryBtn:hover { background: #27272A; }"
+            "QPushButton#DangerBtn { background: #FFFFFF; color: #DC2626; border: 1px solid #FECACA; }"
+            "QPushButton#DangerBtn:hover { background: #FEF2F2; }"
+        )
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
 
-        # Control card
+        # Clean minimalist control bar (no noisy banner, no blue progress bar)
         ctrl = QFrame()
-        ctrl.setObjectName("Card")
+        ctrl.setObjectName("CtrlBar")
         clay = QVBoxLayout(ctrl)
         clay.setContentsMargins(14, 12, 14, 12)
-        clay.setSpacing(9)
+        clay.setSpacing(10)
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        row1.addWidget(QLabel("<b>小组数量：</b>"))
+        row1.addWidget(QLabel("组数"))
         self.spn_groups = QSpinBox()
         self.spn_groups.setRange(2, 12)
         self.spn_groups.setValue(4)
@@ -2245,88 +2263,90 @@ class GroupingDialog(QDialog):
         self.spn_groups.valueChanged.connect(self._on_group_count_changed)
         row1.addWidget(self.spn_groups)
 
-        row1.addWidget(QLabel("小组名称（逗号分隔）："))
+        row1.addWidget(QLabel("组名"))
         self.ed_names = QLineEdit("第 1 组, 第 2 组, 第 3 组, 第 4 组")
         self.ed_names.textEdited.connect(lambda _: setattr(self, "_custom_names_touched", True))
         row1.addWidget(self.ed_names, 1)
 
         self.lbl_scope = QLabel("")
-        self.lbl_scope.setStyleSheet("color: #007AFF; font-weight: 600; font-size: 12px;")
+        self.lbl_scope.setStyleSheet("color: #71717A; font-size: 12px; font-weight: 500;")
         row1.addWidget(self.lbl_scope)
         clay.addLayout(row1)
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
-        self.btn_auto = QPushButton("一键自动分组 (动画)")
+        self.btn_auto = QPushButton("一键自动分组")
         self.btn_auto.setObjectName("PrimaryBtn")
-        self.btn_auto.setToolTip("由教师端随机均衡分组，双端同步播放洗牌揭晓动画")
         self.btn_auto.clicked.connect(self._on_auto_clicked)
         row2.addWidget(self.btn_auto)
 
-        self.btn_stu_draw = QPushButton("学生点击抽组 (转盘动画)")
-        self.btn_stu_draw.setToolTip("向全班学生弹出幸运转盘，学生点击后随机均衡进组并实时回传")
+        self.btn_stu_draw = QPushButton("学生翻牌抽组")
         self.btn_stu_draw.clicked.connect(self._on_student_draw_clicked)
         row2.addWidget(self.btn_stu_draw)
 
+        self.btn_flip_open = QPushButton("全部翻开")
+        self.btn_flip_open.clicked.connect(lambda: self.flip_all(True))
+        row2.addWidget(self.btn_flip_open)
+
+        self.btn_flip_close = QPushButton("全部盖回")
+        self.btn_flip_close.clicked.connect(lambda: self.flip_all(False))
+        row2.addWidget(self.btn_flip_close)
+
         self.btn_fill = QPushButton("补分未抽同学")
-        self.btn_fill.setToolTip("将尚未点击抽签的在线学生随机补分到各小组")
         self.btn_fill.setVisible(False)
         self.btn_fill.clicked.connect(self._on_fill_clicked)
         row2.addWidget(self.btn_fill)
 
-        self.btn_copy = QPushButton("复制分组名单")
+        self.btn_copy = QPushButton("复制名单")
         self.btn_copy.clicked.connect(self._copy_groups)
         row2.addWidget(self.btn_copy)
 
         row2.addStretch()
 
-        self.btn_disband = QPushButton("解除临时分组")
+        self.btn_disband = QPushButton("解除分组")
         self.btn_disband.setObjectName("DangerBtn")
-        self.btn_disband.setToolTip("立即解除本次临时作业分组，同步清除所有学生端分组显示")
         self.btn_disband.clicked.connect(self._on_disband_clicked)
         row2.addWidget(self.btn_disband)
         clay.addLayout(row2)
         root.addWidget(ctrl)
 
-        # Animation stage
-        self.stage = ShuffleStageWidget(self)
-        root.addWidget(self.stage)
-
-        # Group cards grid
-        self.lbl_progress = QLabel("当前尚未开启分组")
-        self.lbl_progress.setStyleSheet("font-weight: 600; color: #1D1D1F;")
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setStyleSheet("color: #71717A; font-size: 12px; padding-left: 4px;")
         root.addWidget(self.lbl_progress)
 
+        # Clean #FAFAFA 3D FlipCard gallery canvas
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setStyleSheet("QScrollArea { background: #FBFBFD; border: 1px solid #E5E5EA; border-radius: 10px; }")
+        self.scroll.setStyleSheet("QScrollArea { background: #FAFAFA; border: none; }")
         self.grid_host = QWidget()
-        self.grid_host.setStyleSheet("background: #FBFBFD;")
+        self.grid_host.setStyleSheet("background: #FAFAFA;")
         self.grid_lay = QGridLayout(self.grid_host)
-        self.grid_lay.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.grid_lay.setContentsMargins(12, 12, 12, 12)
-        self.grid_lay.setSpacing(12)
+        self.grid_lay.setAlignment(Qt.AlignCenter)
+        self.grid_lay.setContentsMargins(6, 6, 6, 6)
+        self.grid_lay.setSpacing(2)
         self.scroll.setWidget(self.grid_host)
         root.addWidget(self.scroll, 1)
 
-        self.refresh_from_state()
+        self.refresh_from_state(initial_reveal=True)
 
     def _on_group_count_changed(self, n: int):
         if not self._custom_names_touched:
             self.ed_names.setText(", ".join(f"第 {i + 1} 组" for i in range(n)))
+        st = self.get_state() or {}
+        if not st.get("active"):
+            self.refresh_from_state()
 
     def _parse_group_names(self) -> list[str]:
         n = int(self.spn_groups.value())
         raw = [s.strip() for s in self.ed_names.text().replace("，", ",").split(",") if s.strip()]
-        out = []
-        for i in range(n):
-            out.append(raw[i] if i < len(raw) else f"第 {i + 1} 组")
-        return out
+        return [raw[i] if i < len(raw) else f"第 {i + 1} 组" for i in range(n)]
 
-    def _set_controls_busy(self, busy: bool):
-        self.btn_auto.setEnabled(not busy)
-        self.btn_stu_draw.setEnabled(not busy)
-        self.btn_disband.setEnabled(not busy and bool((self.get_state() or {}).get("active")))
+    def flip_all(self, flipped: bool, stagger_ms: int = 120):
+        for i, card in enumerate(self.flip_cards):
+            if stagger_ms > 0:
+                QTimer.singleShot(i * stagger_ms, lambda c=card, fl=flipped: c.flip_to(fl, duration_sec=0.62))
+            else:
+                card.flip_to(flipped, duration_sec=0.62)
 
     def _on_auto_clicked(self):
         parts = self.get_participants()
@@ -2335,14 +2355,12 @@ class GroupingDialog(QDialog):
             return
         n = int(self.spn_groups.value())
         gnames = self._parse_group_names()
-        self._set_controls_busy(True)
-
-        def _finish():
-            self.on_auto_group(n, gnames)
-            self._set_controls_busy(False)
-            self.refresh_from_state()
-
-        self.stage.start_auto_shuffle([p[2] for p in parts], gnames, on_done=_finish)
+        self.on_auto_group(n, gnames)
+        self.refresh_from_state(initial_reveal=False)
+        for c in self.flip_cards:
+            c.set_flipped_instant(False)
+        # Staggered 3D cascade flip revealing every group card one by one!
+        self.flip_all(True, stagger_ms=190)
 
     def _on_student_draw_clicked(self):
         parts = self.get_participants()
@@ -2352,17 +2370,14 @@ class GroupingDialog(QDialog):
         n = int(self.spn_groups.value())
         gnames = self._parse_group_names()
         self.on_start_student_draw(n, gnames)
-        self.stage.set_status(
-            f"已向 {len(parts)} 台学生机弹出随机抽组转盘！",
-            "学生点击屏幕上的「点击随机抽组」后，将自动均衡进组并实时显示在下方",
-            "#007AFF",
-        )
-        self.refresh_from_state()
+        self.refresh_from_state(initial_reveal=False)
+        for c in self.flip_cards:
+            c.set_flipped_instant(False)
 
     def _on_fill_clicked(self):
         self.on_fill_remaining()
-        self.stage.set_status("已为其余未抽签同学完成随机补分！", "全员均已分入小组，重启后状态保持不变", "#34C759")
-        self.refresh_from_state()
+        self.refresh_from_state(initial_reveal=False)
+        self.flip_all(True, stagger_ms=140)
 
     def _on_disband_clicked(self):
         st = self.get_state() or {}
@@ -2378,35 +2393,61 @@ class GroupingDialog(QDialog):
         if ans != QMessageBox.Yes:
             return
         self.on_disband()
-        self._highlight_group_idx = -1
-        self.stage.set_status("临时分组已解除", "学生机已恢复自由状态，随时可重新发起分组", "#8E8E93")
-        self.refresh_from_state()
+        self.refresh_from_state(initial_reveal=False)
+        self.flip_all(False, stagger_ms=90)
 
     def on_live_student_drawn(self, student_name: str, group_idx: int, group_name: str, color_hex: str):
-        self._highlight_group_idx = group_idx
-        self.stage.flash_student_draw(student_name, group_name, color_hex)
-        self.refresh_from_state()
+        self.refresh_from_state(initial_reveal=False)
+        if 0 <= group_idx < len(self.flip_cards):
+            card = self.flip_cards[group_idx]
+            if not card.is_flipped:
+                card.flip_to(True, duration_sec=0.62)
+        self.lbl_progress.setText(f"{student_name} 已翻牌进入 {group_name}（点击任意卡片可正反翻转）")
 
-    def refresh_from_state(self):
-        st = self.get_state() or {}
-        parts = self.get_participants()
-        self.lbl_scope.setText(f"在线学生 {len(parts)} 人")
-        active = bool(st.get("active"))
-        self.btn_disband.setEnabled(active)
-        self.btn_copy.setEnabled(active)
-
+    def _ensure_card_count(self, gcount: int, preserve_flipped: bool = True):
+        if len(self.flip_cards) == gcount:
+            return
+        prev_states = [c.is_flipped for c in self.flip_cards] if preserve_flipped else []
         while self.grid_lay.count():
             item = self.grid_lay.takeAt(0)
             if item.widget():
                 item.widget().deleteLater()
+        self.flip_cards.clear()
+
+        compact = gcount > 4
+        cw, ch = (176, 242) if compact else (196, 272)
+        cols = min(4, gcount) if gcount <= 4 else (3 if gcount <= 6 else 4)
+        for gi in range(gcount):
+            c = FlipCardWidget(
+                card_index=gi,
+                card_number=gi + 1,
+                card_w=cw,
+                card_h=ch,
+                can_flip=True,
+                auto_toggle_on_click=True,
+                parent=self.grid_host,
+            )
+            if gi < len(prev_states) and prev_states[gi]:
+                c.set_flipped_instant(True)
+            self.flip_cards.append(c)
+            self.grid_lay.addWidget(c, gi // cols, gi % cols)
+
+    def refresh_from_state(self, initial_reveal: bool = False):
+        st = self.get_state() or {}
+        parts = self.get_participants()
+        self.lbl_scope.setText(f"在线 {len(parts)} 人")
+        active = bool(st.get("active"))
+        self.btn_disband.setEnabled(active)
+        self.btn_copy.setEnabled(active)
 
         if not active:
+            gcount = int(self.spn_groups.value())
+            gnames = self._parse_group_names()
             self.btn_fill.setVisible(False)
-            self.lbl_progress.setText("当前状态：未分组（点击上方任一方式即可开始临时分组）")
-            empty = QLabel("尚未创建临时作业分组。\n\n• 方式一「一键自动分组」：老师一键随机均衡分组，师生双端播放洗牌揭晓动画。\n• 方式二「学生点击抽组」：学生电脑弹出幸运大转盘，学生点击后随机进组，老师端实时跳动显示。")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setStyleSheet("color: #86868B; font-size: 13px; padding: 36px; background: transparent;")
-            self.grid_lay.addWidget(empty, 0, 0)
+            self.lbl_progress.setText("未分组 · 点击任意卡片可翻牌预览")
+            self._ensure_card_count(gcount, preserve_flipped=True)
+            for gi, card in enumerate(self.flip_cards):
+                card.set_back_data(title=gnames[gi], content="待分配", badge_num=f"{gi + 1:02d}")
             return
 
         gnames = list(st.get("group_names") or [])
@@ -2417,86 +2458,34 @@ class GroupingDialog(QDialog):
         meta: dict[str, dict] = dict(st.get("student_meta") or {})
         mode = str(st.get("mode") or "teacher_auto")
 
-        # Sync spinbox & group names display to active session
         self.spn_groups.blockSignals(True)
         self.spn_groups.setValue(gcount)
         self.spn_groups.blockSignals(False)
         self.ed_names.setText(", ".join(gnames[:gcount]))
 
-        # Group members per index
-        buckets: list[list[tuple[str, bool]]] = [[] for _ in range(gcount)]
+        buckets: list[list[str]] = [[] for _ in range(gcount)]
         online_by_oid = {oid: disp for oid, _ip, disp in parts}
         for oid, gi in assignments.items():
             if 0 <= int(gi) < gcount:
                 if oid in online_by_oid:
-                    buckets[int(gi)].append((online_by_oid[oid], True))
+                    buckets[int(gi)].append(online_by_oid[oid])
                 else:
                     saved_nm = str((meta.get(oid) or {}).get("name") or oid)
-                    buckets[int(gi)].append((saved_nm, False))
+                    buckets[int(gi)].append(f"{saved_nm}(离线)")
 
         undrawn = [disp for oid, _ip, disp in parts if oid not in assignments]
-        mode_lbl = "学生自抽转盘模式" if mode == "student_draw" else "老师一键自动分组"
-        extra_u = f" · 尚未抽签 {len(undrawn)} 人" if undrawn else " · 全员已分组"
-        self.lbl_progress.setText(f"当前分组进行中（{mode_lbl} · {gcount} 组 · 已分配 {len(assignments)} 人{extra_u}）")
         self.btn_fill.setVisible(mode == "student_draw" and len(undrawn) > 0)
+        rem_txt = f" · 待抽 {len(undrawn)} 人" if undrawn else ""
+        self.lbl_progress.setText(f"{gcount} 组 · 已分配 {len(assignments)} 人{rem_txt} · 点击任意卡片均可正反翻牌")
 
-        if self.stage._mode == "idle" and self.stage._headline.startswith("准备就绪"):
-            self.stage.set_status(
-                f"临时分组保持中：{gcount} 组 · 已分配 {len(assignments)} 人",
-                "重启教师端或学生机后分组仍会自动保持，随时可点击「解除临时分组」",
-                "#34C759",
-            )
-
-        cols = 2 if gcount <= 4 else 3
-        for gi in range(gcount):
-            col_hex = GROUP_PALETTE[gi % len(GROUP_PALETTE)]
-            card = QFrame()
-            is_hl = (gi == self._highlight_group_idx)
-            border_css = f"2px solid {col_hex}" if is_hl else "1px solid #E5E5EA"
-            bg_css = "#F5FAFF" if is_hl else "#FFFFFF"
-            card.setStyleSheet(
-                f"QFrame {{ background: {bg_css}; border: {border_css}; border-radius: 12px; }}"
-            )
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(0, 0, 0, 10)
-            cl.setSpacing(6)
-
-            top_bar = QFrame()
-            top_bar.setFixedHeight(6)
-            top_bar.setStyleSheet(f"background: {col_hex}; border-top-left-radius: 11px; border-top-right-radius: 11px; border: none;")
-            cl.addWidget(top_bar)
-
-            hdr = QHBoxLayout()
-            hdr.setContentsMargins(12, 4, 12, 2)
-            lbl_g = QLabel(gnames[gi])
-            lbl_g.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {col_hex}; background: transparent; border: none;")
-            hdr.addWidget(lbl_g, 1)
-            lbl_cnt = QLabel(f"{len(buckets[gi])} 人")
-            lbl_cnt.setStyleSheet(
-                f"background: {col_hex}; color: #FFFFFF; border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 600; border: none;"
-            )
-            hdr.addWidget(lbl_cnt)
-            cl.addLayout(hdr)
-
-            mem_box = QVBoxLayout()
-            mem_box.setContentsMargins(12, 2, 12, 2)
-            mem_box.setSpacing(4)
-            if not buckets[gi]:
-                em = QLabel("等待学生抽签加入...")
-                em.setStyleSheet("color: #AEAEB2; font-size: 12px; border: none; background: transparent;")
-                mem_box.addWidget(em)
-            else:
-                for nm, is_on in buckets[gi]:
-                    tag = "" if is_on else " (离线)"
-                    ml = QLabel(f"• {nm}{tag}")
-                    ml.setStyleSheet(
-                        f"color: {'#1D1D1F' if is_on else '#8E8E93'}; font-size: 12px; padding: 3px 8px; "
-                        f"background: #F2F2F7; border-radius: 6px; border: none;"
-                    )
-                    mem_box.addWidget(ml)
-            cl.addLayout(mem_box)
-            cl.addStretch()
-            self.grid_lay.addWidget(card, gi // cols, gi % cols)
+        self._ensure_card_count(gcount, preserve_flipped=not initial_reveal)
+        for gi, card in enumerate(self.flip_cards):
+            mems = buckets[gi]
+            title = f"{gnames[gi]} · {len(mems)}人"
+            content = " · ".join(mems) if mems else "等待学生翻牌加入"
+            card.set_back_data(title=title, content=content, badge_num=f"{gi + 1:02d}")
+            if initial_reveal and mems:
+                card.set_flipped_instant(True)
 
     def _copy_groups(self):
         st = self.get_state() or {}
