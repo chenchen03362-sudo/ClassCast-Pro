@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.8"
+APP_VERSION = "v7.9"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -109,7 +109,11 @@ DEFAULT_CONFIG = {
     "student_aliases": {},
     "known_students": {},
     "student_order": [],
+    "student_dock_enabled": True,
+    "student_dock_auto_hide": True,
     "student_dock_pos": "top",
+    "student_dock_x": -1,
+    "student_dock_y": -1,
     "student_dock_collapsed": False,
     "poll_presets": [],
     "default_poll_preset_idx": 0,

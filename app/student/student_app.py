@@ -29,11 +29,11 @@ if str(APP_DIR) not in sys.path:
 import mss
 import numpy as np
 from PIL import Image, ImageDraw, ImageGrab
-from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QRectF, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal, QObject
 
 # Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -53,6 +53,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSpinBox,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -2775,60 +2776,318 @@ class StudentGroupDrawDialog(QDialog):
             self.on_assigned(info)
 
 
-class StudentEdgeDockBar(QFrame):
-    """Configurable floating top/left/right edge dock bar for quick Student actions (Group, Raise Hand, Chat, Homework, Settings)."""
+def _make_dock_vector_icon(kind: str, color_hex: str = "#1D1D1F", size: int = 16, badge_dot: bool = False) -> QIcon:
+    """Render crisp 2x HiDPI Apple-style minimalist monochrome line icons via QPainter."""
+    dpr = 2
+    px = size * dpr
+    pm = QPixmap(px, px)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.scale(dpr, dpr)
+
+    pen = QPen(QColor(color_hex), 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+
+    s = float(size)
+    if kind == "hand":
+        # Open raised hand minimal outline
+        p.drawLine(QPointF(s * 0.30, s * 0.56), QPointF(s * 0.30, s * 0.30))
+        p.drawLine(QPointF(s * 0.44, s * 0.52), QPointF(s * 0.44, s * 0.18))
+        p.drawLine(QPointF(s * 0.58, s * 0.52), QPointF(s * 0.58, s * 0.21))
+        p.drawLine(QPointF(s * 0.72, s * 0.56), QPointF(s * 0.72, s * 0.32))
+        path = QPainterPath()
+        path.moveTo(s * 0.18, s * 0.54)
+        path.lineTo(s * 0.30, s * 0.66)
+        path.quadTo(s * 0.34, s * 0.86, s * 0.52, s * 0.86)
+        path.quadTo(s * 0.74, s * 0.86, s * 0.74, s * 0.62)
+        path.lineTo(s * 0.74, s * 0.34)
+        p.drawPath(path)
+    elif kind == "chat":
+        # Minimal speech bubble
+        path = QPainterPath()
+        path.moveTo(s * 0.16, s * 0.30)
+        path.quadTo(s * 0.16, s * 0.18, s * 0.28, s * 0.18)
+        path.lineTo(s * 0.72, s * 0.18)
+        path.quadTo(s * 0.84, s * 0.18, s * 0.84, s * 0.30)
+        path.lineTo(s * 0.84, s * 0.58)
+        path.quadTo(s * 0.84, s * 0.70, s * 0.72, s * 0.70)
+        path.lineTo(s * 0.42, s * 0.70)
+        path.lineTo(s * 0.22, s * 0.84)
+        path.lineTo(s * 0.24, s * 0.70)
+        path.quadTo(s * 0.16, s * 0.70, s * 0.16, s * 0.58)
+        path.closeSubpath()
+        p.drawPath(path)
+        if badge_dot:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FF3B30"))
+            p.drawEllipse(QRectF(s * 0.68, s * 0.06, s * 0.28, s * 0.28))
+    elif kind == "upload":
+        # Minimal document with upward upload arrow
+        path = QPainterPath()
+        path.moveTo(s * 0.24, s * 0.14)
+        path.lineTo(s * 0.58, s * 0.14)
+        path.lineTo(s * 0.78, s * 0.34)
+        path.lineTo(s * 0.78, s * 0.84)
+        path.lineTo(s * 0.24, s * 0.84)
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.58, s * 0.14), QPointF(s * 0.58, s * 0.34))
+        p.drawLine(QPointF(s * 0.58, s * 0.34), QPointF(s * 0.78, s * 0.34))
+        p.drawLine(QPointF(s * 0.50, s * 0.72), QPointF(s * 0.50, s * 0.44))
+        p.drawLine(QPointF(s * 0.38, s * 0.55), QPointF(s * 0.50, s * 0.43))
+        p.drawLine(QPointF(s * 0.62, s * 0.55), QPointF(s * 0.50, s * 0.43))
+    elif kind == "dock":
+        # Minimal rounded window with top header bar
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.18, s * 0.68, s * 0.64), 3.0, 3.0)
+        p.drawLine(QPointF(s * 0.16, s * 0.40), QPointF(s * 0.84, s * 0.40))
+    elif kind == "chevron_up":
+        p.drawLine(QPointF(s * 0.26, s * 0.62), QPointF(s * 0.50, s * 0.36))
+        p.drawLine(QPointF(s * 0.50, s * 0.36), QPointF(s * 0.74, s * 0.62))
+    elif kind == "chevron_left":
+        p.drawLine(QPointF(s * 0.62, s * 0.26), QPointF(s * 0.36, s * 0.50))
+        p.drawLine(QPointF(s * 0.36, s * 0.50), QPointF(s * 0.62, s * 0.74))
+    elif kind == "chevron_right":
+        p.drawLine(QPointF(s * 0.38, s * 0.26), QPointF(s * 0.64, s * 0.50))
+        p.drawLine(QPointF(s * 0.64, s * 0.50), QPointF(s * 0.38, s * 0.74))
+    p.end()
+    pm.setDevicePixelRatio(dpr)
+    return QIcon(pm)
+
+
+class _GripHandle(QWidget):
+    """Subtle 6-dot drag grip handle matching Apple minimalist floating toolbar."""
+
+    def __init__(self, horizontal: bool = True, parent=None):
+        super().__init__(parent)
+        self.horizontal = horizontal
+        self.setCursor(Qt.OpenHandCursor)
+        if horizontal:
+            self.setFixedSize(16, 22)
+        else:
+            self.setFixedSize(26, 14)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 56))
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        if self.horizontal:
+            for dx in (-2.4, 2.4):
+                for dy in (-4.4, 0.0, 4.4):
+                    p.drawEllipse(QPointF(cx + dx, cy + dy), 1.15, 1.15)
+        else:
+            for dy in (-2.4, 2.4):
+                for dx in (-4.4, 0.0, 4.4):
+                    p.drawEllipse(QPointF(cx + dx, cy + dy), 1.15, 1.15)
+
+
+class _DragFriendlyButton(QPushButton):
+    """QPushButton that forwards long drags (>8px) to parent floating dock so the entire bar drags effortlessly."""
+
+    def __init__(self, text: str = "", parent=None, dock_owner=None):
+        super().__init__(text, parent)
+        self._dock_owner = dock_owner
+        self._press_global: QPoint | None = None
+        self._forwarded_drag = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dock_owner is not None:
+            self._press_global = event.globalPosition().toPoint()
+            self._forwarded_drag = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & Qt.LeftButton) and self._press_global is not None and self._dock_owner is not None:
+            gp = event.globalPosition().toPoint()
+            if not self._forwarded_drag and (gp - self._press_global).manhattanLength() >= max(8, QApplication.startDragDistance()):
+                self._forwarded_drag = True
+                self.setDown(False)
+                self._dock_owner._begin_drag(self._press_global)
+            if self._forwarded_drag:
+                self._dock_owner._continue_drag(gp)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._forwarded_drag and self._dock_owner is not None:
+            self._forwarded_drag = False
+            self._press_global = None
+            self._dock_owner._finish_drag()
+            event.accept()
+            return
+        self._press_global = None
+        super().mouseReleaseEvent(event)
+
+
+class StudentSettingsDialog(QDialog):
+    """Apple-minimalist settings window for Student PC: toggle floating dock, edge auto-hide, snap position & channel."""
+
+    def __init__(self, cfg: dict, on_apply, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.on_apply = on_apply
+        self.setWindowTitle("ClassCast Pro 学生端设置")
+        self.resize(410, 340)
+        self.setStyleSheet(
+            "QDialog { background: #F5F5F7; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; }"
+            "QFrame#Card { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 14px; }"
+            "QLabel { color: #1D1D1F; background: transparent; }"
+            "QCheckBox { color: #1D1D1F; font-size: 13px; spacing: 8px; padding: 3px 0px; }"
+            "QSpinBox { background: #F2F2F7; color: #1D1D1F; border: 1px solid #D2D2D7; border-radius: 8px; padding: 5px 10px; font-size: 13px; }"
+            "QPushButton { background: #F2F2F7; color: #1D1D1F; border: none; border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #E5E5EA; }"
+            "QPushButton#PrimaryBtn { background: #1D1D1F; color: #FFFFFF; }"
+            "QPushButton#PrimaryBtn:hover { background: #000000; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        card_dock = QFrame()
+        card_dock.setObjectName("Card")
+        dl = QVBoxLayout(card_dock)
+        dl.setContentsMargins(16, 14, 16, 14)
+        dl.setSpacing(10)
+
+        lbl_d = QLabel("桌面悬浮快捷栏")
+        lbl_d.setStyleSheet("font-size: 14px; font-weight: 700;")
+        dl.addWidget(lbl_d)
+
+        self.chk_enabled = QCheckBox("开启桌面悬浮快捷栏（可自由拖动）")
+        self.chk_enabled.setChecked(bool(cfg.get("student_dock_enabled", True)) and cfg.get("student_dock_pos") != "hidden")
+        dl.addWidget(self.chk_enabled)
+
+        self.chk_autohide = QCheckBox("贴近屏幕边缘时自动收起，鼠标移过去自动弹出")
+        self.chk_autohide.setChecked(bool(cfg.get("student_dock_auto_hide", True)))
+        dl.addWidget(self.chk_autohide)
+
+        pos_row = QHBoxLayout()
+        pos_row.setSpacing(6)
+        self._chosen_pos = str(cfg.get("student_dock_pos") or "top")
+        if self._chosen_pos == "hidden":
+            self._chosen_pos = "top"
+        self._pos_btns: dict[str, QPushButton] = {}
+        for key, label in (("top", "吸附顶部"), ("left", "吸附左侧"), ("right", "吸附右侧"), ("float", "居中悬浮")):
+            b = QPushButton(label)
+            b.clicked.connect(lambda _=False, k=key: self._pick_pos(k))
+            pos_row.addWidget(b)
+            self._pos_btns[key] = b
+        dl.addLayout(pos_row)
+        self._refresh_pos_btns()
+        root.addWidget(card_dock)
+
+        card_ch = QFrame()
+        card_ch.setObjectName("Card")
+        cl = QHBoxLayout(card_ch)
+        cl.setContentsMargins(16, 12, 16, 12)
+        cl.addWidget(QLabel("<b>班级频道（1 ~ 32）</b>"))
+        cl.addStretch()
+        self.spn_ch = QSpinBox()
+        self.spn_ch.setRange(1, 32)
+        self.spn_ch.setValue(max(1, min(32, int(cfg.get("channel", 1)))))
+        self.spn_ch.setPrefix("频道 ")
+        cl.addWidget(self.spn_ch)
+        root.addWidget(card_ch)
+
+        root.addStretch()
+        btns = QHBoxLayout()
+        btns.addStretch()
+        btn_cancel = QPushButton("取消")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok = QPushButton("保存设置")
+        btn_ok.setObjectName("PrimaryBtn")
+        btn_ok.clicked.connect(self._save)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        root.addLayout(btns)
+
+    def _pick_pos(self, key: str):
+        self._chosen_pos = key
+        self._refresh_pos_btns()
+
+    def _refresh_pos_btns(self):
+        for key, b in self._pos_btns.items():
+            if key == self._chosen_pos:
+                b.setStyleSheet("QPushButton { background: #1D1D1F; color: #FFFFFF; border-radius: 9px; padding: 7px 10px; font-size: 12px; font-weight: 600; }")
+            else:
+                b.setStyleSheet("")
+
+    def _save(self):
+        self.on_apply(
+            enabled=self.chk_enabled.isChecked(),
+            auto_hide=self.chk_autohide.isChecked(),
+            pos=self._chosen_pos,
+            channel=int(self.spn_ch.value()),
+        )
+        self.accept()
+
+
+class StudentEdgeDockBar(QWidget):
+    """Apple-minimalist translucent frosted-white floating pill dock:
+    - Free drag anywhere on screen (persisted across restarts)
+    - Automatically snaps & tucks into top/left/right screen edges when dragged near a border,
+      leaving a sleek thin hover handle; smoothly slides back out on mouse hover!
+    - Can be enabled/disabled anytime from Student Settings or Tray menu.
+    """
 
     hand_clicked = Signal()
     chat_clicked = Signal()
     homework_clicked = Signal()
     group_clicked = Signal()
-    position_changed = Signal(str)  # top | left | right | hidden
+    settings_clicked = Signal()
+    position_changed = Signal(str)  # top | left | right | float | hidden
     collapsed_changed = Signal(bool)
+    auto_hide_changed = Signal(bool)
+    geometry_saved = Signal(str, int, int)  # dock_pos, x, y
     channel_clicked = Signal()
 
-    def __init__(self, position: str = "top", collapsed: bool = False):
+    EDGE_SNAP_PX = 28
+    SHADOW_PAD = 10
+
+    def __init__(
+        self,
+        position: str = "top",
+        collapsed: bool = False,
+        enabled: bool = True,
+        auto_hide: bool = True,
+        saved_x: int = -1,
+        saved_y: int = -1,
+    ):
         super().__init__()
-        self.dock_pos = position if position in ("top", "left", "right", "hidden") else "top"
-        self.collapsed = bool(collapsed)
-        self.suppressed = False
-        self._hand_raised = False
-        self._unread_count = 0
-        self._group_name = ""
-        self._group_color = "#007AFF"
+        self.enabled_by_user: bool = bool(enabled) and (position != "hidden")
+        self.auto_hide_edge: bool = bool(auto_hide)
+        self.dock_pos: str = position if position in ("top", "left", "right", "float") else "top"
+        if position == "hidden":
+            self.enabled_by_user = False
+        self.collapsed: bool = bool(collapsed)
+        self.suppressed: bool = False
+        self._edge_hidden: bool = False
+        self._hand_raised: bool = False
+        self._unread_count: int = 0
+        self._group_name: str = ""
+        self._group_color: str = "#1D1D1F"
+        self._saved_x: int = int(saved_x)
+        self._saved_y: int = int(saved_y)
 
-        self.setObjectName("StudentDockBar")
+        # Drag & hover animation state
+        self._dragging: bool = False
+        self._drag_offset: QPoint = QPoint(0, 0)
+        self._menu_open: bool = False
+        self._hover_active: bool = False
+        self._slide_anim: QPropertyAnimation | None = None
+
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setStyleSheet(
-            "QFrame#StudentDockBar {"
-            "  background: rgba(255, 255, 255, 244);"
-            "  border: 1px solid #D1D1D6;"
-            "  border-radius: 14px;"
-            "  font-family: 'Microsoft YaHei UI';"
-            "}"
-            "QPushButton {"
-            "  background: #F2F2F7; color: #1D1D1F; border: none; border-radius: 9px;"
-            "  padding: 5px 10px; font-size: 12px; font-weight: 600;"
-            "}"
-            "QPushButton:hover { background: #E5E5EA; }"
-            "QPushButton#HandActive { background: #FF9500; color: #FFFFFF; }"
-            "QPushButton#HandActive:hover { background: #E08200; }"
-            "QPushButton#ChatUnread { background: #FF3B30; color: #FFFFFF; }"
-            "QPushButton#ChatUnread:hover { background: #D70015; }"
-            "QPushButton#CollapseBtn {"
-            "  background: transparent; color: #86868B; padding: 4px 7px; font-size: 11px;"
-            "}"
-            "QPushButton#CollapseBtn:hover { background: #E5E5EA; color: #1D1D1F; }"
-        )
-
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(20)
-        shadow.setOffset(0, 3)
-        shadow.setColor(QColor(0, 0, 0, 36))
-        self.setGraphicsEffect(shadow)
+        self.setMouseTracking(True)
 
         self._root_lay = QVBoxLayout(self)
-        self._root_lay.setContentsMargins(0, 0, 0, 0)
+        self._root_lay.setContentsMargins(self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD, self.SHADOW_PAD)
         self._root_lay.setSpacing(0)
 
         self._container: QWidget | None = None
@@ -2839,8 +3098,93 @@ class StudentEdgeDockBar(QFrame):
         self.btn_pos: QPushButton | None = None
         self.btn_fold: QPushButton | None = None
 
+        # Graceful leave timer -> auto-tuck into screen edge after 480ms
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.setInterval(480)
+        self._hide_timer.timeout.connect(self._try_auto_hide_to_edge)
+
+        # Lightweight cursor proximity watcher when tucked into edge (ensures instant reveal on screen border touch!)
+        self._peek_timer = QTimer(self)
+        self._peek_timer.setInterval(120)
+        self._peek_timer.timeout.connect(self._poll_edge_hover)
+
         self._rebuild_contents()
-        self._apply_visibility_and_geometry()
+        self._apply_visibility_and_geometry(initial=True)
+
+    @property
+    def is_edge_docked(self) -> bool:
+        return self.dock_pos in ("top", "left", "right")
+
+    @property
+    def is_tucked(self) -> bool:
+        return self._edge_hidden
+
+    def _is_horizontal(self) -> bool:
+        return self.dock_pos in ("top", "float")
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(8.0, self.width() - pad * 2.0), max(8.0, self.height() - pad * 2.0))
+
+        if self._edge_hidden:
+            # Sleek thin Apple Home-Bar style translucent edge peek indicator
+            r = min(rect.width(), rect.height()) / 2.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(0, 0, 0, 18))
+            p.drawRoundedRect(rect.adjusted(-1, 1, 1, 2), r + 1, r + 1)
+            p.setBrush(QColor(250, 251, 254, 232))
+            p.setPen(QPen(QColor(0, 0, 0, 28), 1.0))
+            p.drawRoundedRect(rect, r, r)
+            # Subtle inner grip line
+            p.setPen(Qt.NoPen)
+            if self._unread_count > 0:
+                p.setBrush(QColor("#FF3B30"))
+            elif self._hand_raised:
+                p.setBrush(QColor("#1D1D1F"))
+            else:
+                p.setBrush(QColor(0, 0, 0, 72))
+            if self.dock_pos == "top":
+                p.drawRoundedRect(QRectF(rect.center().x() - 16, rect.center().y() - 1.5, 32, 3.0), 1.5, 1.5)
+            else:
+                p.drawRoundedRect(QRectF(rect.center().x() - 1.5, rect.center().y() - 16, 3.0, 32), 1.5, 1.5)
+            return
+
+        # Full Apple frosted-white pill silhouette with soft multi-layer ambient shadow
+        radius = min(19.0, min(rect.width(), rect.height()) / 2.0) if self._is_horizontal() else 16.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 11))
+        p.drawRoundedRect(rect.adjusted(-2.5, 1.0, 2.5, 5.0), radius + 2.5, radius + 2.5)
+        p.setBrush(QColor(15, 23, 42, 18))
+        p.drawRoundedRect(rect.adjusted(-0.5, 0.5, 0.5, 2.5), radius + 0.5, radius + 0.5)
+
+        p.setBrush(QColor(250, 251, 254, 242))
+        p.setPen(QPen(QColor(0, 0, 0, 24), 1.0))
+        p.drawRoundedRect(rect, radius, radius)
+
+    def _btn_qss(self, active: bool = False, icon_only: bool = False) -> str:
+        if icon_only:
+            return (
+                "QPushButton { background: transparent; color: #6E6E73; border: none; "
+                "border-radius: 13px; padding: 5px; }"
+                "QPushButton:hover { background: rgba(0, 0, 0, 0.06); color: #1D1D1F; }"
+            )
+        if active:
+            return (
+                "QPushButton { background: #1D1D1F; color: #FFFFFF; border: none; "
+                "border-radius: 14px; padding: 6px 12px; font-family: 'Microsoft YaHei UI'; "
+                "font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover { background: #000000; }"
+            )
+        return (
+            "QPushButton { background: transparent; color: #1D1D1F; border: none; "
+            "border-radius: 14px; padding: 6px 11px; font-family: 'Microsoft YaHei UI'; "
+            "font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(0, 0, 0, 0.055); }"
+            "QPushButton:pressed { background: rgba(0, 0, 0, 0.09); }"
+        )
 
     def _rebuild_contents(self):
         if self._container is not None:
@@ -2850,28 +3194,39 @@ class StudentEdgeDockBar(QFrame):
 
         w = QWidget(self)
         w.setStyleSheet("background: transparent;")
-        is_horiz = (self.dock_pos == "top")
+
+        if self._edge_hidden:
+            # Ultra-compact hover pull-strip tucked against top/left/right edge
+            if self.dock_pos == "top":
+                w.setFixedSize(76, 10)
+            else:
+                w.setFixedSize(10, 76)
+            w.setCursor(Qt.PointingHandCursor)
+            self.btn_group = None
+            self.btn_hand = None
+            self.btn_chat = None
+            self.btn_hw = None
+            self.btn_pos = None
+            self.btn_fold = None
+            self._container = w
+            self._root_lay.addWidget(w)
+            self.adjustSize()
+            self.update()
+            return
+
+        is_horiz = self._is_horizontal()
         lay = QHBoxLayout(w) if is_horiz else QVBoxLayout(w)
-        lay.setContentsMargins(6, 5, 6, 5)
-        lay.setSpacing(5)
+        lay.setContentsMargins(7, 4, 7, 4) if is_horiz else lay.setContentsMargins(5, 7, 5, 7)
+        lay.setSpacing(3)
 
         if self.collapsed:
+            lbl = self._group_name or ("已举手" if self._hand_raised else ("展开" if is_horiz else "展\n开"))
+            btn_exp = _DragFriendlyButton(lbl, w, dock_owner=self)
+            btn_exp.setStyleSheet(self._btn_qss(active=self._hand_raised))
             if self._unread_count > 0:
-                lbl = f"新消息({self._unread_count})"
-            elif self._hand_raised:
-                lbl = "已举手"
-            elif self._group_name:
-                lbl = self._group_name
-            else:
-                lbl = "展开" if is_horiz else "展\n开"
-            btn_exp = QPushButton(lbl)
-            if self._unread_count > 0:
-                btn_exp.setObjectName("ChatUnread")
-            elif self._hand_raised:
-                btn_exp.setObjectName("HandActive")
-            elif self._group_name:
-                btn_exp.setStyleSheet(f"QPushButton {{ background: {self._group_color}; color: #FFFFFF; border-radius: 9px; padding: 5px 10px; font-size: 12px; font-weight: 700; }}")
-            btn_exp.setToolTip("展开学生快捷工具栏（右键可切换顶边栏/侧边栏）")
+                btn_exp.setIcon(_make_dock_vector_icon("chat", "#FFFFFF" if self._hand_raised else "#1D1D1F", 15, badge_dot=True))
+                btn_exp.setIconSize(QSize(15, 15))
+            btn_exp.setToolTip("展开学生悬浮快捷栏（可自由拖动）")
             btn_exp.clicked.connect(lambda: self.set_collapsed(False))
             lay.addWidget(btn_exp)
             self.btn_group = None
@@ -2881,147 +3236,485 @@ class StudentEdgeDockBar(QFrame):
             self.btn_pos = None
             self.btn_fold = btn_exp
         else:
+            # 6-dot minimalist drag handle
+            grip = _GripHandle(horizontal=is_horiz, parent=w)
+            grip.setToolTip("按住自由拖动位置，拖到屏幕边缘自动吸附收起")
+            lay.addWidget(grip, 0, Qt.AlignCenter)
+
+            # Optional monochrome group badge (only when temporary grouping active)
             if self._group_name:
-                self.btn_group = QPushButton(self._group_name)
+                self.btn_group = _DragFriendlyButton(self._group_name, w, dock_owner=self)
                 self.btn_group.setStyleSheet(
-                    f"QPushButton {{ background: {self._group_color}; color: #FFFFFF; border: none; "
-                    f"border-radius: 9px; padding: 5px 10px; font-size: 12px; font-weight: 700; }}"
+                    "QPushButton { background: rgba(0, 0, 0, 0.055); color: #1D1D1F; border: none; "
+                    "border-radius: 13px; padding: 5px 10px; font-family: 'Microsoft YaHei UI'; "
+                    "font-size: 12px; font-weight: 600; }"
+                    "QPushButton:hover { background: rgba(0, 0, 0, 0.095); }"
                 )
-                self.btn_group.setToolTip(f"当前临时分组：{self._group_name}（点击查看同组成员）")
+                self.btn_group.setToolTip(f"当前临时分组：{self._group_name}（点击查看队友）")
                 self.btn_group.clicked.connect(self.group_clicked.emit)
                 lay.addWidget(self.btn_group)
             else:
                 self.btn_group = None
 
-            self.btn_hand = QPushButton("已举手" if self._hand_raised else "举手")
-            if self._hand_raised:
-                self.btn_hand.setObjectName("HandActive")
+            # 1. Raise Hand
+            self.btn_hand = _DragFriendlyButton("已举手" if self._hand_raised else "举手", w, dock_owner=self)
+            self.btn_hand.setIcon(_make_dock_vector_icon("hand", "#FFFFFF" if self._hand_raised else "#1D1D1F", 15))
+            self.btn_hand.setIconSize(QSize(15, 15))
+            self.btn_hand.setStyleSheet(self._btn_qss(active=self._hand_raised))
             self.btn_hand.setToolTip("举手提问 / 取消举手 (Ctrl+Alt+H)")
             self.btn_hand.clicked.connect(self.hand_clicked.emit)
             lay.addWidget(self.btn_hand)
 
+            # 2. Message Teacher (crisp red dot on icon when unread!)
             chat_txt = f"发消息({self._unread_count})" if self._unread_count > 0 else "发消息"
-            self.btn_chat = QPushButton(chat_txt)
-            if self._unread_count > 0:
-                self.btn_chat.setObjectName("ChatUnread")
-            self.btn_chat.setToolTip("给老师发消息 / 查看 24 小时聊天记录 (Ctrl+Alt+M)")
+            self.btn_chat = _DragFriendlyButton(chat_txt, w, dock_owner=self)
+            self.btn_chat.setIcon(_make_dock_vector_icon("chat", "#1D1D1F", 15, badge_dot=(self._unread_count > 0)))
+            self.btn_chat.setIconSize(QSize(15, 15))
+            self.btn_chat.setStyleSheet(self._btn_qss(active=False))
+            self.btn_chat.setToolTip("给老师发消息 / 查看 24 小时记录 (Ctrl+Alt+M)")
             self.btn_chat.clicked.connect(self.chat_clicked.emit)
             lay.addWidget(self.btn_chat)
 
-            self.btn_hw = QPushButton("交作业")
+            # 3. Submit Homework
+            self.btn_hw = _DragFriendlyButton("交作业", w, dock_owner=self)
+            self.btn_hw.setIcon(_make_dock_vector_icon("upload", "#1D1D1F", 15))
+            self.btn_hw.setIconSize(QSize(15, 15))
+            self.btn_hw.setStyleSheet(self._btn_qss(active=False))
             self.btn_hw.setToolTip("打开作业提交窗口")
             self.btn_hw.clicked.connect(self.homework_clicked.emit)
             lay.addWidget(self.btn_hw)
 
-            self.btn_pos = QPushButton("边栏")
-            self.btn_pos.setObjectName("CollapseBtn")
-            self.btn_pos.setToolTip("设置工具栏位置：顶边栏 / 左侧边栏 / 右侧边栏 / 隐藏")
-            self.btn_pos.clicked.connect(self._open_pos_menu)
-            lay.addWidget(self.btn_pos)
+            # Hairline Apple separator
+            sep = QFrame(w)
+            sep.setStyleSheet("background: rgba(0, 0, 0, 0.11); border: none;")
+            if is_horiz:
+                sep.setFixedSize(1, 16)
+            else:
+                sep.setFixedSize(22, 1)
+            lay.addWidget(sep, 0, Qt.AlignCenter)
 
-            self.btn_fold = QPushButton("收起")
-            self.btn_fold.setObjectName("CollapseBtn")
-            self.btn_fold.setToolTip("折叠贴边")
-            self.btn_fold.clicked.connect(lambda: self.set_collapsed(True))
-            lay.addWidget(self.btn_fold)
+            # 4. Dock / Settings button
+            self.btn_pos = _DragFriendlyButton("", w, dock_owner=self)
+            self.btn_pos.setIcon(_make_dock_vector_icon("dock", "#6E6E73", 15))
+            self.btn_pos.setIconSize(QSize(15, 15))
+            self.btn_pos.setFixedSize(28, 28)
+            self.btn_pos.setStyleSheet(self._btn_qss(icon_only=True))
+            self.btn_pos.setToolTip("停靠位置与学生端设置")
+            self.btn_pos.clicked.connect(self._open_pos_menu)
+            lay.addWidget(self.btn_pos, 0, Qt.AlignCenter)
+
+            # 5. Fold / Tuck button
+            chev_kind = "chevron_left" if self.dock_pos == "left" else ("chevron_right" if self.dock_pos == "right" else "chevron_up")
+            self.btn_fold = _DragFriendlyButton("", w, dock_owner=self)
+            self.btn_fold.setIcon(_make_dock_vector_icon(chev_kind, "#6E6E73", 14))
+            self.btn_fold.setIconSize(QSize(14, 14))
+            self.btn_fold.setFixedSize(28, 28)
+            self.btn_fold.setStyleSheet(self._btn_qss(icon_only=True))
+            self.btn_fold.setToolTip("收起悬浮栏")
+            self.btn_fold.clicked.connect(self._on_fold_clicked)
+            lay.addWidget(self.btn_fold, 0, Qt.AlignCenter)
 
         self._container = w
         self._root_lay.addWidget(w)
         self.adjustSize()
+        self.update()
+
+    def _on_fold_clicked(self):
+        if self.is_edge_docked and self.auto_hide_edge:
+            self._tuck_to_edge(animate=True)
+        else:
+            self.set_collapsed(True)
+
+    # ---- Free Drag & Edge Proximity Auto-Hide ----
+    def _begin_drag(self, global_pt: QPoint):
+        self._dragging = True
+        self._hide_timer.stop()
+        self._peek_timer.stop()
+        if self._slide_anim is not None:
+            self._slide_anim.stop()
+        self._drag_offset = global_pt - self.pos()
+        self.setCursor(Qt.ClosedHandCursor)
+
+    def _continue_drag(self, global_pt: QPoint):
+        if not self._dragging:
+            return
+        nx = global_pt.x() - self._drag_offset.x()
+        ny = global_pt.y() - self._drag_offset.y()
+        screen = QGuiApplication.screenAt(global_pt) or QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            min_x = avail.left() - self.SHADOW_PAD
+            max_x = avail.right() - self.width() + self.SHADOW_PAD
+            min_y = avail.top() - self.SHADOW_PAD
+            max_y = avail.bottom() - self.height() + self.SHADOW_PAD
+            nx = max(min_x, min(max_x, nx))
+            ny = max(min_y, min(max_y, ny))
+        self.move(nx, ny)
+
+    def _finish_drag(self):
+        if not self._dragging:
+            return
+        self._dragging = False
+        self.setCursor(Qt.ArrowCursor)
+        self.snap_from_current_geometry(emit_signals=True)
+
+    def snap_from_current_geometry(self, emit_signals: bool = True):
+        """Check proximity to screen borders: snap & enable edge auto-hide if within EDGE_SNAP_PX, else float freely."""
+        screen = QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        pad = self.SHADOW_PAD
+        pill_left = self.x() + pad
+        pill_top = self.y() + pad
+        pill_right = self.x() + self.width() - pad
+
+        d_top = pill_top - avail.top()
+        d_left = pill_left - avail.left()
+        d_right = avail.right() - pill_right
+
+        old_pos = self.dock_pos
+        new_pos = "float"
+        candidates = [(d_top, "top"), (d_left, "left"), (d_right, "right")]
+        min_d, min_edge = min(candidates, key=lambda item: item[0])
+        if min_d <= self.EDGE_SNAP_PX:
+            new_pos = min_edge
+
+        self.dock_pos = new_pos
+        self._edge_hidden = False
+        if new_pos != old_pos:
+            self._rebuild_contents()
+
+        # Align smoothly to snapped border while preserving user's chosen position along that border!
+        w, h = self.width(), self.height()
+        if new_pos == "top":
+            tx = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, self.x()))
+            ty = avail.top() - pad + 4
+        elif new_pos == "left":
+            tx = avail.left() - pad + 4
+            ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, self.y()))
+        elif new_pos == "right":
+            tx = avail.right() - w + pad - 4
+            ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, self.y()))
+        else:
+            tx = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, self.x()))
+            ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, self.y()))
+
+        self._saved_x = tx
+        self._saved_y = ty
+        self._animate_move(QPoint(tx, ty), 180)
+
+        if self.is_edge_docked and self.auto_hide_edge:
+            self._hide_timer.start()
+        else:
+            self._hide_timer.stop()
+            self._peek_timer.stop()
+
+        if emit_signals:
+            if new_pos != old_pos:
+                self.position_changed.emit(new_pos)
+            self.geometry_saved.emit(new_pos, tx, ty)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            if self._edge_hidden:
+                self._reveal_from_edge(animate=True)
+                event.accept()
+                return
+            self._begin_drag(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._dragging and (event.buttons() & Qt.LeftButton):
+            self._continue_drag(event.globalPosition().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dragging:
+            self._finish_drag()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def enterEvent(self, event):
+        self._hover_active = True
+        self._hide_timer.stop()
+        if self._edge_hidden:
+            self._reveal_from_edge(animate=True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover_active = False
+        if self.is_edge_docked and self.auto_hide_edge and not self._dragging and not self._menu_open and not self._edge_hidden:
+            self._hide_timer.start()
+        super().leaveEvent(event)
+
+    def _poll_edge_hover(self):
+        if not self._edge_hidden or not self.isVisible() or self.suppressed:
+            self._peek_timer.stop()
+            return
+        gp = QCursor.pos()
+        # Expand trigger hit-zone slightly around the tucked edge handle so mouse flicks feel effortless
+        hit = self.frameGeometry().adjusted(-8, -8, 8, 8)
+        if hit.contains(gp):
+            self._reveal_from_edge(animate=True)
+
+    def _try_auto_hide_to_edge(self):
+        if not (self.is_edge_docked and self.auto_hide_edge and self.enabled_by_user and not self.suppressed):
+            return
+        if self._dragging or self._menu_open or self._hover_active:
+            return
+        # Double-check actual cursor position before tucking
+        if self.frameGeometry().adjusted(-4, -4, 4, 4).contains(QCursor.pos()):
+            return
+        self._tuck_to_edge(animate=True)
+
+    def _animate_move(self, target: QPoint, ms: int = 220):
+        if self._slide_anim is not None:
+            self._slide_anim.stop()
+        if not self.isVisible() or ms <= 0:
+            self.move(target)
+            return
+        anim = QPropertyAnimation(self, b"pos", self)
+        anim.setDuration(ms)
+        anim.setStartValue(self.pos())
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._slide_anim = anim
+        anim.start()
+
+    def _tuck_to_edge(self, animate: bool = True):
+        if not self.is_edge_docked or self._edge_hidden:
+            return
+        center = self.geometry().center()
+        self._edge_hidden = True
+        self._rebuild_contents()
+        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            pad = self.SHADOW_PAD
+            w, h = self.width(), self.height()
+            if self.dock_pos == "top":
+                tx = max(avail.left() - pad + 12, min(avail.right() - w + pad - 12, center.x() - w // 2))
+                ty = avail.top() - pad + 1
+                start_pt = QPoint(tx, ty + 14)
+            elif self.dock_pos == "left":
+                tx = avail.left() - pad + 1
+                ty = max(avail.top() - pad + 12, min(avail.bottom() - h + pad - 12, center.y() - h // 2))
+                start_pt = QPoint(tx + 14, ty)
+            else:  # right
+                tx = avail.right() - w + pad - 1
+                ty = max(avail.top() - pad + 12, min(avail.bottom() - h + pad - 12, center.y() - h // 2))
+                start_pt = QPoint(tx - 14, ty)
+            if animate and self.isVisible():
+                self.move(start_pt)
+                self._animate_move(QPoint(tx, ty), 200)
+            else:
+                self.move(tx, ty)
+        self._peek_timer.start()
+
+    def _reveal_from_edge(self, animate: bool = True):
+        if not self._edge_hidden:
+            return
+        center = self.geometry().center()
+        self._peek_timer.stop()
+        self._edge_hidden = False
+        self._rebuild_contents()
+        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            pad = self.SHADOW_PAD
+            w, h = self.width(), self.height()
+            if self.dock_pos == "top":
+                tx = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, center.x() - w // 2))
+                ty = avail.top() - pad + 4
+                start_pt = QPoint(tx, avail.top() - h + pad)
+            elif self.dock_pos == "left":
+                tx = avail.left() - pad + 4
+                ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, center.y() - h // 2))
+                start_pt = QPoint(avail.left() - w + pad, ty)
+            else:  # right
+                tx = avail.right() - w + pad - 4
+                ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, center.y() - h // 2))
+                start_pt = QPoint(avail.right() - pad, ty)
+            self._saved_x = tx
+            self._saved_y = ty
+            if animate and self.isVisible():
+                self.move(start_pt)
+                self._animate_move(QPoint(tx, ty), 220)
+            else:
+                self.move(tx, ty)
 
     def _open_pos_menu(self):
+        self._menu_open = True
+        self._hide_timer.stop()
         menu = QMenu(self)
-        act_top = menu.addAction("放顶边栏")
-        act_left = menu.addAction("放左侧边栏")
-        act_right = menu.addAction("放右侧边栏")
-        for a, key in ((act_top, "top"), (act_left, "left"), (act_right, "right")):
+        menu.setStyleSheet(
+            "QMenu { background: #FFFFFF; color: #1D1D1F; border: 1px solid #E5E5EA; border-radius: 10px; padding: 5px; font-family: 'Microsoft YaHei UI'; font-size: 12px; }"
+            "QMenu::item { padding: 6px 16px; border-radius: 6px; }"
+            "QMenu::item:selected { background: #F2F2F7; color: #1D1D1F; }"
+        )
+        act_top = menu.addAction("吸附到屏幕顶部")
+        act_left = menu.addAction("吸附到屏幕左侧")
+        act_right = menu.addAction("吸附到屏幕右侧")
+        act_float = menu.addAction("自由居中悬浮")
+        for a, key in ((act_top, "top"), (act_left, "left"), (act_right, "right"), (act_float, "float")):
             a.setCheckable(True)
             a.setChecked(self.dock_pos == key)
         menu.addSeparator()
-        act_fold = menu.addAction("展开工具栏" if self.collapsed else "贴边收起")
-        act_hide = menu.addAction("隐藏工具栏（仅保留托盘图标）")
-        menu.addSeparator()
-        act_ch = menu.addAction("切换班级频道...")
+        act_auto = menu.addAction("临近边框自动收起")
+        act_auto.setCheckable(True)
+        act_auto.setChecked(self.auto_hide_edge)
+        act_settings = menu.addAction("学生端设置...")
+        act_close = menu.addAction("关闭悬浮快捷栏")
 
         chosen = menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
+        self._menu_open = False
         if chosen == act_top:
-            self.set_dock_position("top")
+            self.set_dock_position("top", reset_xy=True)
         elif chosen == act_left:
-            self.set_dock_position("left")
+            self.set_dock_position("left", reset_xy=True)
         elif chosen == act_right:
-            self.set_dock_position("right")
-        elif chosen == act_fold:
-            self.set_collapsed(not self.collapsed)
-        elif chosen == act_hide:
-            self.set_dock_position("hidden")
-        elif chosen == act_ch:
-            self.channel_clicked.emit()
+            self.set_dock_position("right", reset_xy=True)
+        elif chosen == act_float:
+            self.set_dock_position("float", reset_xy=True)
+        elif chosen == act_auto:
+            self.set_auto_hide(not self.auto_hide_edge)
+        elif chosen == act_settings:
+            self.settings_clicked.emit()
+        elif chosen == act_close:
+            self.set_enabled_by_user(False)
+            self.position_changed.emit("hidden")
+        elif self.is_edge_docked and self.auto_hide_edge:
+            self._hide_timer.start()
 
     def contextMenuEvent(self, event):
         self._open_pos_menu()
         event.accept()
 
-    def set_dock_position(self, pos: str, emit_signal: bool = True):
-        clean = pos if pos in ("top", "left", "right", "hidden") else "top"
-        changed = (clean != self.dock_pos)
-        self.dock_pos = clean
-        if clean != "hidden":
+    def set_enabled_by_user(self, enabled: bool):
+        self.enabled_by_user = bool(enabled)
+        if not self.enabled_by_user:
+            self._hide_timer.stop()
+            self._peek_timer.stop()
+            self.hide()
+        else:
+            self._edge_hidden = False
             self._rebuild_contents()
-        self._apply_visibility_and_geometry()
+            self._apply_visibility_and_geometry(initial=False)
+
+    def set_auto_hide(self, auto_hide: bool, emit_signal: bool = True):
+        val = bool(auto_hide)
+        changed = (val != self.auto_hide_edge)
+        self.auto_hide_edge = val
+        if not self.auto_hide_edge and self._edge_hidden:
+            self._reveal_from_edge(animate=True)
+        elif self.auto_hide_edge and self.is_edge_docked and self.isVisible():
+            self._hide_timer.start()
         if changed and emit_signal:
-            self.position_changed.emit(clean)
+            self.auto_hide_changed.emit(val)
+
+    def set_dock_position(self, pos: str, emit_signal: bool = True, reset_xy: bool = False):
+        if pos == "hidden":
+            self.enabled_by_user = False
+            self._hide_timer.stop()
+            self._peek_timer.stop()
+            self.hide()
+            if emit_signal:
+                self.position_changed.emit("hidden")
+            return
+        clean = pos if pos in ("top", "left", "right", "float") else "top"
+        changed = (clean != self.dock_pos) or (not self.enabled_by_user)
+        self.enabled_by_user = True
+        self.dock_pos = clean
+        self._edge_hidden = False
+        if reset_xy:
+            self._saved_x = -1
+            self._saved_y = -1
+        self._rebuild_contents()
+        self._apply_visibility_and_geometry(initial=False)
+        if emit_signal:
+            if changed:
+                self.position_changed.emit(clean)
+            self.geometry_saved.emit(clean, self.x(), self.y())
 
     def set_collapsed(self, collapsed: bool, emit_signal: bool = True):
         val = bool(collapsed)
         if val == self.collapsed:
             return
         self.collapsed = val
+        self._edge_hidden = False
         self._rebuild_contents()
-        self._apply_visibility_and_geometry()
+        self._apply_visibility_and_geometry(initial=False)
         if emit_signal:
             self.collapsed_changed.emit(val)
 
     def set_suppressed(self, suppressed: bool):
         self.suppressed = bool(suppressed)
-        self._apply_visibility_and_geometry()
+        if self.suppressed:
+            self._hide_timer.stop()
+            self._peek_timer.stop()
+        self._apply_visibility_and_geometry(initial=False)
 
     def set_hand_state(self, raised: bool):
         self._hand_raised = bool(raised)
         self._rebuild_contents()
-        self._apply_visibility_and_geometry()
+        if self.isVisible():
+            self.update()
 
     def set_unread_count(self, count: int):
         self._unread_count = max(0, int(count))
         self._rebuild_contents()
-        self._apply_visibility_and_geometry()
+        if self.isVisible():
+            self.update()
 
-    def set_group_info(self, group_name: str, group_color: str = "#007AFF"):
+    def set_group_info(self, group_name: str, group_color: str = "#1D1D1F"):
         self._group_name = str(group_name or "").strip()
-        self._group_color = str(group_color or "#007AFF")
+        self._group_color = str(group_color or "#1D1D1F")
         self._rebuild_contents()
-        self._apply_visibility_and_geometry()
+        if self.isVisible():
+            self.update()
 
-    def _apply_visibility_and_geometry(self):
-        if self.suppressed or self.dock_pos == "hidden":
+    def _apply_visibility_and_geometry(self, initial: bool = False):
+        if self.suppressed or not self.enabled_by_user:
             self.hide()
             return
         self.adjustSize()
         screen = QGuiApplication.primaryScreen()
         if screen:
             avail = screen.availableGeometry()
-            w = self.width()
-            h = self.height()
+            pad = self.SHADOW_PAD
+            w, h = self.width(), self.height()
+            has_saved = (self._saved_x >= avail.left() - pad and self._saved_y >= avail.top() - pad)
             if self.dock_pos == "top":
-                x = avail.left() + max(0, (avail.width() - w) // 2)
-                y = avail.top() + 4
+                x = self._saved_x if has_saved else (avail.left() + max(0, (avail.width() - w) // 2))
+                x = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, x))
+                y = avail.top() - pad + 4
             elif self.dock_pos == "left":
-                x = avail.left() + 4
-                y = avail.top() + max(0, (avail.height() - h) // 2)
-            else:  # right
-                x = avail.right() - w - 4
-                y = avail.top() + max(0, (avail.height() - h) // 2)
+                x = avail.left() - pad + 4
+                y = self._saved_y if has_saved else (avail.top() + max(0, (avail.height() - h) // 2))
+                y = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, y))
+            elif self.dock_pos == "right":
+                x = avail.right() - w + pad - 4
+                y = self._saved_y if has_saved else (avail.top() + max(0, (avail.height() - h) // 2))
+                y = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, y))
+            else:  # float
+                x = self._saved_x if has_saved else (avail.left() + max(0, (avail.width() - w) // 2))
+                y = self._saved_y if has_saved else (avail.top() + 64)
+                x = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, x))
+                y = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, y))
             self.move(x, y)
         self.show()
+        if self.is_edge_docked and self.auto_hide_edge and not self._dragging and not self._hover_active:
+            if initial:
+                # Show briefly for 1.8s on startup so student sees where it is, then gently tuck into edge!
+                QTimer.singleShot(1800, self._try_auto_hide_to_edge)
+            else:
+                self._hide_timer.start()
 
 
 class _CmdBridge(QObject):
@@ -3219,6 +3912,7 @@ class StudentAgent:
         self._poll_dlg: PollVoteDialog | None = None
         self._chat_dlg: StudentChatDialog | None = None
         self._group_dlg: StudentGroupDrawDialog | None = None
+        self._settings_dlg: StudentSettingsDialog | None = None
         self._msg_dlgs: list[MessagePopupDialog] = []
         self._recv_dlgs: dict[str, StudentReceiveProgressDialog] = {}
         self.chat_store = ChatHistoryStore("student_chat_history.json")
@@ -3438,20 +4132,37 @@ class StudentAgent:
         )
 
     def _build_dock_bar(self):
+        dock_enabled = bool(self.cfg.get("student_dock_enabled", True))
+        dock_auto_hide = bool(self.cfg.get("student_dock_auto_hide", True))
         dock_pos = str(self.cfg.get("student_dock_pos") or "top")
+        if dock_pos == "hidden":
+            dock_enabled = False
+            dock_pos = "top"
         collapsed = bool(self.cfg.get("student_dock_collapsed", False))
-        self.dock_bar = StudentEdgeDockBar(position=dock_pos, collapsed=collapsed)
+        sx = int(self.cfg.get("student_dock_x", -1))
+        sy = int(self.cfg.get("student_dock_y", -1))
+        self.dock_bar = StudentEdgeDockBar(
+            position=dock_pos,
+            collapsed=collapsed,
+            enabled=dock_enabled,
+            auto_hide=dock_auto_hide,
+            saved_x=sx,
+            saved_y=sy,
+        )
         self.dock_bar.hand_clicked.connect(self._toggle_raise_hand)
         self.dock_bar.chat_clicked.connect(self._open_chat_dialog)
         self.dock_bar.homework_clicked.connect(self._open_submit_box_manual)
         self.dock_bar.group_clicked.connect(self._show_my_group_info)
+        self.dock_bar.settings_clicked.connect(self._open_student_settings)
         self.dock_bar.position_changed.connect(self._on_dock_pos_changed)
         self.dock_bar.collapsed_changed.connect(self._on_dock_collapsed_changed)
+        self.dock_bar.auto_hide_changed.connect(self._on_dock_auto_hide_changed)
+        self.dock_bar.geometry_saved.connect(self._on_dock_geometry_saved)
         self.dock_bar.channel_clicked.connect(self._switch_channel_ui)
         if self.active_group_info.get("group_name"):
             self.dock_bar.set_group_info(
                 str(self.active_group_info.get("group_name", "")),
-                str(self.active_group_info.get("group_color", "#007AFF")),
+                str(self.active_group_info.get("group_color", "#1D1D1F")),
             )
 
     def _save_student_group_info(self, info: dict):
@@ -3484,7 +4195,18 @@ class StudentAgent:
         QMessageBox.information(None, f"当前临时分组 - {gn}", f"你当前所在的小组是：【{gn}】{mem_txt}")
 
     def _on_dock_pos_changed(self, pos: str):
+        if pos == "hidden":
+            self.cfg["student_dock_enabled"] = False
+        else:
+            self.cfg["student_dock_enabled"] = True
+            self.cfg["student_dock_pos"] = pos
+        save_config(self.cfg)
+        self._refresh_dock_tray_checks()
+
+    def _on_dock_geometry_saved(self, pos: str, x: int, y: int):
         self.cfg["student_dock_pos"] = pos
+        self.cfg["student_dock_x"] = int(x)
+        self.cfg["student_dock_y"] = int(y)
         save_config(self.cfg)
         self._refresh_dock_tray_checks()
 
@@ -3492,14 +4214,64 @@ class StudentAgent:
         self.cfg["student_dock_collapsed"] = bool(collapsed)
         save_config(self.cfg)
 
+    def _on_dock_auto_hide_changed(self, auto_hide: bool):
+        self.cfg["student_dock_auto_hide"] = bool(auto_hide)
+        save_config(self.cfg)
+
+    def _toggle_dock_from_tray(self, checked: bool):
+        self.cfg["student_dock_enabled"] = bool(checked)
+        save_config(self.cfg)
+        self.dock_bar.set_enabled_by_user(bool(checked))
+        self._refresh_dock_tray_checks()
+
     def _set_dock_pos_from_tray(self, pos: str):
-        self.dock_bar.set_dock_position(pos, emit_signal=False)
-        self._on_dock_pos_changed(pos)
+        if pos == "hidden":
+            self._toggle_dock_from_tray(False)
+            return
+        self.cfg["student_dock_enabled"] = True
+        self.cfg["student_dock_pos"] = pos
+        self.cfg["student_dock_x"] = -1
+        self.cfg["student_dock_y"] = -1
+        save_config(self.cfg)
+        self.dock_bar.set_dock_position(pos, emit_signal=False, reset_xy=True)
+        self._refresh_dock_tray_checks()
+
+    def _open_student_settings(self):
+        self._demote_mpv_topmost()
+
+        def _apply(enabled: bool, auto_hide: bool, pos: str, channel: int):
+            pos_changed = (pos != str(self.cfg.get("student_dock_pos") or "top"))
+            self.cfg["student_dock_enabled"] = bool(enabled)
+            self.cfg["student_dock_auto_hide"] = bool(auto_hide)
+            self.cfg["student_dock_pos"] = pos
+            if pos_changed:
+                self.cfg["student_dock_x"] = -1
+                self.cfg["student_dock_y"] = -1
+            save_config(self.cfg)
+            self.dock_bar.set_auto_hide(bool(auto_hide), emit_signal=False)
+            if enabled:
+                self.dock_bar.set_dock_position(pos, emit_signal=False, reset_xy=pos_changed)
+            else:
+                self.dock_bar.set_enabled_by_user(False)
+            if channel != self.channel:
+                self._apply_channel(channel)
+            self._refresh_dock_tray_checks()
+
+        dlg = StudentSettingsDialog(self.cfg, _apply)
+        self._settings_dlg = dlg
+        dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_settings_dlg", None) if self._settings_dlg is _d else None)
+        _bring_dialog_to_front(dlg)
+        dlg.exec()
 
     def _refresh_dock_tray_checks(self):
+        enabled = bool(self.cfg.get("student_dock_enabled", True)) and self.cfg.get("student_dock_pos") != "hidden"
         cur = str(self.cfg.get("student_dock_pos") or "top")
+        if hasattr(self, "act_dock_toggle"):
+            self.act_dock_toggle.blockSignals(True)
+            self.act_dock_toggle.setChecked(enabled)
+            self.act_dock_toggle.blockSignals(False)
         for key, act in getattr(self, "_dock_pos_actions", {}).items():
-            act.setChecked(key == cur)
+            act.setChecked((key == "hidden" and not enabled) or (enabled and key == cur))
 
     def _open_submit_box_manual(self):
         upload_url = f"{self.teacher_http}/api/upload"
@@ -3558,13 +4330,19 @@ class StudentAgent:
         self.act_hw.triggered.connect(self._open_submit_box_manual)
         menu.addAction(self.act_hw)
 
-        dock_menu = menu.addMenu("📌 快捷边栏位置")
+        self.act_dock_toggle = QAction("显示桌面悬浮快捷栏", self.app)
+        self.act_dock_toggle.setCheckable(True)
+        self.act_dock_toggle.triggered.connect(self._toggle_dock_from_tray)
+        menu.addAction(self.act_dock_toggle)
+
+        dock_menu = menu.addMenu("悬浮快捷栏位置")
         self._dock_pos_actions: dict[str, QAction] = {}
         for key, lbl in (
-            ("top", "顶边栏"),
-            ("left", "左侧边栏"),
-            ("right", "右侧边栏"),
-            ("hidden", "隐藏边栏（仅托盘）"),
+            ("top", "吸附顶部"),
+            ("left", "吸附左侧"),
+            ("right", "吸附右侧"),
+            ("float", "自由居中悬浮"),
+            ("hidden", "关闭悬浮栏（仅托盘）"),
         ):
             act = QAction(lbl, self.app)
             act.setCheckable(True)
@@ -3573,7 +4351,11 @@ class StudentAgent:
             self._dock_pos_actions[key] = act
         self._refresh_dock_tray_checks()
 
-        self.act_channel = QAction(f"📡 切换班级频道 (当前：频道 {self.channel})", self.app)
+        self.act_settings = QAction("学生端设置...", self.app)
+        self.act_settings.triggered.connect(self._open_student_settings)
+        menu.addAction(self.act_settings)
+
+        self.act_channel = QAction(f"切换班级频道 (当前：频道 {self.channel})", self.app)
         self.act_channel.triggered.connect(self._switch_channel_ui)
         menu.addAction(self.act_channel)
 
@@ -3662,6 +4444,8 @@ class StudentAgent:
         if getattr(self, "_chat_dlg", None) is not None and self._chat_dlg.isVisible():
             return True
         if getattr(self, "_group_dlg", None) is not None and self._group_dlg.isVisible():
+            return True
+        if getattr(self, "_settings_dlg", None) is not None and self._settings_dlg.isVisible():
             return True
         if any(d.isVisible() for d in self._msg_dlgs):
             return True

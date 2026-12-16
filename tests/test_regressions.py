@@ -1,4 +1,4 @@
-"""Automated regression test suite for ClassCast Pro v7.8 features & fixes."""
+"""Automated regression test suite for ClassCast Pro v7.9 features & fixes."""
 from __future__ import annotations
 
 import collections
@@ -707,6 +707,60 @@ def test_17_temporary_random_grouping_animations_and_persistence():
     print("[PASS 17] Temporary random grouping (auto-shuffle + student wheel draw + animations + restart persistence + disband) verified")
 
 
+def test_18_student_dock_free_drag_edge_autohide_and_settings():
+    from PySide6.QtGui import QGuiApplication
+
+    saved_geos: list[tuple[str, int, int]] = []
+    dock = sa.StudentEdgeDockBar(position="top", enabled=True, auto_hide=True)
+    dock.geometry_saved.connect(lambda p, x, y: saved_geos.append((p, x, y)))
+    assert dock.isVisible() and dock.is_edge_docked and not dock.is_tucked
+
+    # 1. Edge auto-hide tucks into thin peek handle; hover reveal restores full pill!
+    dock._tuck_to_edge(animate=False)
+    assert dock.is_tucked is True and dock.btn_hand is None
+    dock._reveal_from_edge(animate=False)
+    assert dock.is_tucked is False and dock.btn_hand is not None
+
+    # 2. Free drag into center of screen -> enters 'float' mode (not edge docked!)
+    scr = QGuiApplication.primaryScreen()
+    if scr is not None:
+        av = scr.availableGeometry()
+        dock.move(av.center().x() - 120, av.center().y() - 20)
+        dock.snap_from_current_geometry(emit_signals=True)
+        assert dock.dock_pos == "float" and not dock.is_edge_docked
+        assert saved_geos and saved_geos[-1][0] == "float"
+
+        # 3. Drag near left border (<=28px) -> auto-snaps to 'left' vertical edge!
+        dock.move(av.left() - dock.SHADOW_PAD + 5, av.center().y())
+        dock.snap_from_current_geometry(emit_signals=True)
+        assert dock.dock_pos == "left" and dock.is_edge_docked
+
+        # 4. Drag near top border (<=28px) -> auto-snaps back to 'top' horizontal edge!
+        dock.move(av.center().x() - 120, av.top() - dock.SHADOW_PAD + 6)
+        dock.snap_from_current_geometry(emit_signals=True)
+        assert dock.dock_pos == "top" and dock.is_edge_docked
+
+    # 5. StudentSettingsDialog toggles dock OFF and ON cleanly
+    applied: list[tuple] = []
+    cfg = proto.load_config()
+    dlg = sa.StudentSettingsDialog(
+        cfg,
+        lambda enabled, auto_hide, pos, channel: applied.append((enabled, auto_hide, pos, channel)),
+    )
+    dlg.chk_enabled.setChecked(False)
+    dlg.chk_autohide.setChecked(False)
+    dlg._pick_pos("right")
+    dlg._save()
+    assert applied == [(False, False, "right", cfg["channel"])]
+    dock.set_enabled_by_user(False)
+    assert not dock.isVisible()
+    dock.set_enabled_by_user(True)
+    assert dock.isVisible()
+    dlg.close()
+    dock.close()
+    print("[PASS 18] Apple minimalist StudentEdgeDockBar free drag, edge snap/tuck/reveal & StudentSettingsDialog verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -726,7 +780,8 @@ def main():
     test_15_student_dock_bar_positions_and_suppression()
     test_16_poll_editable_persistent_presets()
     test_17_temporary_random_grouping_animations_and_persistence()
-    print("\n=== ALL 17 REGRESSION TESTS PASSED (v7.8 FULLY VERIFIED) ===")
+    test_18_student_dock_free_drag_edge_autohide_and_settings()
+    print("\n=== ALL 18 REGRESSION TESTS PASSED (v7.9 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
