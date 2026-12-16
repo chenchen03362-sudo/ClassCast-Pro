@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.13"
+APP_VERSION = "v7.14"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -142,25 +142,51 @@ def get_config_path() -> Path:
         return get_app_root() / "classcast_config.json"
 
 
+_CONFIG_IO_LOCK = threading.Lock()
+
+
 def load_config(path: Optional[Path] = None) -> dict:
     cfg = dict(DEFAULT_CONFIG)
     cfg_path = path or get_config_path()
     legacy_path = get_app_root() / "classcast_config.json"
     src = cfg_path if cfg_path.exists() else (legacy_path if legacy_path.exists() else None)
     if src is not None:
-        try:
-            with open(src, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
-        except Exception:
-            pass
+        with _CONFIG_IO_LOCK:
+            try:
+                with open(src, "r", encoding="utf-8") as f:
+                    cfg.update(json.load(f))
+            except Exception:
+                pass
     return cfg
 
 
 def save_config(cfg: dict, path: Optional[Path] = None) -> None:
     cfg_path = path or get_config_path()
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2)
+    with _CONFIG_IO_LOCK:
+        tmp_path = cfg_path.with_suffix(cfg_path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(payload)
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, cfg_path)
+                    return
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.03 * (attempt + 1))
+        except Exception:
+            try:
+                with open(cfg_path, "w", encoding="utf-8") as f:
+                    f.write(payload)
+            finally:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except Exception:
+                    pass
 
 
 def detect_lan_ip(preferred_prefix: str = "192.168.") -> str:

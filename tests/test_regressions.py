@@ -1217,6 +1217,105 @@ def test_22_free_layout_mode_and_direct_swap_both_modes():
     print("[PASS 22] Teacher free-position canvas (non-grid) + direct SWAP in BOTH Grid & Free modes verified")
 
 
+def test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope():
+    """Verify all real-world Free Teaming fixes:
+    1. Single-clicked student card on Teacher grid MUST NOT exclude rest of class from grouping!
+    2. Multi-NIC / empty-MAC students (rep_ip != client_ip, mac == '') resolve to canonical MAC OID!
+    3. Mutual selection (Student A invites Student B AND Student B invites Student A) immediately forms a team!
+    4. StudentGroupHubDialog zero-flicker poll skips redundant rebuild & shows direct '同意组队' on inviter row!
+    """
+    from unittest.mock import MagicMock, patch
+    import teacher.teacher_app as ta
+    import student.student_app as sa
+    from common.chat_store import ChatHistoryStore
+
+    with tempfile.TemporaryDirectory(prefix="cc_ft_real_") as tmp:
+        cfg_file = Path(tmp) / "cfg.json"
+        dummy = MagicMock(spec=ta.TeacherMainWindow)
+        dummy.cfg = proto.load_config(cfg_file)
+        dummy.cfg["teacher_ip"] = "127.0.0.1"
+        dummy.cfg["http_port"] = 12345
+        dummy._group_lock = threading.Lock()
+        dummy._group_synced_ips = set()
+        dummy._pending_team_invites = []
+        dummy.group_chat_store = ChatHistoryStore("test_group_chat_23.json")
+        dummy.ctrl_sender = MagicMock()
+        dummy.sig = MagicMock()
+        dummy.group_btn = MagicMock()
+        dummy.cards = {
+            "10.0.0.1": ta.StudentCard("10.0.0.1", "PC-01", online=True, mac="AA:BB:CC:22:22:01"),
+            "10.0.0.2": ta.StudentCard("10.0.0.2", "PC-02", online=True, mac="AA:BB:CC:22:22:02"),
+            "10.0.0.3": ta.StudentCard("10.0.0.3", "PC-03", online=True, mac="AA:BB:CC:22:22:03"),
+        }
+        # Simulate Teacher having casually clicked 1 card before opening GroupingDialog!
+        dummy.selected_ips = {"10.0.0.1"}
+
+        dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._student_peer_key = lambda ip, mac="", raw_name="": ta.TeacherMainWindow._student_peer_key(dummy, ip, mac, raw_name)
+        dummy._resolve_req_card_and_oid = lambda req: ta.TeacherMainWindow._resolve_req_card_and_oid(dummy, req)
+        dummy._get_teacher_note = lambda ip, raw: ta.TeacherMainWindow._get_teacher_note(dummy, ip, raw)
+        dummy._get_student_note = lambda ip, raw, mac="", incoming_note=None: ta.TeacherMainWindow._get_student_note(dummy, ip, raw, mac, incoming_note)
+        dummy._save_student_self_note = lambda ip, raw, mac, note: ta.TeacherMainWindow._save_student_self_note(dummy, ip, raw, mac, note)
+        dummy._resolve_student_name = lambda ip, raw: ta.TeacherMainWindow._resolve_student_name(dummy, ip, raw)
+        dummy._student_visible_name = lambda ip, raw, mac="", incoming_note=None: ta.TeacherMainWindow._student_visible_name(dummy, ip, raw, mac, incoming_note)
+        dummy._online_student_directory = lambda for_students=False: ta.TeacherMainWindow._online_student_directory(dummy, for_students=for_students)
+        dummy._group_members_names = lambda st, gi, for_students=False: ta.TeacherMainWindow._group_members_names(dummy, st, gi, for_students=for_students)
+        dummy._prune_invites_locked = lambda sid: ta.TeacherMainWindow._prune_invites_locked(dummy, sid)
+        dummy._build_group_state_payload_locked = lambda my_oid="": ta.TeacherMainWindow._build_group_state_payload_locked(dummy, my_oid=my_oid)
+        dummy._get_group_participants = lambda: ta.TeacherMainWindow._get_group_participants(dummy)
+        dummy._refresh_group_ui = lambda: None
+
+        # 1. Single clicked card MUST still include all 3 online students!
+        parts = dummy._get_group_participants()
+        assert len(parts) == 3, f"Single selected card should not exclude class, got {len(parts)}"
+
+        with patch.object(ta, "save_config", side_effect=lambda c: proto.save_config(c, cfg_file)):
+            st = ta.TeacherMainWindow._start_free_team_grouping(dummy, "fixed", 2, 2)
+            assert st["active"] is True and st["mode"] == "free_team"
+
+            # 2. Multi-NIC / empty-MAC Student 1 (reported Clash TUN IP 198.18.0.1, mac="", real TCP client_ip=10.0.0.1)
+            gs1 = ta.TeacherMainWindow._handle_http_group_state(dummy, {
+                "ip": "198.18.0.1", "client_ip": "10.0.0.1", "mac": "", "name": "PC-01",
+            })
+            assert gs1["my_oid"] == "MAC:AA:BB:CC:22:22:01", f"Expected canonical MAC OID, got {gs1['my_oid']}"
+            assert len(gs1["ungrouped"]) == 3
+
+            # 3. Student 1 invites Student 3 (using empty MAC & virtual IP!)
+            r1 = ta.TeacherMainWindow._handle_http_group_team_action(dummy, {
+                "ip": "198.18.0.1", "client_ip": "10.0.0.1", "mac": "", "name": "PC-01",
+                "action": "invite", "target_oid": "MAC:AA:BB:CC:22:22:03",
+            })
+            assert r1["ok"] is True and r1["invite_id"]
+
+            # Student 3 sees incoming invite from Student 1 even with empty MAC & virtual IP!
+            gs3 = ta.TeacherMainWindow._handle_http_group_state(dummy, {
+                "ip": "198.18.0.3", "client_ip": "10.0.0.3", "mac": "", "name": "PC-03",
+            })
+            assert gs3["my_oid"] == "MAC:AA:BB:CC:22:22:03"
+            assert len(gs3["incoming_invites"]) == 1 and gs3["incoming_invites"][0]["from_oid"] == "MAC:AA:BB:CC:22:22:01"
+
+            # 4. StudentGroupHubDialog zero-flicker check + direct '同意组队' on Student 1's row!
+            hub = sa.StudentGroupHubDialog(lambda: "http://127.0.0.1:12345", "PC-03", "10.0.0.3", "")
+            hub._apply_state(gs3)
+            fp1 = hub._last_groups_fp
+            w_first = hub.grp_lay.itemAt(0).widget()
+            hub._apply_state(gs3)  # Duplicate 4s poll -> MUST NOT destroy/recreate widgets!
+            assert hub._last_groups_fp == fp1 and hub.grp_lay.itemAt(0).widget() is w_first
+            hub.close()
+
+            # 5. MUTUAL SELECTION: Student 3 clicks '申请组队' on Student 1 -> IMMEDIATELY forms 第 1 组!
+            r_mutual = ta.TeacherMainWindow._handle_http_group_team_action(dummy, {
+                "ip": "198.18.0.3", "client_ip": "10.0.0.3", "mac": "", "name": "PC-03",
+                "action": "invite", "target_oid": "MAC:AA:BB:CC:22:22:01",
+            })
+            assert r_mutual["ok"] is True and r_mutual.get("accepted") is True and r_mutual.get("group_name") == "第 1 组"
+            assert len(r_mutual["state"]["groups"]) == 1 and len(r_mutual["state"]["groups"][0]["members"]) == 2
+
+        for c in dummy.cards.values():
+            c.close()
+    print("[PASS 23] Free Teaming canonical OID matching, single-card scope guard, mutual auto-match & zero-flicker Hub verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1241,7 +1340,8 @@ def main():
     test_20_free_teaming_class_visibility_and_teammate_chat()
     test_21_dual_remarks_teacher_both_and_student_isolation()
     test_22_free_layout_mode_and_direct_swap_both_modes()
-    print("\n=== ALL 22 REGRESSION TESTS PASSED (v7.13 FULLY VERIFIED) ===")
+    test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope()
+    print("\n=== ALL 23 REGRESSION TESTS PASSED (v7.14 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -743,12 +743,15 @@ class TeacherHttpServer:
 
                 if parsed.path == "/api/group_state":
                     qs = urllib.parse.parse_qs(parsed.query)
+                    client_ip = self.client_address[0]
                     req = {
-                        "ip": (qs.get("ip", [""])[0] or self.client_address[0]).strip(),
+                        "ip": (qs.get("ip", [""])[0] or client_ip).strip(),
+                        "client_ip": client_ip,
                         "mac": qs.get("mac", [""])[0].strip(),
                         "name": qs.get("name", [""])[0].strip(),
-                        "student_note": qs.get("student_note", [""])[0].strip(),
                     }
+                    if "student_note" in qs:
+                        req["student_note"] = qs.get("student_note", [""])[0].strip()
                     try:
                         if parent.on_group_state:
                             res = parent.on_group_state(req) or {"ok": False, "active": False}
@@ -760,10 +763,13 @@ class TeacherHttpServer:
                         self.send_header("Content-Length", str(len(resp_bytes)))
                         self.end_headers()
                         self.wfile.write(resp_bytes)
-                    except Exception:
-                        self.send_response(400)
-                        self.send_header("Content-Length", "0")
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "active": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
                         self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/live_audio_wifi.pcm":
@@ -1225,6 +1231,7 @@ class TeacherHttpServer:
                     body = self.rfile.read(length) if length > 0 else b"{}"
                     try:
                         draw_req = json.loads(body.decode("utf-8"))
+                        draw_req["client_ip"] = self.client_address[0]
                         draw_req["ip"] = draw_req.get("ip") or self.client_address[0]
                         if parent.on_group_draw:
                             res = parent.on_group_draw(draw_req) or {"ok": False, "error": "分组未开启"}
@@ -1236,16 +1243,20 @@ class TeacherHttpServer:
                         self.send_header("Content-Length", str(len(resp_bytes)))
                         self.end_headers()
                         self.wfile.write(resp_bytes)
-                    except Exception:
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
                         self.send_response(400)
-                        self.send_header("Content-Length", "0")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
                         self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/api/group_team_action":
                     body = self.rfile.read(length) if length > 0 else b"{}"
                     try:
                         act_req = json.loads(body.decode("utf-8"))
+                        act_req["client_ip"] = self.client_address[0]
                         act_req["ip"] = act_req.get("ip") or self.client_address[0]
                         if parent.on_group_team_action:
                             res = parent.on_group_team_action(act_req) or {"ok": False, "error": "组队服务未就绪"}
@@ -1257,16 +1268,20 @@ class TeacherHttpServer:
                         self.send_header("Content-Length", str(len(resp_bytes)))
                         self.end_headers()
                         self.wfile.write(resp_bytes)
-                    except Exception:
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
                         self.send_response(400)
-                        self.send_header("Content-Length", "0")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
                         self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/api/group_chat":
                     body = self.rfile.read(length) if length > 0 else b"{}"
                     try:
                         chat_req = json.loads(body.decode("utf-8"))
+                        chat_req["client_ip"] = self.client_address[0]
                         chat_req["ip"] = chat_req.get("ip") or self.client_address[0]
                         if parent.on_group_chat:
                             res = parent.on_group_chat(chat_req) or {"ok": False, "error": "小组聊天未就绪"}
@@ -1278,10 +1293,13 @@ class TeacherHttpServer:
                         self.send_header("Content-Length", str(len(resp_bytes)))
                         self.end_headers()
                         self.wfile.write(resp_bytes)
-                    except Exception:
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
                         self.send_response(400)
-                        self.send_header("Content-Length", "0")
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
                         self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/api/student_chat":

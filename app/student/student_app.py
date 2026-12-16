@@ -2845,6 +2845,7 @@ class StudentGroupHubDialog(QDialog):
         self._state: dict = {}
         self._seen_chat_ids: set[str] = set()
         self._busy_action = False
+        self._last_groups_fp: str = ""
 
         self.setWindowTitle("我的小组与队友互动")
         self.resize(620, 560)
@@ -3025,15 +3026,21 @@ class StudentGroupHubDialog(QDialog):
                     data = json.loads(resp.read().decode("utf-8"))
                 if isinstance(data, dict):
                     self.state_loaded.emit(data)
-            except Exception:
-                pass
+            except Exception as e:
+                self.state_loaded.emit({"_net_error": str(e)})
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _post_team_action(self, payload: dict):
+    def _post_team_action(self, payload: dict, trigger_btn: QPushButton | None = None):
         if self._busy_action:
             return
         self._busy_action = True
+        if trigger_btn is not None:
+            try:
+                trigger_btn.setEnabled(False)
+                trigger_btn.setText("处理中...")
+            except Exception:
+                pass
         base = self.get_teacher_http()
         url = f"{base}/api/group_team_action"
         body = {
@@ -3058,6 +3065,7 @@ class StudentGroupHubDialog(QDialog):
 
     def _on_action_finished(self, res: dict):
         self._busy_action = False
+        self._last_groups_fp = ""  # Force fresh UI rebuild after any user action
         if res.get("ok"):
             msg = str(res.get("message") or "").strip()
             if msg:
@@ -3175,6 +3183,11 @@ class StudentGroupHubDialog(QDialog):
                 item.widget().deleteLater()
 
     def _apply_state(self, data: dict):
+        if data and data.get("_net_error"):
+            if not self._state:
+                self.lbl_my_group.setText("连接教师端中...")
+                self.lbl_rule.setText(f"暂未连上教师端，请点「刷新」重试（{data['_net_error']}）")
+            return
         self._state = dict(data or {})
         active = bool(data.get("active"))
         if not active:
@@ -3249,6 +3262,22 @@ class StudentGroupHubDialog(QDialog):
         self._rebuild_groups_view(data)
 
     def _rebuild_groups_view(self, data: dict):
+        fp_obj = {
+            "active": bool(data.get("active")),
+            "mode": str(data.get("mode") or ""),
+            "t_max": int(data.get("team_max_size", 0)),
+            "my_oid": str(data.get("my_oid") or ""),
+            "my_gi": int(data.get("my_group_index", -1)),
+            "groups": data.get("groups") or [],
+            "ungrouped": data.get("ungrouped") or [],
+            "inc": data.get("incoming_invites") or [],
+            "out": data.get("outgoing_invites") or [],
+        }
+        fp = json.dumps(fp_obj, ensure_ascii=False, sort_keys=True)
+        if fp == self._last_groups_fp:
+            return
+        self._last_groups_fp = fp
+
         while self.grp_lay.count() > 1:
             item = self.grp_lay.takeAt(0)
             if item.widget():
@@ -3299,11 +3328,11 @@ class StudentGroupHubDialog(QDialog):
                 b_ok = QPushButton("同意")
                 b_ok.setObjectName("PrimaryBtn")
                 b_ok.setCursor(Qt.PointingHandCursor)
-                b_ok.clicked.connect(lambda _=False, x=iid: self._post_team_action({"action": "respond", "invite_id": x, "accept": True}))
+                b_ok.clicked.connect(lambda _=False, x=iid, b=b_ok: self._post_team_action({"action": "respond", "invite_id": x, "accept": True}, trigger_btn=b))
                 row.addWidget(b_ok)
                 b_no = QPushButton("拒绝")
                 b_no.setCursor(Qt.PointingHandCursor)
-                b_no.clicked.connect(lambda _=False, x=iid: self._post_team_action({"action": "respond", "invite_id": x, "accept": False}))
+                b_no.clicked.connect(lambda _=False, x=iid, b=b_no: self._post_team_action({"action": "respond", "invite_id": x, "accept": False}, trigger_btn=b))
                 row.addWidget(b_no)
                 cl.addLayout(row)
             self.grp_lay.insertWidget(pos, card)
@@ -3366,11 +3395,14 @@ class StudentGroupHubDialog(QDialog):
                             b_join = QPushButton("已发申请" if already else "申请加入")
                             b_join.setEnabled(not already)
                             b_join.setCursor(Qt.PointingHandCursor)
-                            b_join.clicked.connect(lambda _=False, x=toid: self._post_team_action({"action": "invite", "target_oid": x}))
+                            b_join.clicked.connect(lambda _=False, x=toid, b=b_join: self._post_team_action({"action": "invite", "target_oid": x}, trigger_btn=b))
                             il.addWidget(b_join)
                 gl.addWidget(item_box)
         self.grp_lay.insertWidget(pos, g_card)
         pos += 1
+
+        # Map incoming inviter oid -> invite_id so students can also click 「同意组队」 directly on that classmate's row!
+        inc_by_from = {str(x.get("from_oid") or ""): str(x.get("invite_id") or "") for x in inc_invs}
 
         # 3. Ungrouped Classmates (with Free Team Invite buttons)
         u_card = QFrame()
@@ -3392,7 +3424,13 @@ class StudentGroupHubDialog(QDialog):
                 suffix = "（我）" if uoid == my_oid else ""
                 row.addWidget(QLabel(f"{uname}{suffix}"), 1)
                 if mode == "free_team" and uoid != my_oid:
-                    if my_group_full:
+                    if uoid in inc_by_from and not my_group_full:
+                        iid = inc_by_from[uoid]
+                        b_inv = QPushButton("同意组队")
+                        b_inv.setObjectName("PrimaryBtn")
+                        b_inv.setCursor(Qt.PointingHandCursor)
+                        b_inv.clicked.connect(lambda _=False, x=iid, b=b_inv: self._post_team_action({"action": "respond", "invite_id": x, "accept": True}, trigger_btn=b))
+                    elif my_group_full:
                         b_inv = QPushButton("本组已满")
                         b_inv.setEnabled(False)
                     elif uoid in out_to_oids:
@@ -3402,7 +3440,7 @@ class StudentGroupHubDialog(QDialog):
                         b_inv = QPushButton("申请组队")
                         b_inv.setObjectName("PrimaryBtn")
                         b_inv.setCursor(Qt.PointingHandCursor)
-                        b_inv.clicked.connect(lambda _=False, x=uoid: self._post_team_action({"action": "invite", "target_oid": x}))
+                        b_inv.clicked.connect(lambda _=False, x=uoid, b=b_inv: self._post_team_action({"action": "invite", "target_oid": x}, trigger_btn=b))
                     row.addWidget(b_inv)
                 ul.addLayout(row)
         self.grp_lay.insertWidget(pos, u_card)
@@ -4483,6 +4521,7 @@ class StudentEdgeDockBar(QWidget):
 class _CmdBridge(QObject):
     cmd_received = Signal(dict)
     notify = Signal(str, str)
+    team_action_result = Signal(dict)
 
 
 class PcmAudioPlayer:
@@ -4703,6 +4742,7 @@ class StudentAgent:
         self.bridge = _CmdBridge()
         self.bridge.cmd_received.connect(self._handle_cmd_ui)
         self.bridge.notify.connect(self._show_toast)
+        self.bridge.team_action_result.connect(self._on_popup_team_action_result)
 
         self._ensure_mpv_configs()
         self._build_dock_bar()
@@ -5027,6 +5067,8 @@ class StudentAgent:
                 req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
                     res = json.loads(resp.read().decode("utf-8"))
+                if isinstance(res, dict):
+                    self.bridge.team_action_result.emit(res)
                 if res.get("ok") and accept:
                     gn = str(res.get("group_name") or "")
                     self.bridge.notify.emit("组队成功", f"你已成功加入【{gn}】，可在顶部快捷栏与队友聊天！")
@@ -5036,6 +5078,23 @@ class StudentAgent:
                 pass
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_popup_team_action_result(self, res: dict):
+        st = res.get("state")
+        if isinstance(st, dict) and st.get("active"):
+            my_gi = int(st.get("my_group_index", -1))
+            if my_gi >= 0 and st.get("my_group_name"):
+                self._save_student_group_info({
+                    "session_id": str(st.get("session_id") or ""),
+                    "group_index": my_gi,
+                    "group_name": str(st.get("my_group_name") or ""),
+                    "group_color": "#18181B",
+                    "members": list(st.get("my_members") or []),
+                    "mode": str(st.get("mode") or "free_team"),
+                })
+            if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                self._group_hub_dlg._last_groups_fp = ""
+                self._group_hub_dlg._apply_state(st)
 
     def _on_dock_pos_changed(self, pos: str):
         if pos == "hidden":
@@ -5761,6 +5820,14 @@ class StudentAgent:
 
         if cmd == "GROUP_FREE_TEAM_OPEN":
             sid = str(msg.get("session_id") or "")
+            s_url = str(msg.get("state_url") or "")
+            if s_url.startswith("http://"):
+                try:
+                    pu = urllib.parse.urlparse(s_url)
+                    if pu.hostname and pu.port:
+                        self.teacher_http = f"http://{pu.hostname}:{pu.port}"
+                except Exception:
+                    pass
             if sid:
                 prev_same = (self.active_group_info.get("session_id") == sid)
                 info = {
@@ -5774,6 +5841,9 @@ class StudentAgent:
                 self._save_student_group_info(info)
                 if bool(msg.get("auto_popup", True)):
                     self._show_my_group_info(initial_tab=1)
+                elif self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                    self._group_hub_dlg._last_groups_fp = ""
+                    self._group_hub_dlg.refresh_async()
             return
 
         if cmd == "GROUP_TEAM_INVITE":

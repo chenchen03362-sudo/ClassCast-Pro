@@ -1638,9 +1638,12 @@ class TeacherMainWindow(QMainWindow):
             return str(st.get("session_id") or "") if st.get("active") else ""
 
     def _get_group_participants(self) -> list[tuple[str, str, str]]:
-        """Return list of (stable_oid, ip, display_name) for currently online students (or selected online students)."""
+        """Return list of (stable_oid, ip, display_name) for currently online students.
+        Only restricts to selected students when >= 2 online students are explicitly multi-selected
+        (prevents single-clicking one card from accidentally excluding the rest of the class!).
+        """
         online_sel = [k for k in self.selected_ips if k in self.cards and self.cards[k].online]
-        keys = online_sel if online_sel else [k for k, c in self.cards.items() if c.online]
+        keys = online_sel if len(online_sel) >= 2 else [k for k, c in self.cards.items() if c.online]
         out: list[tuple[str, str, str]] = []
         for k in keys:
             c = self.cards[k]
@@ -2063,33 +2066,76 @@ class TeacherMainWindow(QMainWindow):
             "chat_messages": chat_msgs,
         }
 
-    def _handle_http_group_state(self, req: dict) -> dict:
-        ip = str(req.get("ip") or "").strip()
-        raw_name = str(req.get("name") or ip).strip()
+    def _resolve_req_card_and_oid(self, req: dict) -> tuple[str, str, str, str]:
+        """Resolve canonical (oid, canonical_ip, raw_name, mac) for any student HTTP request,
+        matching client_ip, reported ip, mac, OR raw_name against live Teacher cards so multi-NIC / empty-MAC
+        students ALWAYS get the exact same OID as _online_student_directory()!
+        """
+        rep_ip = str(req.get("ip") or "").strip()
+        cli_ip = str(req.get("client_ip") or "").strip()
+        raw_name = str(req.get("name") or "").strip()
         mac = normalize_mac(str(req.get("mac") or ""))
-        if "student_note" in req:
-            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
-        my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
+
+        card = None
+        cards_d = getattr(self, "cards", None)
+        if isinstance(cards_d, dict):
+            if cli_ip and cli_ip in cards_d:
+                card = cards_d[cli_ip]
+            elif rep_ip and rep_ip in cards_d:
+                card = cards_d[rep_ip]
+            else:
+                # Fallback match by MAC or raw hostname among online cards first, then all cards
+                all_cards = list(cards_d.values())
+                for pool in ([c for c in all_cards if getattr(c, "online", False)], all_cards):
+                    if mac:
+                        for c in pool:
+                            if getattr(c, "mac", "") and normalize_mac(c.mac) == mac:
+                                card = c
+                                break
+                    if card is None and raw_name:
+                        for c in pool:
+                            if getattr(c, "raw_name", "") == raw_name:
+                                card = c
+                                break
+                    if card is not None:
+                        break
+
+        if card is not None:
+            canon_ip = str(card.ip or cli_ip or rep_ip)
+            canon_raw = str(card.raw_name or raw_name or canon_ip)
+            canon_mac = normalize_mac(str(card.mac or mac))
+            oid = self._card_order_id(card)
+            return oid, canon_ip, canon_raw, canon_mac
+
+        canon_ip = cli_ip or rep_ip
+        canon_raw = raw_name or canon_ip
+        oid = self._student_peer_key(canon_ip, mac=mac, raw_name=canon_raw)
+        return oid, canon_ip, canon_raw, mac
+
+    def _handle_http_group_state(self, req: dict) -> dict:
+        my_oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
         with self._group_lock:
+            if "student_note" in req:
+                self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
             return self._build_group_state_payload_locked(my_oid=my_oid)
 
     def _handle_http_group_team_action(self, req: dict) -> dict:
-        """Atomic thread-safe Free Teaming workflow: invite, respond (accept/reject), leave."""
-        ip = str(req.get("ip") or "").strip()
-        raw_name = str(req.get("name") or ip).strip()
-        mac = normalize_mac(str(req.get("mac") or ""))
-        if "student_note" in req:
-            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
+        """Atomic thread-safe Free Teaming workflow: invite (with automatic mutual-selection match!), respond, leave."""
+        my_oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
+        cli_ip = str(req.get("client_ip") or ip).strip()
+        rep_ip = str(req.get("ip") or ip).strip()
         action = str(req.get("action") or "").strip().lower()
-        my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
-        # Student-visible name (NEVER leaks teacher's private remark to classmates!)
-        my_name = self._student_visible_name(ip, raw_name, mac=mac)
-        my_teacher_name = self._resolve_student_name(ip, raw_name)
 
         notify_cmds: list[tuple[str, list[str], dict]] = []
         emit_event: dict | None = None
 
         with self._group_lock:
+            if "student_note" in req:
+                self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
+            # Student-visible name (NEVER leaks teacher's private remark to classmates!)
+            my_name = self._student_visible_name(ip, raw_name, mac=mac)
+            my_teacher_name = self._resolve_student_name(ip, raw_name)
+
             st = self.cfg.get("active_grouping") or {}
             if not st.get("active"):
                 return {"ok": False, "error": "老师尚未开启分组或分组已解除"}
@@ -2114,6 +2160,96 @@ class TeacherMainWindow(QMainWindow):
                 m = meta.get(oid) or {}
                 return str(m.get("ip") or ""), str(m.get("student_name") or m.get("raw_name") or oid)
 
+            def _complete_pair_locked(peer_oid: str, peer_ip: str, peer_name: str) -> dict:
+                nonlocal emit_event
+                peer_gi = int(assignments[peer_oid]) if peer_oid in assignments else -1
+                cur_my_gi = int(assignments[my_oid]) if my_oid in assignments else -1
+                if peer_gi >= 0 and cur_my_gi >= 0:
+                    if peer_gi == cur_my_gi:
+                        target_gi = peer_gi
+                    else:
+                        return {"ok": False, "error": "双方已各自加入不同小组，无法合并"}
+                elif peer_gi >= 0:
+                    if max_size > 0 and len(_group_members_oids(peer_gi)) >= max_size:
+                        return {"ok": False, "error": f"对方小组已满（上限 {max_size} 人）"}
+                    target_gi = peer_gi
+                    assignments[my_oid] = target_gi
+                elif cur_my_gi >= 0:
+                    if max_size > 0 and len(_group_members_oids(cur_my_gi)) >= max_size:
+                        return {"ok": False, "error": f"你的小组已满（上限 {max_size} 人）"}
+                    target_gi = cur_my_gi
+                    assignments[peer_oid] = target_gi
+                else:
+                    used_gis = {int(g) for g in assignments.values()}
+                    target_gi = 0
+                    while target_gi in used_gis:
+                        target_gi += 1
+                    while len(gnames) <= target_gi:
+                        gnames.append(f"第 {len(gnames) + 1} 组")
+                    assignments[peer_oid] = target_gi
+                    assignments[my_oid] = target_gi
+
+                st["group_count"] = max(len(gnames), target_gi + 1)
+                prev_fm = meta.get(peer_oid) or {}
+                meta[peer_oid] = {
+                    "ip": peer_ip,
+                    "name": str(prev_fm.get("name") or peer_name),
+                    "student_name": peer_name,
+                    "raw_name": str(prev_fm.get("raw_name") or peer_name),
+                }
+                meta[my_oid] = {"ip": ip, "name": my_teacher_name, "student_name": my_name, "raw_name": raw_name}
+
+                grp_mems_oids = _group_members_oids(target_gi)
+                grp_full = (max_size > 0 and len(grp_mems_oids) >= max_size)
+                cleaned_invs = []
+                for x in self._pending_team_invites:
+                    if x["from_oid"] in grp_mems_oids and x["to_oid"] in grp_mems_oids:
+                        continue
+                    if grp_full and (x["from_oid"] in grp_mems_oids or x["to_oid"] in grp_mems_oids):
+                        continue
+                    cleaned_invs.append(x)
+                self._pending_team_invites = cleaned_invs
+                save_config(self.cfg)
+
+                gn = gnames[target_gi]
+                col = GROUP_PALETTE[target_gi % len(GROUP_PALETTE)]
+                mems_names = self._group_members_names(st, target_gi, for_students=True)
+                for m_oid in grp_mems_oids:
+                    m_ip, _m_nm = _resolve_oid_ip_name(m_oid)
+                    if m_ip:
+                        notify_cmds.append((
+                            "GROUP_SYNC",
+                            [m_ip],
+                            {
+                                "session_id": sid,
+                                "group_index": target_gi,
+                                "group_name": gn,
+                                "group_color": col,
+                                "members": mems_names,
+                                "mode": "free_team",
+                            },
+                        ))
+                if peer_ip:
+                    notify_cmds.append((
+                        "GROUP_TEAM_NOTICE",
+                        [peer_ip],
+                        {"session_id": sid, "text": f"组队成功！你和 {my_name} 已进入【{gn}】"},
+                    ))
+                notify_cmds.append(("GROUP_STATE_CHANGED", ["ALL"], {"session_id": sid}))
+                emit_event = {
+                    "event": "team_formed",
+                    "log": f"[自由组队] {peer_name} 与 {my_name} 组队成功 ->【{gn}】({len(mems_names)}人)",
+                    "group_index": target_gi,
+                }
+                return {
+                    "ok": True,
+                    "accepted": True,
+                    "group_index": target_gi,
+                    "group_name": gn,
+                    "message": f"组队成功！你和 {peer_name} 已进入【{gn}】",
+                    "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                }
+
             if action == "invite":
                 target_oid = str(req.get("target_oid") or "").strip()
                 if not target_oid or target_oid == my_oid:
@@ -2122,64 +2258,80 @@ class TeacherMainWindow(QMainWindow):
                 if not target_ip:
                     return {"ok": False, "error": "对方当前不在线"}
 
-                my_gi = int(assignments[my_oid]) if my_oid in assignments else -1
-                tg_gi = int(assignments[target_oid]) if target_oid in assignments else -1
-                if my_gi >= 0 and my_gi == tg_gi:
-                    return {"ok": False, "error": "你们已经在同一个小组里了"}
-                if my_gi >= 0 and tg_gi >= 0:
-                    return {"ok": False, "error": "对方已有小组，请邀请未分组同学或先退出当前小组"}
-                if my_gi >= 0 and max_size > 0 and len(_group_members_oids(my_gi)) >= max_size:
-                    return {"ok": False, "error": f"你们小组已满（上限 {max_size} 人）"}
-                if tg_gi >= 0 and max_size > 0 and len(_group_members_oids(tg_gi)) >= max_size:
-                    return {"ok": False, "error": f"对方小组已满（上限 {max_size} 人）"}
-                if my_gi < 0 and tg_gi < 0 and max_size > 0 and max_size < 2:
-                    return {"ok": False, "error": f"当前人数上限为 {max_size} 人"}
+                # Mutual selection! If target ALREADY invited me, immediately auto-accept and form team!
+                reciprocal = next(
+                    (x for x in self._pending_team_invites if x["from_oid"] == target_oid and (x["to_oid"] == my_oid or x.get("to_ip") in (ip, cli_ip, rep_ip))),
+                    None,
+                )
+                if reciprocal is not None:
+                    self._pending_team_invites = [x for x in self._pending_team_invites if x["invite_id"] != reciprocal["invite_id"]]
+                    res = _complete_pair_locked(target_oid, target_ip, target_name)
+                else:
+                    my_gi = int(assignments[my_oid]) if my_oid in assignments else -1
+                    tg_gi = int(assignments[target_oid]) if target_oid in assignments else -1
+                    if my_gi >= 0 and my_gi == tg_gi:
+                        return {"ok": False, "error": "你们已经在同一个小组里了"}
+                    if my_gi >= 0 and tg_gi >= 0:
+                        return {"ok": False, "error": "对方已有小组，请邀请未分组同学或先退出当前小组"}
+                    if my_gi >= 0 and max_size > 0 and len(_group_members_oids(my_gi)) >= max_size:
+                        return {"ok": False, "error": f"你们小组已满（上限 {max_size} 人）"}
+                    if tg_gi >= 0 and max_size > 0 and len(_group_members_oids(tg_gi)) >= max_size:
+                        return {"ok": False, "error": f"对方小组已满（上限 {max_size} 人）"}
+                    if my_gi < 0 and tg_gi < 0 and max_size > 0 and max_size < 2:
+                        return {"ok": False, "error": f"当前人数上限为 {max_size} 人"}
 
-                for inv in self._pending_team_invites:
-                    if inv["from_oid"] == my_oid and inv["to_oid"] == target_oid:
-                        return {
-                            "ok": True,
-                            "invite_id": inv["invite_id"],
-                            "message": f"已向 {target_name} 发送过组队申请，等待对方确认",
-                            "state": self._build_group_state_payload_locked(my_oid=my_oid),
-                        }
+                    for inv in self._pending_team_invites:
+                        if inv["from_oid"] == my_oid and inv["to_oid"] == target_oid:
+                            return {
+                                "ok": True,
+                                "invite_id": inv["invite_id"],
+                                "message": f"已向 {target_name} 发送过组队申请，等待对方确认",
+                                "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                            }
 
-                inv_id = uuid.uuid4().hex[:10]
-                inv_obj = {
-                    "invite_id": inv_id,
-                    "session_id": sid,
-                    "from_oid": my_oid,
-                    "from_name": my_name,
-                    "from_ip": ip,
-                    "to_oid": target_oid,
-                    "to_name": target_name,
-                    "to_ip": target_ip,
-                    "ts": time.time(),
-                }
-                self._pending_team_invites.append(inv_obj)
-                from_gname = gnames[my_gi] if 0 <= my_gi < len(gnames) else ""
-                notify_cmds.append((
-                    "GROUP_TEAM_INVITE",
-                    [target_ip],
-                    {
-                        "session_id": sid,
+                    inv_id = uuid.uuid4().hex[:10]
+                    inv_obj = {
                         "invite_id": inv_id,
+                        "session_id": sid,
                         "from_oid": my_oid,
                         "from_name": my_name,
-                        "from_group_name": from_gname,
-                    },
-                ))
-                res = {
-                    "ok": True,
-                    "invite_id": inv_id,
-                    "message": f"已向 {target_name} 发送组队申请",
-                    "state": self._build_group_state_payload_locked(my_oid=my_oid),
-                }
+                        "from_ip": ip,
+                        "to_oid": target_oid,
+                        "to_name": target_name,
+                        "to_ip": target_ip,
+                        "ts": time.time(),
+                    }
+                    self._pending_team_invites.append(inv_obj)
+                    from_gname = gnames[my_gi] if 0 <= my_gi < len(gnames) else ""
+                    notify_cmds.append((
+                        "GROUP_TEAM_INVITE",
+                        [target_ip],
+                        {
+                            "session_id": sid,
+                            "invite_id": inv_id,
+                            "from_oid": my_oid,
+                            "from_name": my_name,
+                            "from_group_name": from_gname,
+                        },
+                    ))
+                    res = {
+                        "ok": True,
+                        "invite_id": inv_id,
+                        "message": f"已向 {target_name} 发送组队申请，等待对方同意",
+                        "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                    }
 
             elif action == "respond":
                 invite_id = str(req.get("invite_id") or "").strip()
                 accept = bool(req.get("accept", False))
-                inv = next((x for x in self._pending_team_invites if x["invite_id"] == invite_id and x["to_oid"] == my_oid), None)
+                inv = next(
+                    (
+                        x for x in self._pending_team_invites
+                        if x["invite_id"] == invite_id
+                        and (x["to_oid"] == my_oid or x.get("to_ip") in (ip, cli_ip, rep_ip))
+                    ),
+                    None,
+                )
                 if inv is None:
                     return {"ok": False, "error": "该组队申请已失效或已处理"}
                 self._pending_team_invites = [x for x in self._pending_team_invites if x["invite_id"] != invite_id]
@@ -2196,93 +2348,11 @@ class TeacherMainWindow(QMainWindow):
                     res = {
                         "ok": True,
                         "accepted": False,
+                        "message": f"已婉拒 {from_name} 的组队申请",
                         "state": self._build_group_state_payload_locked(my_oid=my_oid),
                     }
                 else:
-                    from_gi = int(assignments[from_oid]) if from_oid in assignments else -1
-                    my_gi = int(assignments[my_oid]) if my_oid in assignments else -1
-                    if from_gi >= 0 and my_gi >= 0:
-                        if from_gi == my_gi:
-                            target_gi = from_gi
-                        else:
-                            return {"ok": False, "error": "双方已各自加入不同小组，无法合并"}
-                    elif from_gi >= 0:
-                        if max_size > 0 and len(_group_members_oids(from_gi)) >= max_size:
-                            return {"ok": False, "error": f"对方小组已满（上限 {max_size} 人）"}
-                        target_gi = from_gi
-                        assignments[my_oid] = target_gi
-                    elif my_gi >= 0:
-                        if max_size > 0 and len(_group_members_oids(my_gi)) >= max_size:
-                            return {"ok": False, "error": f"你的小组已满（上限 {max_size} 人）"}
-                        target_gi = my_gi
-                        assignments[from_oid] = target_gi
-                    else:
-                        # Reuse first empty group slot if any, otherwise create a new group!
-                        used_gis = {int(g) for g in assignments.values()}
-                        target_gi = 0
-                        while target_gi in used_gis:
-                            target_gi += 1
-                        while len(gnames) <= target_gi:
-                            gnames.append(f"第 {len(gnames) + 1} 组")
-                        assignments[from_oid] = target_gi
-                        assignments[my_oid] = target_gi
-
-                    st["group_count"] = max(len(gnames), target_gi + 1)
-                    prev_fm = meta.get(from_oid) or {}
-                    meta[from_oid] = {
-                        "ip": from_ip,
-                        "name": str(prev_fm.get("name") or from_name),
-                        "student_name": from_name,
-                        "raw_name": str(prev_fm.get("raw_name") or from_name),
-                    }
-                    meta[my_oid] = {"ip": ip, "name": my_teacher_name, "student_name": my_name, "raw_name": raw_name}
-
-                    # Remove reciprocal or now-redundant invites involving members of this group if full
-                    grp_mems_oids = _group_members_oids(target_gi)
-                    grp_full = (max_size > 0 and len(grp_mems_oids) >= max_size)
-                    cleaned_invs = []
-                    for x in self._pending_team_invites:
-                        if x["from_oid"] in grp_mems_oids and x["to_oid"] in grp_mems_oids:
-                            continue
-                        if grp_full and (x["from_oid"] in grp_mems_oids or x["to_oid"] in grp_mems_oids):
-                            continue
-                        cleaned_invs.append(x)
-                    self._pending_team_invites = cleaned_invs
-                    save_config(self.cfg)
-
-                    gn = gnames[target_gi]
-                    col = GROUP_PALETTE[target_gi % len(GROUP_PALETTE)]
-                    mems_names = self._group_members_names(st, target_gi, for_students=True)
-                    for m_oid in grp_mems_oids:
-                        m_ip, _m_nm = _resolve_oid_ip_name(m_oid)
-                        if m_ip:
-                            notify_cmds.append((
-                                "GROUP_SYNC",
-                                [m_ip],
-                                {
-                                    "session_id": sid,
-                                    "group_index": target_gi,
-                                    "group_name": gn,
-                                    "group_color": col,
-                                    "members": mems_names,
-                                    "mode": "free_team",
-                                },
-                            ))
-                    if from_ip:
-                        notify_cmds.append((
-                            "GROUP_TEAM_NOTICE",
-                            [from_ip],
-                            {"session_id": sid, "text": f"{my_name} 已同意组队！你们现在同属【{gn}】"},
-                        ))
-                    notify_cmds.append(("GROUP_STATE_CHANGED", ["ALL"], {"session_id": sid}))
-                    emit_event = {"event": "team_formed", "log": f"[自由组队] {from_name} 与 {my_name} 组队成功 ->【{gn}】({len(mems_names)}人)", "group_index": target_gi}
-                    res = {
-                        "ok": True,
-                        "accepted": True,
-                        "group_index": target_gi,
-                        "group_name": gn,
-                        "state": self._build_group_state_payload_locked(my_oid=my_oid),
-                    }
+                    res = _complete_pair_locked(from_oid, from_ip, from_name)
 
             elif action == "leave":
                 if my_oid not in assignments:
@@ -2331,24 +2401,21 @@ class TeacherMainWindow(QMainWindow):
 
     def _handle_http_group_chat(self, req: dict) -> dict:
         """Relay and persist teammate group chat messages (works across ALL grouping modes)."""
-        ip = str(req.get("ip") or "").strip()
-        raw_name = str(req.get("name") or ip).strip()
-        mac = normalize_mac(str(req.get("mac") or ""))
         text = str(req.get("text") or "").strip()
         if not text:
             return {"ok": False, "error": "消息不能为空"}
         if len(text) > 1000:
             text = text[:1000]
-        if "student_note" in req:
-            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
-        my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
-        # Teammate chat strictly uses student-visible self-remark (NEVER leaks teacher's remark!)
-        my_name = self._student_visible_name(ip, raw_name, mac=mac)
+        my_oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
         ts_val = float(req.get("ts") or time.time())
         msg_id = str(req.get("msg_id") or uuid.uuid4().hex[:12])
 
         target_ips: list[str] = []
         with self._group_lock:
+            if "student_note" in req:
+                self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
+            # Teammate chat strictly uses student-visible self-remark (NEVER leaks teacher's remark!)
+            my_name = self._student_visible_name(ip, raw_name, mac=mac)
             st = self.cfg.get("active_grouping") or {}
             if not st.get("active"):
                 return {"ok": False, "error": "当前未开启分组"}
@@ -2406,17 +2473,14 @@ class TeacherMainWindow(QMainWindow):
 
     def _handle_http_group_draw(self, req: dict) -> dict:
         """Thread-safe balanced random group assignment endpoint for Student wheel draw."""
-        ip = str(req.get("ip") or "").strip()
-        raw_name = str(req.get("name") or ip).strip()
-        mac = normalize_mac(str(req.get("mac") or ""))
         req_sid = str(req.get("session_id") or "")
-        if "student_note" in req:
-            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
-        oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
-        disp_name = self._resolve_student_name(ip, raw_name)
-        stu_vis_name = self._student_visible_name(ip, raw_name, mac=mac)
+        oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
 
         with self._group_lock:
+            if "student_note" in req:
+                self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
+            disp_name = self._resolve_student_name(ip, raw_name)
+            stu_vis_name = self._student_visible_name(ip, raw_name, mac=mac)
             st = self.cfg.get("active_grouping") or {}
             if not st.get("active"):
                 return {"ok": False, "error": "老师尚未开启分组或分组已解除"}
