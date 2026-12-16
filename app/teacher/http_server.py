@@ -72,6 +72,7 @@ class TeacherHttpServer:
         on_file_uploaded: Optional[Callable[[str, Path], None]] = None,
         on_poll_vote: Optional[Callable[[dict], None]] = None,
         on_transfer_progress: Optional[Callable[[dict], None]] = None,
+        on_student_chat: Optional[Callable[[dict], None]] = None,
         upload_dir: Optional[Path] = None,
         channel: int = 1,
         teacher_ip: str = "",
@@ -84,6 +85,7 @@ class TeacherHttpServer:
         self.on_file_uploaded = on_file_uploaded
         self.on_poll_vote = on_poll_vote
         self.on_transfer_progress = on_transfer_progress
+        self.on_student_chat = on_student_chat
         self.students: dict[str, dict] = {}  # ip -> info dict
         self.shared_files: dict[str, Path] = {}  # file_id -> Path
         self.transfers: dict[str, dict] = {}  # tid -> {title, total_bytes, empty_dirs, items: [{idx, rel, path, size}]}
@@ -1163,6 +1165,26 @@ class TeacherHttpServer:
                         evt = json.loads(body.decode("utf-8"))
                         if sip:
                             parent.push_rev_input(sip, evt)
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/student_chat":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        chat_msg = json.loads(body.decode("utf-8"))
+                        chat_msg["ip"] = chat_msg.get("ip") or self.client_address[0]
+                        chat_msg["ts"] = float(chat_msg.get("ts") or time.time())
+                        if parent.on_student_chat and str(chat_msg.get("text") or "").strip():
+                            parent.on_student_chat(chat_msg)
                         ok_b = b'{"ok":true}'
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")

@@ -1,4 +1,4 @@
-"""Automated regression test suite for ClassCast Pro v7.6 features & fixes."""
+"""Automated regression test suite for ClassCast Pro v7.7 features & fixes."""
 from __future__ import annotations
 
 import collections
@@ -22,6 +22,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
+import common.chat_store as chat_store  # noqa: E402
 import common.protocol as proto  # noqa: E402
 import teacher.dialogs as dialogs  # noqa: E402
 import teacher.http_server as http_server  # noqa: E402
@@ -382,6 +383,163 @@ def test_12_semantic_version_and_universal_updater():
     print("[PASS 12] Semantic version comparison + proxy-proof universal old-version updater verified")
 
 
+def test_13_grid_selection_modes_and_custom_order_persistence():
+    from PySide6.QtCore import Qt
+
+    with tempfile.TemporaryDirectory(prefix="cc_grid_test_") as tmp:
+        cfg_file = Path(tmp) / "cfg.json"
+        dummy = MagicMock(spec=ta.TeacherMainWindow)
+        dummy.cfg = {"student_order": [], "known_students": {}}
+        dummy.cards = {
+            "10.0.0.1": ta.StudentCard("10.0.0.1", "PC-A", online=True, mac="AA:BB:CC:00:00:01"),
+            "10.0.0.2": ta.StudentCard("10.0.0.2", "PC-B", online=True, mac="AA:BB:CC:00:00:02"),
+            "10.0.0.3": ta.StudentCard("10.0.0.3", "PC-C", online=True, mac="AA:BB:CC:00:00:03"),
+        }
+        dummy.selected_ips = set()
+        dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._sorted_card_keys.side_effect = lambda: ta.TeacherMainWindow._sorted_card_keys(dummy)
+
+        # 1. Default single-select
+        ta.TeacherMainWindow._on_card_clicked(dummy, "10.0.0.1", Qt.NoModifier)
+        assert dummy.selected_ips == {"10.0.0.1"}
+        ta.TeacherMainWindow._on_card_clicked(dummy, "10.0.0.2", Qt.NoModifier)
+        assert dummy.selected_ips == {"10.0.0.2"} and not dummy.cards["10.0.0.1"].selected
+
+        # 2. Ctrl+Click multi-select toggle
+        ta.TeacherMainWindow._on_card_clicked(dummy, "10.0.0.3", Qt.ControlModifier)
+        assert dummy.selected_ips == {"10.0.0.2", "10.0.0.3"}
+        ta.TeacherMainWindow._on_card_clicked(dummy, "10.0.0.2", Qt.ControlModifier)
+        assert dummy.selected_ips == {"10.0.0.3"}
+
+        # 3. Ctrl+A selects all
+        ta.TeacherMainWindow._select_all(dummy)
+        assert dummy.selected_ips == {"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+
+        # 4. Clicking blank space clears all selections
+        canvas = ta._StudentGridCanvas()
+        cleared = []
+        canvas.blank_clicked.connect(lambda: (ta.TeacherMainWindow._select_none(dummy), cleared.append(True)))
+        canvas.blank_clicked.emit()
+        assert cleared and dummy.selected_ips == set()
+        assert all(not c.selected for c in dummy.cards.values())
+        canvas.close()
+
+        # 5. Drag-reorder custom sort & persistence across restart
+        with patch.object(ta, "save_config", side_effect=lambda c: proto.save_config(c, cfg_file)):
+            ta.TeacherMainWindow._on_card_reordered(dummy, "10.0.0.3", "10.0.0.1")
+        assert ta.TeacherMainWindow._sorted_card_keys(dummy) == ["10.0.0.3", "10.0.0.1", "10.0.0.2"]
+
+        # Simulate restart by reloading saved config into fresh window state
+        reloaded_cfg = proto.load_config(cfg_file)
+        dummy2 = MagicMock(spec=ta.TeacherMainWindow)
+        dummy2.cfg = reloaded_cfg
+        dummy2.cards = dummy.cards
+        dummy2._card_order_id = ta.TeacherMainWindow._card_order_id
+        assert ta.TeacherMainWindow._sorted_card_keys(dummy2) == ["10.0.0.3", "10.0.0.1", "10.0.0.2"]
+        for c in dummy.cards.values():
+            c.close()
+    print("[PASS 13] Grid single-select, Ctrl multi-select, Ctrl+A, blank-click deselect & persistent drag-reorder verified")
+
+
+def test_14_chat_store_24h_ttl_and_http_roundtrip():
+    with tempfile.TemporaryDirectory(prefix="cc_chat_test_") as tmp:
+        p = Path(tmp) / "chat.json"
+        store = chat_store.ChatHistoryStore(path=p, ttl_seconds=24 * 3600)
+        now = time.time()
+        # Message from 25 hours ago MUST be pruned; message from 2 hours ago MUST persist across restart
+        store.append("MAC:AA:BB:CC:00:00:01", "student", "过期的旧消息", ts=now - 25 * 3600, sender_name="S1")
+        store.append("MAC:AA:BB:CC:00:00:01", "student", "老师这题怎么做？", ts=now - 2 * 3600, sender_name="S1")
+        store.append("MAC:AA:BB:CC:00:00:01", "teacher", "看下第二步公式", ts=now - 3600, sender_name="老师", msg_id="m1")
+        # Duplicate msg_id must be ignored
+        store.append("MAC:AA:BB:CC:00:00:01", "teacher", "看下第二步公式", ts=now - 3600, sender_name="老师", msg_id="m1")
+
+        # Reload from disk (simulating restart)
+        store2 = chat_store.ChatHistoryStore(path=p, ttl_seconds=24 * 3600)
+        msgs = store2.get_messages("MAC:AA:BB:CC:00:00:01", now=now)
+        assert len(msgs) == 2, f"Expected 2 valid messages within 24h, got {msgs}"
+        assert msgs[0]["text"] == "老师这题怎么做？" and msgs[1]["text"] == "看下第二步公式"
+
+        # Real HTTP /api/student_chat endpoint delivery test
+        received: list[dict] = []
+        srv = http_server.TeacherHttpServer(port=0, on_student_chat=received.append, teacher_ip="127.0.0.1")
+        srv.start()
+        try:
+            port = srv._server.server_address[1]
+            body = json.dumps({"ip": "10.0.0.9", "mac": "AA:BB:CC:00:00:09", "name": "STU9", "text": "老师能看下我屏幕吗"}).encode("utf-8")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/student_chat",
+                data=body,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            resp = json.loads(urllib.request.urlopen(req, timeout=3.0).read().decode("utf-8"))
+            assert resp.get("ok") is True
+            assert len(received) == 1 and received[0]["text"] == "老师能看下我屏幕吗"
+        finally:
+            srv.stop()
+
+        # Verify Teacher FloatingStudentMsgPopup supports BOTH click-to-open-dialog AND inline quick reply!
+        opened = []
+        replied = []
+        pop = dialogs.FloatingStudentMsgPopup("MAC:AA:BB:CC:00:00:09", "10.0.0.9", "STU9", "老师能看下我屏幕吗", now)
+        pop.open_chat_requested.connect(lambda pk, ip: opened.append((pk, ip)))
+        pop.reply_submitted.connect(lambda pk, ip, txt: replied.append((pk, ip, txt)))
+        pop.ed_reply.setText("马上过来")
+        pop._on_reply()
+        assert replied == [("MAC:AA:BB:CC:00:00:09", "10.0.0.9", "马上过来")]
+        pop.open_chat_requested.emit(pop.peer_key, pop.ip)
+        assert opened == [("MAC:AA:BB:CC:00:00:09", "10.0.0.9")]
+        pop.close()
+
+        # Verify TeacherChatDialog renders 24h history & emits reply
+        dlg_replies = []
+        chat_dlg = dialogs.TeacherChatDialog("MAC:AA:BB:CC:00:00:01", "10.0.0.1", "S1", msgs)
+        chat_dlg.reply_submitted.connect(lambda pk, ip, txt: dlg_replies.append((pk, ip, txt)))
+        chat_dlg.ed_input.setText("好的收到")
+        chat_dlg._on_send()
+        assert dlg_replies == [("MAC:AA:BB:CC:00:00:01", "10.0.0.1", "好的收到")]
+        chat_dlg.close()
+    print("[PASS 14] 24h ChatHistoryStore TTL pruning, /api/student_chat, floating quick-reply & full chat dialog verified")
+
+
+def test_15_student_dock_bar_positions_and_suppression():
+    pos_events: list[str] = []
+    dock = sa.StudentEdgeDockBar(position="top", collapsed=False)
+    dock.position_changed.connect(pos_events.append)
+    assert dock.dock_pos == "top" and dock.isVisible()
+
+    # Switch top -> left -> right -> hidden
+    dock.set_dock_position("left")
+    assert dock.dock_pos == "left" and dock.isVisible()
+    dock.set_dock_position("right")
+    assert dock.dock_pos == "right" and dock.isVisible()
+    assert pos_events == ["left", "right"]
+
+    # Unread badge & raised hand updates cleanly
+    dock.set_hand_state(True)
+    assert dock.btn_hand.text() == "已举手"
+    dock.set_unread_count(3)
+    assert "3" in dock.btn_chat.text()
+
+    # Collapse & expand
+    dock.set_collapsed(True)
+    assert dock.collapsed is True
+    dock.set_collapsed(False)
+    assert dock.collapsed is False
+
+    # Suppressed during forced fullscreen cast / black screen lock -> hidden, then restored on unlock!
+    dock.set_suppressed(True)
+    assert not dock.isVisible()
+    dock.set_suppressed(False)
+    assert dock.isVisible()
+
+    # Hidden mode stays hidden even when unsuppressed
+    dock.set_dock_position("hidden")
+    assert not dock.isVisible()
+    dock.close()
+    print("[PASS 15] StudentEdgeDockBar top/left/right/hidden switching, collapse, badges & cast suppression verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -396,7 +554,10 @@ def main():
     test_10_distribute_dialog_drag_and_drop()
     test_11_live_edge_idr_backlog_snap_and_catchup()
     test_12_semantic_version_and_universal_updater()
-    print("\n=== ALL 12 REGRESSION TESTS PASSED (v7.6 FULLY VERIFIED) ===")
+    test_13_grid_selection_modes_and_custom_order_persistence()
+    test_14_chat_store_24h_ttl_and_http_roundtrip()
+    test_15_student_dock_bar_positions_and_suppression()
+    print("\n=== ALL 15 REGRESSION TESTS PASSED (v7.7 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

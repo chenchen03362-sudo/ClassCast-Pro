@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.6"
+APP_VERSION = "v7.7"
 
 
 def parse_version_tuple(ver: str) -> tuple[int, ...]:
@@ -66,6 +66,9 @@ DEFAULT_CONFIG = {
     "mic_device": "",
     "student_aliases": {},
     "known_students": {},
+    "student_order": [],
+    "student_dock_pos": "top",
+    "student_dock_collapsed": False,
 }
 
 

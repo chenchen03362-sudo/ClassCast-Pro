@@ -1,10 +1,12 @@
 import os
 import sys
+import time
 import uuid
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -12,6 +14,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -1517,3 +1520,297 @@ class FileTransferProgressDialog(QDialog):
         err_part = f"（失败 {err_cnt} 台）" if err_cnt else ""
         self.lbl_overall.setText(f"总体进度：{done_cnt} / {total_stu} 台学生已完成{err_part}")
         self.overall_bar.setFormat(f"总体 {overall_pct}% ({done_cnt}/{total_stu} 台完成)")
+
+
+def _fmt_chat_time(ts: float) -> str:
+    try:
+        dt = datetime.fromtimestamp(float(ts))
+        now = datetime.now()
+        if dt.date() == now.date():
+            return dt.strftime("%H:%M:%S")
+        return dt.strftime("%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+class FloatingStudentMsgPopup(QFrame):
+    """Apple-style floating notification toast on Teacher desktop: click body to open full 24h chat, or reply inline."""
+
+    open_chat_requested = Signal(str, str)  # peer_key, ip
+    reply_submitted = Signal(str, str, str)  # peer_key, ip, reply_text
+    dismissed = Signal(str)  # peer_key
+
+    def __init__(self, peer_key: str, ip: str, student_name: str, text: str, ts: float, parent=None):
+        super().__init__(parent)
+        self.peer_key = peer_key
+        self.ip = ip
+        self.student_name = student_name
+        self.setObjectName("FloatingMsgCard")
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setFixedWidth(366)
+
+        self.setStyleSheet(
+            "QFrame#FloatingMsgCard {"
+            "  background: #FFFFFF;"
+            "  border: 1px solid #D1D1D6;"
+            "  border-radius: 14px;"
+            "  font-family: 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI';"
+            "}"
+            "QLabel { background: transparent; color: #1D1D1F; }"
+            "QLineEdit {"
+            "  background: #F2F2F7; color: #1D1D1F; border: 1px solid #D2D2D7;"
+            "  border-radius: 8px; padding: 6px 10px; font-size: 12px;"
+            "}"
+            "QLineEdit:focus { border: 1.5px solid #007AFF; background: #FFFFFF; }"
+            "QPushButton#ReplyBtn {"
+            "  background: #007AFF; color: #FFFFFF; border: none; border-radius: 8px;"
+            "  padding: 6px 14px; font-size: 12px; font-weight: 600;"
+            "}"
+            "QPushButton#ReplyBtn:hover { background: #0066D6; }"
+            "QPushButton#CloseBtn {"
+            "  background: transparent; color: #8E8E93; border: none; border-radius: 10px;"
+            "  font-size: 14px; font-weight: 600; padding: 0px;"
+            "}"
+            "QPushButton#CloseBtn:hover { background: #F2F2F7; color: #1D1D1F; }"
+        )
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(26)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 48))
+        self.setGraphicsEffect(shadow)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        # Clickable header + message body area -> opens full 24h chat dialog
+        self.click_area = QWidget(self)
+        self.click_area.setCursor(Qt.PointingHandCursor)
+        ca_lay = QVBoxLayout(self.click_area)
+        ca_lay.setContentsMargins(0, 0, 0, 0)
+        ca_lay.setSpacing(5)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        dot = QFrame()
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet("background: #007AFF; border-radius: 4px; border: none;")
+        hdr.addWidget(dot)
+
+        self.lbl_sender = QLabel(f"{student_name}")
+        self.lbl_sender.setStyleSheet("font-size: 13px; font-weight: 700; color: #1D1D1F;")
+        hdr.addWidget(self.lbl_sender, 1)
+
+        self.lbl_time = QLabel(_fmt_chat_time(ts))
+        self.lbl_time.setStyleSheet("font-size: 11px; color: #86868B;")
+        hdr.addWidget(self.lbl_time)
+
+        btn_x = QPushButton("x")
+        btn_x.setObjectName("CloseBtn")
+        btn_x.setFixedSize(22, 22)
+        btn_x.setToolTip("关闭悬浮提示（消息仍保留 24 小时）")
+        btn_x.clicked.connect(self._on_dismiss)
+        hdr.addWidget(btn_x)
+        ca_lay.addLayout(hdr)
+
+        self.lbl_body = QLabel(text)
+        self.lbl_body.setWordWrap(True)
+        self.lbl_body.setMaximumHeight(68)
+        self.lbl_body.setStyleSheet("font-size: 13px; color: #1D1D1F; padding: 2px 0px;")
+        ca_lay.addWidget(self.lbl_body)
+
+        self.lbl_hint = QLabel("单击此处打开 24 小时完整会话弹窗，或在下方直接回复")
+        self.lbl_hint.setStyleSheet("font-size: 11px; color: #007AFF;")
+        ca_lay.addWidget(self.lbl_hint)
+
+        root.addWidget(self.click_area)
+
+        # Inline quick-reply bar directly on the floating popup
+        reply_row = QHBoxLayout()
+        reply_row.setSpacing(6)
+        self.ed_reply = QLineEdit()
+        self.ed_reply.setPlaceholderText("快捷回复该学生 (Enter 发送)...")
+        self.ed_reply.returnPressed.connect(self._on_reply)
+        reply_row.addWidget(self.ed_reply, 1)
+
+        self.btn_reply = QPushButton("回复")
+        self.btn_reply.setObjectName("ReplyBtn")
+        self.btn_reply.clicked.connect(self._on_reply)
+        reply_row.addWidget(self.btn_reply)
+        root.addLayout(reply_row)
+
+        self.click_area.mousePressEvent = self._on_area_clicked
+        orig_ed_press = self.ed_reply.mousePressEvent
+        def _ed_press(ev):
+            self.activateWindow()
+            self.ed_reply.setFocus()
+            orig_ed_press(ev)
+        self.ed_reply.mousePressEvent = _ed_press
+        self.adjustSize()
+
+    def update_message(self, ip: str, student_name: str, text: str, ts: float):
+        self.ip = ip
+        self.student_name = student_name
+        self.lbl_sender.setText(student_name)
+        self.lbl_time.setText(_fmt_chat_time(ts))
+        self.lbl_body.setText(text)
+        self.lbl_hint.setText("单击此处打开 24 小时完整会话弹窗，或在下方直接回复")
+        self.lbl_hint.setStyleSheet("font-size: 11px; color: #007AFF;")
+        self.adjustSize()
+
+    def _on_area_clicked(self, event):
+        if event.button() == Qt.LeftButton:
+            self.open_chat_requested.emit(self.peer_key, self.ip)
+
+    def _on_reply(self):
+        txt = self.ed_reply.text().strip()
+        if not txt:
+            return
+        self.ed_reply.clear()
+        self.reply_submitted.emit(self.peer_key, self.ip, txt)
+        self.lbl_hint.setText(f"已回复：{txt[:24]}{'...' if len(txt) > 24 else ''}")
+        self.lbl_hint.setStyleSheet("font-size: 11px; color: #1D8F44; font-weight: 600;")
+        QTimer.singleShot(2600, self._on_dismiss)
+
+    def _on_dismiss(self):
+        self.hide()
+        self.dismissed.emit(self.peer_key)
+
+
+class TeacherChatDialog(QDialog):
+    """Full 24-hour bidirectional chat dialog between Teacher and a specific Student."""
+
+    reply_submitted = Signal(str, str, str)  # peer_key, ip, reply_text
+
+    def __init__(self, peer_key: str, ip: str, student_name: str, messages: list[dict], parent=None):
+        super().__init__(parent)
+        self.peer_key = peer_key
+        self.ip = ip
+        self.student_name = student_name
+        self.setWindowTitle(f"学生消息会话 - {student_name}（保留 24 小时）")
+        self.resize(500, 560)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        top = QHBoxLayout()
+        self.lbl_header = QLabel(f"<b>{student_name}</b>  <span style='color:#86868B;'>({ip})</span>")
+        self.lbl_header.setStyleSheet("font-size: 14px;")
+        top.addWidget(self.lbl_header, 1)
+        lbl_ttl = QLabel("会话记忆保留 24 小时")
+        lbl_ttl.setStyleSheet(
+            "background: #EAF3FF; color: #007AFF; border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+        )
+        top.addWidget(lbl_ttl)
+        root.addLayout(top)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet(
+            "QScrollArea { background: #FBFBFD; border: 1px solid #E5E5EA; border-radius: 10px; }"
+        )
+        self.msg_host = QWidget()
+        self.msg_host.setStyleSheet("background: #FBFBFD;")
+        self.msg_lay = QVBoxLayout(self.msg_host)
+        self.msg_lay.setContentsMargins(12, 12, 12, 12)
+        self.msg_lay.setSpacing(10)
+        self.msg_lay.addStretch()
+        self.scroll.setWidget(self.msg_host)
+        root.addWidget(self.scroll, 1)
+
+        self._empty_lbl = QLabel("最近 24 小时暂无消息记录，可在下方直接向该学生发送消息。")
+        self._empty_lbl.setAlignment(Qt.AlignCenter)
+        self._empty_lbl.setStyleSheet("color: #86868B; font-size: 12px; padding: 20px;")
+        self.msg_lay.insertWidget(0, self._empty_lbl)
+
+        input_row = QHBoxLayout()
+        input_row.setSpacing(8)
+        self.ed_input = QLineEdit()
+        self.ed_input.setPlaceholderText(f"回复 {student_name}（按 Enter 发送）...")
+        self.ed_input.returnPressed.connect(self._on_send)
+        input_row.addWidget(self.ed_input, 1)
+
+        self.btn_send = QPushButton("发送回复")
+        self.btn_send.setObjectName("PrimaryBtn")
+        self.btn_send.clicked.connect(self._on_send)
+        input_row.addWidget(self.btn_send)
+        root.addLayout(input_row)
+
+        self.set_messages(messages)
+
+    def set_messages(self, messages: list[dict]):
+        # Clear existing bubble widgets (keep trailing stretch)
+        while self.msg_lay.count() > 1:
+            item = self.msg_lay.takeAt(0)
+            w = item.widget()
+            if w is not None and w is not self._empty_lbl:
+                w.deleteLater()
+        if not messages:
+            self._empty_lbl.setVisible(True)
+            if self.msg_lay.indexOf(self._empty_lbl) < 0:
+                self.msg_lay.insertWidget(0, self._empty_lbl)
+            return
+        self._empty_lbl.setVisible(False)
+        for m in messages:
+            self._insert_bubble(m)
+        QTimer.singleShot(20, self._scroll_bottom)
+
+    def append_message(self, entry: dict):
+        self._empty_lbl.setVisible(False)
+        self._insert_bubble(entry)
+        QTimer.singleShot(20, self._scroll_bottom)
+
+    def _insert_bubble(self, entry: dict):
+        is_teacher = str(entry.get("sender")) == "teacher"
+        txt = str(entry.get("text") or "")
+        t_str = _fmt_chat_time(float(entry.get("ts") or time.time()))
+        who = "我 (老师)" if is_teacher else (str(entry.get("sender_name") or "") or self.student_name)
+
+        row_w = QWidget()
+        row_w.setStyleSheet("background: transparent;")
+        rl = QHBoxLayout(row_w)
+        rl.setContentsMargins(0, 0, 0, 0)
+
+        bubble = QFrame()
+        bubble.setMaximumWidth(340)
+        bl = QVBoxLayout(bubble)
+        bl.setContentsMargins(11, 8, 11, 8)
+        bl.setSpacing(3)
+
+        meta = QLabel(f"{who} · {t_str}")
+        body = QLabel(txt)
+        body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+        if is_teacher:
+            bubble.setStyleSheet("QFrame { background: #007AFF; border-radius: 12px; }")
+            meta.setStyleSheet("color: #D6EAFF; font-size: 10px; background: transparent;")
+            body.setStyleSheet("color: #FFFFFF; font-size: 13px; background: transparent;")
+            rl.addStretch()
+            rl.addWidget(bubble)
+        else:
+            bubble.setStyleSheet("QFrame { background: #E9E9EE; border-radius: 12px; }")
+            meta.setStyleSheet("color: #6E6E73; font-size: 10px; background: transparent;")
+            body.setStyleSheet("color: #1D1D1F; font-size: 13px; background: transparent;")
+            rl.addWidget(bubble)
+            rl.addStretch()
+
+        bl.addWidget(meta)
+        bl.addWidget(body)
+        self.msg_lay.insertWidget(max(0, self.msg_lay.count() - 1), row_w)
+
+    def _scroll_bottom(self):
+        bar = self.scroll.verticalScrollBar()
+        if bar is not None:
+            bar.setValue(bar.maximum())
+
+    def _on_send(self):
+        txt = self.ed_input.text().strip()
+        if not txt:
+            return
+        self.ed_input.clear()
+        self.reply_submitted.emit(self.peer_key, self.ip, txt)

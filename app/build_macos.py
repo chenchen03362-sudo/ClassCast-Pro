@@ -182,6 +182,7 @@ def _build_one_app(
         "sounddevice",
         "Quartz",
         "Quartz.CoreGraphics",
+        "common.chat_store",
         "common.platform_utils",
         "common.protocol",
         "common.win_integration",

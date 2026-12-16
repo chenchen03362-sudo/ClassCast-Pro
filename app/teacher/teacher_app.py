@@ -17,8 +17,8 @@ APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from PySide6.QtCore import Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QImage, QPixmap
+from PySide6.QtCore import QMimeData, QPoint, Qt, QTimer, Signal, QObject
+from PySide6.QtGui import QAction, QColor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -31,17 +31,21 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMainWindow,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSystemTrayIcon,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
+from common.chat_store import ChatHistoryStore
 from common.platform_utils import IS_MAC, IS_WIN, acquire_single_instance, open_path_in_os
 from common.protocol import (
     APP_VERSION,
@@ -60,10 +64,12 @@ from teacher.apple_theme import APPLE_MAIN_STYLE, APPLE_MENU_STYLE
 from teacher.dialogs import (
     DistributeSelectDialog,
     FileTransferProgressDialog,
+    FloatingStudentMsgPopup,
     OpenTargetDialog,
     PollDialog,
     PowerControlDialog,
     SendMessageDialog,
+    TeacherChatDialog,
     UnifiedSettingsDialog,
     WakeOnLanDialog,
     format_bytes,
@@ -83,6 +89,7 @@ class _UiSignals(QObject):
     file_uploaded = Signal(str, str)
     poll_vote_received = Signal(dict)
     transfer_progress_received = Signal(dict)
+    student_chat_received = Signal(dict)
     media_stats = Signal(dict)
     media_stopped = Signal(str)
     rec_stats = Signal(dict)
@@ -90,10 +97,32 @@ class _UiSignals(QObject):
     rec_rotated = Signal(str, str, int)
 
 
+STUDENT_CARD_MIME = "application/x-classcast-student-key"
+
+
+class _StudentGridCanvas(QWidget):
+    """Student grid host widget: left-clicking empty background clears all selections; right-clicking offers grid actions."""
+
+    blank_clicked = Signal()
+    blank_right_clicked = Signal(object)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.blank_clicked.emit()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.blank_right_clicked.emit(event.globalPos())
+        event.accept()
+
+
 class StudentCard(QFrame):
-    clicked = Signal(str)
+    clicked = Signal(str, object)  # key, Qt.KeyboardModifiers
     double_clicked = Signal(str)
     right_clicked = Signal(str, object)
+    reordered = Signal(str, str)  # src_key, dst_key
 
     def __init__(self, ip: str, name: str, online: bool = True, mac: str = ""):
         super().__init__()
@@ -105,8 +134,12 @@ class StudentCard(QFrame):
         self.selected = False
         self.hand_raised = False
         self.hand_msg = ""
+        self.unread_chat_count = 0
+        self._drag_start_pos: QPoint | None = None
+        self._drop_hover = False
         self.setFixedSize(242, 190)
         self.setCursor(Qt.PointingHandCursor)
+        self.setAcceptDrops(True)
 
         # Soft macOS ambient card shadow
         shadow = QGraphicsDropShadowEffect(self)
@@ -158,7 +191,26 @@ class StudentCard(QFrame):
         self.selected = sel
         self._refresh_style()
 
+    def set_unread_chat_count(self, count: int):
+        self.unread_chat_count = max(0, int(count))
+        if self.unread_chat_count > 0 and self.online and not self.hand_raised:
+            self.badge_lbl.setText(f"消息 {self.unread_chat_count}")
+            self.badge_lbl.setStyleSheet(
+                "background: #FFE5E5; color: #D70015; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            )
+            self.badge_lbl.setVisible(True)
+        elif self.unread_chat_count == 0 and self.online and not self.hand_raised:
+            # Restore standard badge visibility cleanly
+            if self.badge_lbl.text().startswith("消息"):
+                self.badge_lbl.setVisible(False)
+        self._refresh_style()
+
     def _refresh_style(self):
+        if self._drop_hover:
+            self.setStyleSheet(
+                "StudentCard { background: #E5F1FF; border: 2px dashed #007AFF; border-radius: 12px; }"
+            )
+            return
         if not self.online:
             if self.selected:
                 self.setStyleSheet(
@@ -246,7 +298,13 @@ class StudentCard(QFrame):
             self.badge_lbl.setVisible(True)
         else:
             self.status_dot.setStyleSheet("background: #34C759; border-radius: 4px; border: none;")
-            if adm:
+            if self.unread_chat_count > 0:
+                self.badge_lbl.setText(f"消息 {self.unread_chat_count}")
+                self.badge_lbl.setStyleSheet(
+                    "background: #FFE5E5; color: #D70015; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                )
+                self.badge_lbl.setVisible(True)
+            elif adm:
                 self.badge_lbl.setText("高权")
                 self.badge_lbl.setStyleSheet(
                     "background: #EAF3FF; color: #007AFF; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
@@ -296,16 +354,82 @@ class StudentCard(QFrame):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
-            self.clicked.emit(self.ip)
+            self._drag_start_pos = event.position().toPoint()
+            self.clicked.emit(self.ip, event.modifiers())
+            event.accept()
+            return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (event.buttons() & Qt.LeftButton) and self._drag_start_pos is not None:
+            dist = (event.position().toPoint() - self._drag_start_pos).manhattanLength()
+            if dist >= max(8, QApplication.startDragDistance()):
+                self._drag_start_pos = None
+                drag = QDrag(self)
+                mime = QMimeData()
+                mime.setData(STUDENT_CARD_MIME, self.ip.encode("utf-8"))
+                drag.setMimeData(mime)
+                pm = self.grab().scaled(
+                    int(self.width() * 0.82),
+                    int(self.height() * 0.82),
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation,
+                )
+                drag.setPixmap(pm)
+                drag.setHotSpot(QPoint(pm.width() // 2, pm.height() // 2))
+                drag.exec(Qt.MoveAction)
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_start_pos = None
+        super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._drag_start_pos = None
             self.double_clicked.emit(self.ip)
+            event.accept()
+            return
         super().mouseDoubleClickEvent(event)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasFormat(STUDENT_CARD_MIME):
+            src_key = bytes(event.mimeData().data(STUDENT_CARD_MIME)).decode("utf-8", errors="ignore")
+            if src_key and src_key != self.ip:
+                self._drop_hover = True
+                self._refresh_style()
+                event.acceptProposedAction()
+                return
+        event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasFormat(STUDENT_CARD_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        if self._drop_hover:
+            self._drop_hover = False
+            self._refresh_style()
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        if self._drop_hover:
+            self._drop_hover = False
+            self._refresh_style()
+        if event.mimeData().hasFormat(STUDENT_CARD_MIME):
+            src_key = bytes(event.mimeData().data(STUDENT_CARD_MIME)).decode("utf-8", errors="ignore")
+            if src_key and src_key != self.ip:
+                self.reordered.emit(src_key, self.ip)
+                event.acceptProposedAction()
+                return
+        event.ignore()
 
     def contextMenuEvent(self, event):
         self.right_clicked.emit(self.ip, event.globalPos())
+        event.accept()
 
 
 class TeacherMainWindow(QMainWindow):
@@ -334,6 +458,8 @@ class TeacherMainWindow(QMainWindow):
             self.cfg["student_aliases"] = {}
         if not isinstance(self.cfg.get("known_students"), dict):
             self.cfg["known_students"] = {}
+        if not isinstance(self.cfg.get("student_order"), list):
+            self.cfg["student_order"] = []
         # Remove Teacher PC's own IP from known_students if it was ever recorded accidentally
         my_tip = self.cfg.get("teacher_ip", "")
         if my_tip:
@@ -353,6 +479,7 @@ class TeacherMainWindow(QMainWindow):
         self.sig.file_uploaded.connect(self._on_file_uploaded)
         self.sig.poll_vote_received.connect(self._on_poll_vote)
         self.sig.transfer_progress_received.connect(self._on_transfer_progress)
+        self.sig.student_chat_received.connect(self._on_student_chat_received)
         self.sig.media_stats.connect(self._on_media_stats)
         self.sig.media_stopped.connect(self._on_media_stopped)
         self.sig.rec_stats.connect(self._on_rec_stats)
@@ -378,6 +505,10 @@ class TeacherMainWindow(QMainWindow):
         self._open_remote_dialogs: dict[str, RemoteControlDialog] = {}
         self._poll_dlg: PollDialog | None = None
         self._transfer_dlgs: dict[str, FileTransferProgressDialog] = {}
+        self.chat_store = ChatHistoryStore("teacher_chat_history.json")
+        self._chat_dlgs: dict[str, TeacherChatDialog] = {}  # peer_key -> dialog
+        self._floating_msgs: dict[str, FloatingStudentMsgPopup] = {}  # peer_key -> popup
+        self._unread_chats: dict[str, int] = {}  # peer_key -> count
         self._active_cast_targets: list[str] | None = None
         self._active_lock_targets: list[str] | None = None
         self._demo_student_ip: str | None = None
@@ -394,6 +525,7 @@ class TeacherMainWindow(QMainWindow):
             on_file_uploaded=lambda stu, path: self.sig.file_uploaded.emit(stu, str(path)),
             on_poll_vote=lambda v: self.sig.poll_vote_received.emit(v),
             on_transfer_progress=lambda p: self.sig.transfer_progress_received.emit(p),
+            on_student_chat=lambda m: self.sig.student_chat_received.emit(m),
             upload_dir=self.homework_dir,
             channel=self.channel,
             teacher_ip=self.cfg["teacher_ip"],
@@ -642,14 +774,20 @@ class TeacherMainWindow(QMainWindow):
         self.scroll = QScrollArea()
         self.scroll.setObjectName("StudentScroll")
         self.scroll.setWidgetResizable(True)
-        self.grid_host = QWidget()
+        self.grid_host = _StudentGridCanvas()
         self.grid_host.setObjectName("GridHost")
+        self.grid_host.blank_clicked.connect(self._select_none)
+        self.grid_host.blank_right_clicked.connect(self._on_blank_context_menu)
         self.grid_layout = QGridLayout(self.grid_host)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.grid_layout.setSpacing(16)
         self.grid_layout.setContentsMargins(20, 18, 20, 18)
         self.scroll.setWidget(self.grid_host)
         body.addWidget(self.scroll, 1)
+
+        # Ctrl+A selects all student cards cleanly (unless focus is inside a text input)
+        self._sc_select_all = QShortcut(QKeySequence.SelectAll, self)
+        self._sc_select_all.activated.connect(self._on_ctrl_a_shortcut)
 
         sidebar = QFrame()
         sidebar.setObjectName("RightSidebar")
@@ -728,6 +866,7 @@ class TeacherMainWindow(QMainWindow):
         card.clicked.connect(self._on_card_clicked)
         card.double_clicked.connect(self._open_remote_control)
         card.right_clicked.connect(self._on_card_context_menu)
+        card.reordered.connect(self._on_card_reordered)
         self.cards[key] = card
         return card
 
@@ -1906,14 +2045,23 @@ class TeacherMainWindow(QMainWindow):
         menu.setStyleSheet(APPLE_MENU_STYLE)
         if card and not card.online:
             act_wol = menu.addAction(f"远程开机 (网络唤醒 {name})")
+            act_chat = menu.addAction("消息会话 (保留 24 小时)...")
             act_rename = menu.addAction("重命名学生...")
+            act_reset_ord = None
+            if self.cfg.get("student_order"):
+                menu.addSeparator()
+                act_reset_ord = menu.addAction("恢复默认机位排序")
             menu.addSeparator()
             act_del = menu.addAction("从列表移除该离线电脑")
             chosen = menu.exec(global_pos)
             if chosen == act_wol:
                 self._wake_cards([ip])
+            elif chosen == act_chat:
+                self._open_student_chat(ip)
             elif chosen == act_rename:
                 self._rename_student(ip)
+            elif act_reset_ord is not None and chosen == act_reset_ord:
+                self._reset_student_order()
             elif chosen == act_del:
                 self._remove_offline_card(ip)
             return
@@ -1923,8 +2071,9 @@ class TeacherMainWindow(QMainWindow):
             act_clear_hand = menu.addAction("应答 / 放下举手")
             menu.addSeparator()
         act_rc = menu.addAction(f"远程控制 {name}")
+        act_chat = menu.addAction("消息会话 / 回复学生 (24h)...")
         act_rename = menu.addAction("重命名学生...")
-        act_msg = menu.addAction("单独发消息...")
+        act_msg = menu.addAction("单独发弹窗通知...")
         act_open = menu.addAction("帮其打开网页/目录...")
         act_snap = menu.addAction("抓取原画高清截屏")
         menu.addSeparator()
@@ -1935,6 +2084,10 @@ class TeacherMainWindow(QMainWindow):
         act_hw = menu.addAction("单独向其收作业")
         act_upd = menu.addAction(f"单独更新学生端 ({APP_VERSION})")
         act_pwr = menu.addAction("单独关机/重启...")
+        act_reset_ord = None
+        if self.cfg.get("student_order"):
+            menu.addSeparator()
+            act_reset_ord = menu.addAction("恢复默认机位排序")
 
         chosen = menu.exec(global_pos)
         if chosen is None:
@@ -1943,6 +2096,8 @@ class TeacherMainWindow(QMainWindow):
             self._clear_student_hand(ip)
         elif chosen == act_rc:
             self._open_remote_control(ip)
+        elif chosen == act_chat:
+            self._open_student_chat(ip)
         elif chosen == act_rename:
             self._rename_student(ip)
         elif chosen == act_msg:
@@ -1963,6 +2118,8 @@ class TeacherMainWindow(QMainWindow):
             self._push_student_update([ip])
         elif chosen == act_pwr:
             self._power_menu([ip])
+        elif act_reset_ord is not None and chosen == act_reset_ord:
+            self._reset_student_order()
 
     def _quick_snapshot_student(self, ip: str, name: str):
         port = int(self.cfg.get("remote_ctrl_port", 12346))
@@ -1980,6 +2137,30 @@ class TeacherMainWindow(QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_ctrl_a_shortcut(self):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            fw.selectAll()
+            return
+        self._select_all()
+
+    def _on_blank_context_menu(self, global_pos):
+        menu = QMenu(self)
+        menu.setStyleSheet(APPLE_MENU_STYLE)
+        act_all = menu.addAction("全选学生机 (Ctrl+A)")
+        act_none = menu.addAction("取消所有选择")
+        act_reset = None
+        if self.cfg.get("student_order"):
+            menu.addSeparator()
+            act_reset = menu.addAction("恢复默认机位排序")
+        chosen = menu.exec(global_pos)
+        if chosen == act_all:
+            self._select_all()
+        elif chosen == act_none:
+            self._select_none()
+        elif act_reset is not None and chosen == act_reset:
+            self._reset_student_order()
+
     def _select_all(self):
         self.selected_ips = set(self.cards.keys())
         for c in self.cards.values():
@@ -1987,19 +2168,236 @@ class TeacherMainWindow(QMainWindow):
         self._refresh_online_label()
 
     def _select_none(self):
+        if not self.selected_ips:
+            return
         self.selected_ips.clear()
         for c in self.cards.values():
             c.set_selected(False)
         self._refresh_online_label()
 
-    def _on_card_clicked(self, ip: str):
-        if ip in self.selected_ips:
-            self.selected_ips.remove(ip)
-            self.cards[ip].set_selected(False)
+    def _on_card_clicked(self, ip: str, modifiers=Qt.NoModifier):
+        if ip not in self.cards:
+            return
+        is_multi = bool(modifiers & (Qt.ControlModifier | Qt.MetaModifier))
+        if is_multi:
+            # Ctrl+Click toggles this card while preserving other selected cards
+            if ip in self.selected_ips:
+                self.selected_ips.remove(ip)
+                self.cards[ip].set_selected(False)
+            else:
+                self.selected_ips.add(ip)
+                self.cards[ip].set_selected(True)
         else:
-            self.selected_ips.add(ip)
+            # Default: single-select only the clicked card
+            for old_k in list(self.selected_ips):
+                if old_k != ip and old_k in self.cards:
+                    self.cards[old_k].set_selected(False)
+            self.selected_ips = {ip}
             self.cards[ip].set_selected(True)
         self._refresh_online_label()
+
+    @staticmethod
+    def _card_order_id(card: StudentCard) -> str:
+        if card.mac:
+            return f"MAC:{normalize_mac(card.mac) or card.mac}"
+        if card.raw_name:
+            return f"NAME:{card.raw_name}"
+        return f"IP:{card.ip}"
+
+    def _student_peer_key(self, ip: str, mac: str = "", raw_name: str = "") -> str:
+        norm_mac = normalize_mac(mac)
+        if not norm_mac and ip in self.cards and self.cards[ip].mac:
+            norm_mac = normalize_mac(self.cards[ip].mac)
+        if norm_mac:
+            return f"MAC:{norm_mac}"
+        rn = raw_name or (self.cards[ip].raw_name if ip in self.cards else "")
+        if rn:
+            return f"NAME:{rn}"
+        return f"IP:{ip}"
+
+    def _sorted_card_keys(self) -> list[str]:
+        saved_order = self.cfg.get("student_order") or []
+        order_map = {oid: i for i, oid in enumerate(saved_order)}
+
+        def _sort_key(k: str):
+            c = self.cards[k]
+            oid = self._card_order_id(c)
+            if oid in order_map:
+                # Preserve exact teacher-customized seating order across online/offline & restarts
+                return (0, order_map[oid], 0, c.student_name, k)
+            if c.online and c.hand_raised:
+                tier = 0
+            elif c.online:
+                tier = 1
+            else:
+                tier = 2
+            return (1 if order_map else 0, 0, tier, c.student_name, k)
+
+        return sorted(self.cards.keys(), key=_sort_key)
+
+    def _on_card_reordered(self, src_key: str, dst_key: str):
+        if src_key == dst_key or src_key not in self.cards or dst_key not in self.cards:
+            return
+        # Snapshot current visual order of visible cards
+        vis_keys = self._sorted_card_keys()
+        vis_oids = [self._card_order_id(self.cards[k]) for k in vis_keys]
+        src_oid = self._card_order_id(self.cards[src_key])
+        dst_oid = self._card_order_id(self.cards[dst_key])
+        if src_oid not in vis_oids or dst_oid not in vis_oids:
+            return
+        src_idx = vis_oids.index(src_oid)
+        dst_idx = vis_oids.index(dst_oid)
+        vis_oids.pop(src_idx)
+        vis_oids.insert(dst_idx, src_oid)
+
+        # Keep any previously saved IDs that are not currently visible appended at the end
+        old_saved = [x for x in (self.cfg.get("student_order") or []) if x not in vis_oids]
+        self.cfg["student_order"] = vis_oids + old_saved
+        save_config(self.cfg)
+        self._relayout_cards()
+        self._log(f"已调整机位排序：{self.cards[src_key].student_name} 移动至 {self.cards[dst_key].student_name} 位置（重启后保持不变）")
+
+    def _reset_student_order(self):
+        self.cfg["student_order"] = []
+        save_config(self.cfg)
+        self._relayout_cards()
+        self._log("已恢复默认学生机位排序。")
+
+    def _reposition_floating_popups(self):
+        screen = QGuiApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        y_cursor = avail.bottom() - 14
+        for pop in list(self._floating_msgs.values()):
+            if not pop.isVisible():
+                continue
+            pop.adjustSize()
+            x = avail.right() - pop.width() - 16
+            y = y_cursor - pop.height()
+            if y < avail.top() + 20:
+                y = avail.top() + 20
+            pop.move(x, y)
+            y_cursor = y - 10
+
+    def _find_card_for_peer(self, peer_key: str, ip: str) -> StudentCard | None:
+        if ip and ip in self.cards:
+            return self.cards[ip]
+        for c in self.cards.values():
+            if self._card_order_id(c) == peer_key:
+                return c
+        return None
+
+    def _on_student_chat_received(self, msg: dict):
+        ip = str(msg.get("ip") or "").strip()
+        raw_name = str(msg.get("name") or ip).strip()
+        mac = normalize_mac(str(msg.get("mac") or ""))
+        text = str(msg.get("text") or "").strip()
+        ts = float(msg.get("ts") or time.time())
+        if not text:
+            return
+        peer_key = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
+        disp_name = self._resolve_student_name(ip, raw_name)
+        entry = self.chat_store.append(peer_key, "student", text, ts=ts, sender_name=disp_name)
+        self._log(f"[学生消息] {disp_name} ({ip})：{text}")
+
+        # If full chat dialog is already open for this student, append live & clear unread
+        dlg = self._chat_dlgs.get(peer_key)
+        if dlg is not None and dlg.isVisible():
+            dlg.ip = ip or dlg.ip
+            dlg.append_message(entry)
+            dlg.raise_()
+            return
+
+        # Track unread badge on student card
+        self._unread_chats[peer_key] = self._unread_chats.get(peer_key, 0) + 1
+        card = self._find_card_for_peer(peer_key, ip)
+        if card is not None:
+            card.set_unread_chat_count(self._unread_chats[peer_key])
+
+        # Show or update non-intrusive floating notification popup (click to open dialog, or reply directly!)
+        pop = self._floating_msgs.get(peer_key)
+        if pop is None:
+            pop = FloatingStudentMsgPopup(peer_key, ip, disp_name, text, ts)
+            pop.open_chat_requested.connect(self._open_student_chat_by_peer)
+            pop.reply_submitted.connect(self._send_teacher_chat_reply)
+            pop.dismissed.connect(self._on_floating_popup_dismissed)
+            self._floating_msgs[peer_key] = pop
+        else:
+            pop.update_message(ip, disp_name, text, ts)
+        pop.show()
+        self._reposition_floating_popups()
+
+    def _on_floating_popup_dismissed(self, peer_key: str):
+        self._reposition_floating_popups()
+
+    def _open_student_chat(self, key: str):
+        card = self.cards.get(key)
+        if not card:
+            return
+        peer_key = self._card_order_id(card)
+        self._open_student_chat_by_peer(peer_key, card.ip)
+
+    def _open_student_chat_by_peer(self, peer_key: str, ip: str):
+        # Hide floating toast if currently displayed
+        pop = self._floating_msgs.get(peer_key)
+        if pop is not None and pop.isVisible():
+            pop.hide()
+            self._reposition_floating_popups()
+
+        # Clear unread counter & card badge
+        self._unread_chats.pop(peer_key, None)
+        card = self._find_card_for_peer(peer_key, ip)
+        if card is not None:
+            card.set_unread_chat_count(0)
+            ip = card.ip
+            disp_name = card.student_name
+        else:
+            disp_name = self._resolve_student_name(ip, ip)
+
+        msgs = self.chat_store.get_messages(peer_key)
+        dlg = self._chat_dlgs.get(peer_key)
+        if dlg is not None and dlg.isVisible():
+            dlg.ip = ip
+            dlg.set_messages(msgs)
+            dlg.raise_()
+            dlg.activateWindow()
+            dlg.ed_input.setFocus()
+            return
+
+        dlg = TeacherChatDialog(peer_key, ip, disp_name, msgs, self)
+        dlg.reply_submitted.connect(self._send_teacher_chat_reply)
+        self._chat_dlgs[peer_key] = dlg
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        dlg.ed_input.setFocus()
+
+    def _send_teacher_chat_reply(self, peer_key: str, ip: str, reply_text: str):
+        clean = str(reply_text or "").strip()
+        if not clean:
+            return
+        card = self._find_card_for_peer(peer_key, ip)
+        target_ip = card.ip if (card is not None and not card.ip.startswith("MAC:")) else ip
+        disp_name = card.student_name if card is not None else target_ip
+        now_ts = time.time()
+        entry = self.chat_store.append(peer_key, "teacher", clean, ts=now_ts, sender_name="老师")
+        if target_ip and not target_ip.startswith("MAC:"):
+            self.ctrl_sender.send(
+                "TEACHER_CHAT",
+                [target_ip],
+                repeat=3,
+                text=clean,
+                sender_name="老师",
+                msg_id=entry["id"],
+            )
+        self._unread_chats.pop(peer_key, None)
+        if card is not None:
+            card.set_unread_chat_count(0)
+        dlg = self._chat_dlgs.get(peer_key)
+        if dlg is not None and dlg.isVisible():
+            dlg.append_message(entry)
+        self._log(f"[回复学生] -> {disp_name} ({target_ip})：{clean}")
 
     def _on_student_updated(self, info: dict):
         ip = info["ip"]
@@ -2114,16 +2512,7 @@ class TeacherMainWindow(QMainWindow):
         while self.grid_layout.count():
             self.grid_layout.takeAt(0)
         cols = max(2, (self.scroll.viewport().width() - 36) // 258)
-        def _sort_key(k: str):
-            c = self.cards[k]
-            if c.online and c.hand_raised:
-                tier = 0
-            elif c.online:
-                tier = 1
-            else:
-                tier = 2
-            return (tier, c.student_name, k)
-        for idx, ip in enumerate(sorted(self.cards.keys(), key=_sort_key)):
+        for idx, ip in enumerate(self._sorted_card_keys()):
             self.grid_layout.addWidget(self.cards[ip], idx // cols, idx % cols)
 
     def resizeEvent(self, event):
@@ -2135,9 +2524,23 @@ class TeacherMainWindow(QMainWindow):
         card = self.cards.get(ip)
         if card and not card.mac:
             card.mac = mac
+        # Upgrade any saved custom order / chat key from NAME/IP to stable MAC key!
+        mac_oid = f"MAC:{mac}"
+        order = self.cfg.get("student_order")
+        order_changed = False
+        if isinstance(order, list) and order:
+            for alt in (f"NAME:{raw_name}", f"IP:{ip}"):
+                if alt in order:
+                    if mac_oid in order:
+                        order.remove(alt)
+                    else:
+                        order[order.index(alt)] = mac_oid
+                    order_changed = True
+        for alt in (f"NAME:{raw_name}", f"IP:{ip}"):
+            self.chat_store.migrate_peer(alt, mac_oid)
         known = self.cfg.setdefault("known_students", {})
         prev = known.get(mac)
-        if not prev or prev.get("ip") != ip or prev.get("name") != raw_name:
+        if order_changed or not prev or prev.get("ip") != ip or prev.get("name") != raw_name:
             known[mac] = {"mac": mac, "ip": ip, "name": raw_name}
             save_config(self.cfg)
 
@@ -2293,6 +2696,16 @@ class TeacherMainWindow(QMainWindow):
     def _force_quit(self):
         self._quitting = True
         self._active_cast_targets = None
+        for pop in list(self._floating_msgs.values()):
+            try:
+                pop.close()
+            except Exception:
+                pass
+        for dlg in list(self._chat_dlgs.values()):
+            try:
+                dlg.close()
+            except Exception:
+                pass
         self.media.stop()
         if self.recorder.is_recording or self._rec_paused:
             self._stop_recording_with_min_check("退出前录屏已保存")

@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 import zlib
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from PySide6.QtCore import QAbstractNativeEventFilter, Qt, QTimer, Signal, QObje
 
 # Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-from PySide6.QtGui import QAction, QGuiApplication, QIcon
+from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -38,20 +39,24 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
+from common.chat_store import ChatHistoryStore
 from common.platform_utils import (
     IS_MAC,
     IS_WIN,
@@ -2208,12 +2213,11 @@ class PollVoteDialog(QDialog):
 
 
 class _GlobalHotkeyFilter(QAbstractNativeEventFilter):
-    """Captures Win32 WM_HOTKEY (Ctrl+Alt+H) so students can raise hand even in full-screen apps."""
+    """Captures Win32 WM_HOTKEY events (e.g. Ctrl+Alt+H raise hand, Ctrl+Alt+M chat with teacher)."""
 
-    def __init__(self, hotkey_id: int, callback):
+    def __init__(self, callbacks: dict[int, object]):
         super().__init__()
-        self.hotkey_id = hotkey_id
-        self.callback = callback
+        self.callbacks = dict(callbacks)
 
     def nativeEventFilter(self, eventType, message):
         try:
@@ -2229,12 +2233,455 @@ class _GlobalHotkeyFilter(QAbstractNativeEventFilter):
                         ("pt_y", ctypes.c_long),
                     ]
                 msg = _MSG.from_address(int(message))
-                if msg.message == 0x0312 and msg.wParam == self.hotkey_id:
-                    self.callback()
+                if msg.message == 0x0312 and int(msg.wParam) in self.callbacks:
+                    cb = self.callbacks[int(msg.wParam)]
+                    if callable(cb):
+                        cb()
                     return True, 0
         except Exception:
             pass
         return False, 0
+
+
+def _fmt_student_chat_time(ts: float) -> str:
+    try:
+        dt = datetime.fromtimestamp(float(ts))
+        now = datetime.now()
+        if dt.date() == now.date():
+            return dt.strftime("%H:%M:%S")
+        return dt.strftime("%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+class StudentChatDialog(QDialog):
+    """Student-side 24-hour bidirectional messaging dialog with Teacher."""
+
+    send_result = Signal(bool, str, dict)
+
+    def __init__(
+        self,
+        get_teacher_http,
+        student_name: str,
+        student_ip: str,
+        student_mac: str,
+        chat_store: ChatHistoryStore,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.get_teacher_http = get_teacher_http
+        self.student_name = student_name
+        self.student_ip = student_ip
+        self.student_mac = student_mac
+        self.chat_store = chat_store
+
+        self.setWindowTitle("给老师发消息（保留 24 小时记录）")
+        self.resize(450, 520)
+        self.setStyleSheet(
+            "QDialog { background: #F5F5F7; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; }"
+            "QLabel { color: #1D1D1F; background: transparent; }"
+            "QLineEdit {"
+            "  background: #FFFFFF; color: #1D1D1F; border: 1px solid #D2D2D7;"
+            "  border-radius: 8px; padding: 8px 10px; font-size: 13px;"
+            "}"
+            "QLineEdit:focus { border: 1.5px solid #007AFF; }"
+            "QPushButton {"
+            "  background: #007AFF; color: #FFFFFF; border: none; border-radius: 8px;"
+            "  padding: 8px 16px; font-size: 13px; font-weight: 600;"
+            "}"
+            "QPushButton:hover { background: #0066D6; }"
+            "QPushButton:disabled { background: #AEAEB2; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        lbl_t = QLabel("<b>与老师的消息会话</b>")
+        lbl_t.setStyleSheet("font-size: 14px;")
+        hdr.addWidget(lbl_t, 1)
+        lbl_ttl = QLabel("消息自动记忆 24 小时")
+        lbl_ttl.setStyleSheet(
+            "background: #EAF3FF; color: #007AFF; border-radius: 9px; padding: 3px 9px; font-size: 11px; font-weight: 600;"
+        )
+        hdr.addWidget(lbl_ttl)
+        root.addLayout(hdr)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet(
+            "QScrollArea { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 10px; }"
+        )
+        self.msg_host = QWidget()
+        self.msg_host.setStyleSheet("background: #FFFFFF;")
+        self.msg_lay = QVBoxLayout(self.msg_host)
+        self.msg_lay.setContentsMargins(12, 12, 12, 12)
+        self.msg_lay.setSpacing(10)
+        self.msg_lay.addStretch()
+        self.scroll.setWidget(self.msg_host)
+        root.addWidget(self.scroll, 1)
+
+        self._empty_lbl = QLabel("最近 24 小时暂无消息，可在下方直接向老师提问或留言。")
+        self._empty_lbl.setAlignment(Qt.AlignCenter)
+        self._empty_lbl.setStyleSheet("color: #86868B; font-size: 12px; padding: 20px;")
+        self.msg_lay.insertWidget(0, self._empty_lbl)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setStyleSheet("color: #86868B; font-size: 11px;")
+        self.lbl_status.setVisible(False)
+        root.addWidget(self.lbl_status)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.ed_input = QLineEdit()
+        self.ed_input.setPlaceholderText("输入想发给老师的消息（按 Enter 发送）...")
+        self.ed_input.returnPressed.connect(self._on_send)
+        row.addWidget(self.ed_input, 1)
+
+        self.btn_send = QPushButton("发送")
+        self.btn_send.clicked.connect(self._on_send)
+        row.addWidget(self.btn_send)
+        root.addLayout(row)
+
+        self.send_result.connect(self._on_send_result)
+        self.reload_messages()
+
+    def reload_messages(self):
+        while self.msg_lay.count() > 1:
+            item = self.msg_lay.takeAt(0)
+            w = item.widget()
+            if w is not None and w is not self._empty_lbl:
+                w.deleteLater()
+        msgs = self.chat_store.get_messages("teacher")
+        if not msgs:
+            self._empty_lbl.setVisible(True)
+            if self.msg_lay.indexOf(self._empty_lbl) < 0:
+                self.msg_lay.insertWidget(0, self._empty_lbl)
+            return
+        self._empty_lbl.setVisible(False)
+        for m in msgs:
+            self._insert_bubble(m)
+        QTimer.singleShot(20, self._scroll_bottom)
+
+    def append_message(self, entry: dict):
+        self._empty_lbl.setVisible(False)
+        self._insert_bubble(entry)
+        QTimer.singleShot(20, self._scroll_bottom)
+
+    def _insert_bubble(self, entry: dict):
+        is_me = str(entry.get("sender")) == "student"
+        txt = str(entry.get("text") or "")
+        t_str = _fmt_student_chat_time(float(entry.get("ts") or time.time()))
+        who = "我" if is_me else (str(entry.get("sender_name") or "") or "老师")
+
+        row_w = QWidget()
+        row_w.setStyleSheet("background: transparent;")
+        rl = QHBoxLayout(row_w)
+        rl.setContentsMargins(0, 0, 0, 0)
+
+        bubble = QFrame()
+        bubble.setMaximumWidth(310)
+        bl = QVBoxLayout(bubble)
+        bl.setContentsMargins(11, 8, 11, 8)
+        bl.setSpacing(3)
+
+        meta = QLabel(f"{who} · {t_str}")
+        body = QLabel(txt)
+        body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+
+        if is_me:
+            bubble.setStyleSheet("QFrame { background: #007AFF; border-radius: 12px; }")
+            meta.setStyleSheet("color: #D6EAFF; font-size: 10px; background: transparent;")
+            body.setStyleSheet("color: #FFFFFF; font-size: 13px; background: transparent;")
+            rl.addStretch()
+            rl.addWidget(bubble)
+        else:
+            bubble.setStyleSheet("QFrame { background: #E9E9EE; border-radius: 12px; }")
+            meta.setStyleSheet("color: #6E6E73; font-size: 10px; background: transparent;")
+            body.setStyleSheet("color: #1D1D1F; font-size: 13px; background: transparent;")
+            rl.addWidget(bubble)
+            rl.addStretch()
+
+        bl.addWidget(meta)
+        bl.addWidget(body)
+        self.msg_lay.insertWidget(max(0, self.msg_lay.count() - 1), row_w)
+
+    def _scroll_bottom(self):
+        bar = self.scroll.verticalScrollBar()
+        if bar is not None:
+            bar.setValue(bar.maximum())
+
+    def _on_send(self):
+        txt = self.ed_input.text().strip()
+        if not txt:
+            return
+        self.ed_input.clear()
+        self.btn_send.setEnabled(False)
+        self.lbl_status.setText("正在发送给老师...")
+        self.lbl_status.setStyleSheet("color: #86868B; font-size: 11px;")
+        self.lbl_status.setVisible(True)
+        now_ts = time.time()
+        base_url = str(self.get_teacher_http() or "").rstrip("/")
+
+        def _worker():
+            try:
+                body = json.dumps({
+                    "ip": self.student_ip,
+                    "mac": self.student_mac,
+                    "name": self.student_name,
+                    "text": txt,
+                    "ts": now_ts,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{base_url}/api/student_chat",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                urllib.request.urlopen(req, timeout=4.0).read()
+                entry = self.chat_store.append("teacher", "student", txt, ts=now_ts, sender_name=self.student_name)
+                self.send_result.emit(True, "", entry)
+            except Exception as e:
+                self.send_result.emit(False, f"发送失败（请确认教师端在线）：{e}", {"text": txt})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_send_result(self, ok: bool, err: str, entry: dict):
+        self.btn_send.setEnabled(True)
+        if ok:
+            self.lbl_status.setVisible(False)
+            self.append_message(entry)
+            self.ed_input.setFocus()
+        else:
+            self.lbl_status.setText(err)
+            self.lbl_status.setStyleSheet("color: #D70015; font-size: 11px;")
+            self.lbl_status.setVisible(True)
+            if not self.ed_input.text():
+                self.ed_input.setText(str(entry.get("text") or ""))
+
+
+class StudentEdgeDockBar(QFrame):
+    """Configurable floating top/left/right edge dock bar for quick Student actions (Raise Hand, Chat, Homework, Settings)."""
+
+    hand_clicked = Signal()
+    chat_clicked = Signal()
+    homework_clicked = Signal()
+    position_changed = Signal(str)  # top | left | right | hidden
+    collapsed_changed = Signal(bool)
+    channel_clicked = Signal()
+
+    def __init__(self, position: str = "top", collapsed: bool = False):
+        super().__init__()
+        self.dock_pos = position if position in ("top", "left", "right", "hidden") else "top"
+        self.collapsed = bool(collapsed)
+        self.suppressed = False
+        self._hand_raised = False
+        self._unread_count = 0
+
+        self.setObjectName("StudentDockBar")
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setStyleSheet(
+            "QFrame#StudentDockBar {"
+            "  background: rgba(255, 255, 255, 244);"
+            "  border: 1px solid #D1D1D6;"
+            "  border-radius: 14px;"
+            "  font-family: 'Microsoft YaHei UI';"
+            "}"
+            "QPushButton {"
+            "  background: #F2F2F7; color: #1D1D1F; border: none; border-radius: 9px;"
+            "  padding: 5px 10px; font-size: 12px; font-weight: 600;"
+            "}"
+            "QPushButton:hover { background: #E5E5EA; }"
+            "QPushButton#HandActive { background: #FF9500; color: #FFFFFF; }"
+            "QPushButton#HandActive:hover { background: #E08200; }"
+            "QPushButton#ChatUnread { background: #FF3B30; color: #FFFFFF; }"
+            "QPushButton#ChatUnread:hover { background: #D70015; }"
+            "QPushButton#CollapseBtn {"
+            "  background: transparent; color: #86868B; padding: 4px 7px; font-size: 11px;"
+            "}"
+            "QPushButton#CollapseBtn:hover { background: #E5E5EA; color: #1D1D1F; }"
+        )
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(20)
+        shadow.setOffset(0, 3)
+        shadow.setColor(QColor(0, 0, 0, 36))
+        self.setGraphicsEffect(shadow)
+
+        self._root_lay = QVBoxLayout(self)
+        self._root_lay.setContentsMargins(0, 0, 0, 0)
+        self._root_lay.setSpacing(0)
+
+        self._container: QWidget | None = None
+        self.btn_hand: QPushButton | None = None
+        self.btn_chat: QPushButton | None = None
+        self.btn_hw: QPushButton | None = None
+        self.btn_pos: QPushButton | None = None
+        self.btn_fold: QPushButton | None = None
+
+        self._rebuild_contents()
+        self._apply_visibility_and_geometry()
+
+    def _rebuild_contents(self):
+        if self._container is not None:
+            self._root_lay.removeWidget(self._container)
+            self._container.deleteLater()
+            self._container = None
+
+        w = QWidget(self)
+        w.setStyleSheet("background: transparent;")
+        is_horiz = (self.dock_pos == "top")
+        lay = QHBoxLayout(w) if is_horiz else QVBoxLayout(w)
+        lay.setContentsMargins(6, 5, 6, 5)
+        lay.setSpacing(5)
+
+        if self.collapsed:
+            if self._unread_count > 0:
+                lbl = f"新消息({self._unread_count})"
+            elif self._hand_raised:
+                lbl = "已举手"
+            else:
+                lbl = "展开" if is_horiz else "展\n开"
+            btn_exp = QPushButton(lbl)
+            if self._unread_count > 0:
+                btn_exp.setObjectName("ChatUnread")
+            elif self._hand_raised:
+                btn_exp.setObjectName("HandActive")
+            btn_exp.setToolTip("展开学生快捷工具栏（右键可切换顶边栏/侧边栏）")
+            btn_exp.clicked.connect(lambda: self.set_collapsed(False))
+            lay.addWidget(btn_exp)
+            self.btn_hand = None
+            self.btn_chat = None
+            self.btn_hw = None
+            self.btn_pos = None
+            self.btn_fold = btn_exp
+        else:
+            self.btn_hand = QPushButton("已举手" if self._hand_raised else "举手")
+            if self._hand_raised:
+                self.btn_hand.setObjectName("HandActive")
+            self.btn_hand.setToolTip("举手提问 / 取消举手 (Ctrl+Alt+H)")
+            self.btn_hand.clicked.connect(self.hand_clicked.emit)
+            lay.addWidget(self.btn_hand)
+
+            chat_txt = f"发消息({self._unread_count})" if self._unread_count > 0 else "发消息"
+            self.btn_chat = QPushButton(chat_txt)
+            if self._unread_count > 0:
+                self.btn_chat.setObjectName("ChatUnread")
+            self.btn_chat.setToolTip("给老师发消息 / 查看 24 小时聊天记录 (Ctrl+Alt+M)")
+            self.btn_chat.clicked.connect(self.chat_clicked.emit)
+            lay.addWidget(self.btn_chat)
+
+            self.btn_hw = QPushButton("交作业")
+            self.btn_hw.setToolTip("打开作业提交窗口")
+            self.btn_hw.clicked.connect(self.homework_clicked.emit)
+            lay.addWidget(self.btn_hw)
+
+            self.btn_pos = QPushButton("边栏")
+            self.btn_pos.setObjectName("CollapseBtn")
+            self.btn_pos.setToolTip("设置工具栏位置：顶边栏 / 左侧边栏 / 右侧边栏 / 隐藏")
+            self.btn_pos.clicked.connect(self._open_pos_menu)
+            lay.addWidget(self.btn_pos)
+
+            self.btn_fold = QPushButton("收起")
+            self.btn_fold.setObjectName("CollapseBtn")
+            self.btn_fold.setToolTip("折叠贴边")
+            self.btn_fold.clicked.connect(lambda: self.set_collapsed(True))
+            lay.addWidget(self.btn_fold)
+
+        self._container = w
+        self._root_lay.addWidget(w)
+        self.adjustSize()
+
+    def _open_pos_menu(self):
+        menu = QMenu(self)
+        act_top = menu.addAction("放顶边栏")
+        act_left = menu.addAction("放左侧边栏")
+        act_right = menu.addAction("放右侧边栏")
+        for a, key in ((act_top, "top"), (act_left, "left"), (act_right, "right")):
+            a.setCheckable(True)
+            a.setChecked(self.dock_pos == key)
+        menu.addSeparator()
+        act_fold = menu.addAction("展开工具栏" if self.collapsed else "贴边收起")
+        act_hide = menu.addAction("隐藏工具栏（仅保留托盘图标）")
+        menu.addSeparator()
+        act_ch = menu.addAction("切换班级频道...")
+
+        chosen = menu.exec(self.mapToGlobal(self.rect().bottomLeft()))
+        if chosen == act_top:
+            self.set_dock_position("top")
+        elif chosen == act_left:
+            self.set_dock_position("left")
+        elif chosen == act_right:
+            self.set_dock_position("right")
+        elif chosen == act_fold:
+            self.set_collapsed(not self.collapsed)
+        elif chosen == act_hide:
+            self.set_dock_position("hidden")
+        elif chosen == act_ch:
+            self.channel_clicked.emit()
+
+    def contextMenuEvent(self, event):
+        self._open_pos_menu()
+        event.accept()
+
+    def set_dock_position(self, pos: str, emit_signal: bool = True):
+        clean = pos if pos in ("top", "left", "right", "hidden") else "top"
+        changed = (clean != self.dock_pos)
+        self.dock_pos = clean
+        if clean != "hidden":
+            self._rebuild_contents()
+        self._apply_visibility_and_geometry()
+        if changed and emit_signal:
+            self.position_changed.emit(clean)
+
+    def set_collapsed(self, collapsed: bool, emit_signal: bool = True):
+        val = bool(collapsed)
+        if val == self.collapsed:
+            return
+        self.collapsed = val
+        self._rebuild_contents()
+        self._apply_visibility_and_geometry()
+        if emit_signal:
+            self.collapsed_changed.emit(val)
+
+    def set_suppressed(self, suppressed: bool):
+        self.suppressed = bool(suppressed)
+        self._apply_visibility_and_geometry()
+
+    def set_hand_state(self, raised: bool):
+        self._hand_raised = bool(raised)
+        self._rebuild_contents()
+        self._apply_visibility_and_geometry()
+
+    def set_unread_count(self, count: int):
+        self._unread_count = max(0, int(count))
+        self._rebuild_contents()
+        self._apply_visibility_and_geometry()
+
+    def _apply_visibility_and_geometry(self):
+        if self.suppressed or self.dock_pos == "hidden":
+            self.hide()
+            return
+        self.adjustSize()
+        screen = QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            w = self.width()
+            h = self.height()
+            if self.dock_pos == "top":
+                x = avail.left() + max(0, (avail.width() - w) // 2)
+                y = avail.top() + 4
+            elif self.dock_pos == "left":
+                x = avail.left() + 4
+                y = avail.top() + max(0, (avail.height() - h) // 2)
+            else:  # right
+                x = avail.right() - w - 4
+                y = avail.top() + max(0, (avail.height() - h) // 2)
+            self.move(x, y)
+        self.show()
 
 
 class _CmdBridge(QObject):
@@ -2430,8 +2877,11 @@ class StudentAgent:
         self._rev_rc_stop: threading.Event | None = None
         self._submit_dlg: HomeworkSubmitDialog | None = None
         self._poll_dlg: PollVoteDialog | None = None
+        self._chat_dlg: StudentChatDialog | None = None
         self._msg_dlgs: list[MessagePopupDialog] = []
         self._recv_dlgs: dict[str, StudentReceiveProgressDialog] = {}
+        self.chat_store = ChatHistoryStore("student_chat_history.json")
+        self._unread_chat_count: int = 0
         self.hand_raised = False
         self.hand_msg = ""
         self.state_text = "在线"
@@ -2447,6 +2897,7 @@ class StudentAgent:
         self.bridge.notify.connect(self._show_toast)
 
         self._ensure_mpv_configs()
+        self._build_dock_bar()
         self._build_tray()
 
         self.remote_srv = RemoteControlServer(
@@ -2464,12 +2915,17 @@ class StudentAgent:
         )
         self.listener.start()
 
-        # Global hotkey Ctrl+Alt+H for raising/lowering hand
+        # Global hotkeys: Ctrl+Alt+H (raise hand) & Ctrl+Alt+M (message teacher)
         self._hotkey_filter = None
         if os.name == "nt":
             try:
+                hk_map: dict[int, object] = {}
                 if user32.RegisterHotKey(None, 1001, 0x0003, 0x48):
-                    self._hotkey_filter = _GlobalHotkeyFilter(1001, self._toggle_raise_hand)
+                    hk_map[1001] = self._toggle_raise_hand
+                if user32.RegisterHotKey(None, 1002, 0x0003, 0x4D):
+                    hk_map[1002] = self._open_chat_dialog
+                if hk_map:
+                    self._hotkey_filter = _GlobalHotkeyFilter(hk_map)
                     self.app.installNativeEventFilter(self._hotkey_filter)
             except Exception:
                 pass
@@ -2638,6 +3094,69 @@ class StudentAgent:
             encoding="utf-8",
         )
 
+    def _build_dock_bar(self):
+        dock_pos = str(self.cfg.get("student_dock_pos") or "top")
+        collapsed = bool(self.cfg.get("student_dock_collapsed", False))
+        self.dock_bar = StudentEdgeDockBar(position=dock_pos, collapsed=collapsed)
+        self.dock_bar.hand_clicked.connect(self._toggle_raise_hand)
+        self.dock_bar.chat_clicked.connect(self._open_chat_dialog)
+        self.dock_bar.homework_clicked.connect(self._open_submit_box_manual)
+        self.dock_bar.position_changed.connect(self._on_dock_pos_changed)
+        self.dock_bar.collapsed_changed.connect(self._on_dock_collapsed_changed)
+        self.dock_bar.channel_clicked.connect(self._switch_channel_ui)
+
+    def _on_dock_pos_changed(self, pos: str):
+        self.cfg["student_dock_pos"] = pos
+        save_config(self.cfg)
+        self._refresh_dock_tray_checks()
+
+    def _on_dock_collapsed_changed(self, collapsed: bool):
+        self.cfg["student_dock_collapsed"] = bool(collapsed)
+        save_config(self.cfg)
+
+    def _set_dock_pos_from_tray(self, pos: str):
+        self.dock_bar.set_dock_position(pos, emit_signal=False)
+        self._on_dock_pos_changed(pos)
+
+    def _refresh_dock_tray_checks(self):
+        cur = str(self.cfg.get("student_dock_pos") or "top")
+        for key, act in getattr(self, "_dock_pos_actions", {}).items():
+            act.setChecked(key == cur)
+
+    def _open_submit_box_manual(self):
+        upload_url = f"{self.teacher_http}/api/upload"
+        self._demote_mpv_topmost()
+        if self._submit_dlg is not None and self._submit_dlg.isVisible():
+            self._submit_dlg.upload_url = upload_url
+            _bring_dialog_to_front(self._submit_dlg)
+            return
+        dlg = HomeworkSubmitDialog(upload_url, self.computer_name)
+        self._submit_dlg = dlg
+        dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_submit_dlg", None) if self._submit_dlg is _d else None)
+        _bring_dialog_to_front(dlg)
+
+    def _open_chat_dialog(self):
+        self._demote_mpv_topmost()
+        self._unread_chat_count = 0
+        if hasattr(self, "dock_bar") and self.dock_bar is not None:
+            self.dock_bar.set_unread_count(0)
+        if self._chat_dlg is not None and self._chat_dlg.isVisible():
+            self._chat_dlg.reload_messages()
+            _bring_dialog_to_front(self._chat_dlg)
+            self._chat_dlg.ed_input.setFocus()
+            return
+        dlg = StudentChatDialog(
+            lambda: self.teacher_http,
+            self.computer_name,
+            self.my_ip,
+            self.mac_addr,
+            self.chat_store,
+        )
+        self._chat_dlg = dlg
+        dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_chat_dlg", None) if self._chat_dlg is _d else None)
+        _bring_dialog_to_front(dlg)
+        dlg.ed_input.setFocus()
+
     def _build_tray(self):
         self.tray = QSystemTrayIcon(self.app)
         ico_path = get_app_icon_path("student.ico")
@@ -2646,12 +3165,35 @@ class StudentAgent:
         priv_txt = "管理员高权限" if is_admin() else "标准权限"
         self.tray.setToolTip(
             f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]\n"
-            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手提问"
+            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
         )
         menu = QMenu()
         self.act_hand = QAction("✋ 举手提问 (Ctrl+Alt+H)", self.app)
         self.act_hand.triggered.connect(self._toggle_raise_hand)
         menu.addAction(self.act_hand)
+
+        self.act_chat = QAction("💬 给老师发消息 (Ctrl+Alt+M)", self.app)
+        self.act_chat.triggered.connect(self._open_chat_dialog)
+        menu.addAction(self.act_chat)
+
+        self.act_hw = QAction("📤 提交作业...", self.app)
+        self.act_hw.triggered.connect(self._open_submit_box_manual)
+        menu.addAction(self.act_hw)
+
+        dock_menu = menu.addMenu("📌 快捷边栏位置")
+        self._dock_pos_actions: dict[str, QAction] = {}
+        for key, lbl in (
+            ("top", "顶边栏"),
+            ("left", "左侧边栏"),
+            ("right", "右侧边栏"),
+            ("hidden", "隐藏边栏（仅托盘）"),
+        ):
+            act = QAction(lbl, self.app)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _=False, p=key: self._set_dock_pos_from_tray(p))
+            dock_menu.addAction(act)
+            self._dock_pos_actions[key] = act
+        self._refresh_dock_tray_checks()
 
         self.act_channel = QAction(f"📡 切换班级频道 (当前：频道 {self.channel})", self.app)
         self.act_channel.triggered.connect(self._switch_channel_ui)
@@ -2677,8 +3219,10 @@ class StudentAgent:
         self.act_channel.setText(f"📡 切换班级频道 (当前：频道 {self.channel})")
         self.tray.setToolTip(
             f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]{hand_tag}\n"
-            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手提问"
+            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
         )
+        if hasattr(self, "dock_bar") and self.dock_bar is not None:
+            self.dock_bar.set_hand_state(self.hand_raised)
 
     def _toggle_raise_hand(self):
         if self.hand_raised:
@@ -2732,10 +3276,12 @@ class StudentAgent:
         self.tray.showMessage(title, msg, QSystemTrayIcon.Information, 3000)
 
     def _has_interactive_dialog(self) -> bool:
-        """Return True while any student-interactive popup (homework submit, poll, message, file recv) is open."""
+        """Return True while any student-interactive popup (homework submit, poll, chat, message, file recv) is open."""
         if self._submit_dlg is not None and self._submit_dlg.isVisible():
             return True
         if self._poll_dlg is not None and self._poll_dlg.isVisible():
+            return True
+        if getattr(self, "_chat_dlg", None) is not None and self._chat_dlg.isVisible():
             return True
         if any(d.isVisible() for d in self._msg_dlgs):
             return True
@@ -2815,6 +3361,8 @@ class StudentAgent:
                 self._uninstall_cast_lock_hook()
                 self._kill_mpv()
                 self.state_text = "在线"
+                if getattr(self, "dock_bar", None) is not None:
+                    self.dock_bar.set_suppressed(False)
                 threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
         finally:
             self._unlock_dialog_open = False
@@ -2934,6 +3482,8 @@ class StudentAgent:
                 self._uninstall_cast_lock_hook()
                 self._kill_mpv()
                 self.state_text = "在线"
+                if getattr(self, "dock_bar", None) is not None:
+                    self.dock_bar.set_suppressed(False)
                 return
             if self.mpv_proc is None or self.mpv_proc.poll() is not None:
                 # Auto self-heal on laptops & safety release if stream repeatedly dies:
@@ -2950,6 +3500,8 @@ class StudentAgent:
                         self._kill_mpv()
                         self.state_text = "在线"
                         self._mpv_fail_times.clear()
+                        if getattr(self, "dock_bar", None) is not None:
+                            self.dock_bar.set_suppressed(False)
                         threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
                         return
                     recent_15 = [t for t in recent_20 if now_t - t <= 15.0]
@@ -3000,6 +3552,8 @@ class StudentAgent:
             self.cast_locked = bool(msg.get("force_fullscreen", True))
             self.cast_params = msg
             self.state_text = "收看投屏(锁屏)" if self.cast_locked else "收看投屏(小窗)"
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_suppressed(self.cast_locked)
             self._launch_mpv()
             threading.Thread(target=self._push_heartbeat_soon, args=(0.8,), daemon=True).start()
             return
@@ -3010,6 +3564,8 @@ class StudentAgent:
             self._uninstall_cast_lock_hook()
             self._kill_mpv()
             self.state_text = "在线"
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_suppressed(False)
             threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
             return
 
@@ -3019,6 +3575,8 @@ class StudentAgent:
             self._uninstall_cast_lock_hook()
             self._kill_mpv()
             self.state_text = "黑屏安静"
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_suppressed(True)
             self.overlay.show_lock(msg.get("text", "请专注听讲"), msg.get("unlock_password", "admin"))
             threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
             return
@@ -3026,6 +3584,8 @@ class StudentAgent:
         if cmd == "UNLOCK_SCREEN":
             self.overlay.hide()
             self.state_text = "在线"
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_suppressed(False)
             threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
             return
 
@@ -3083,9 +3643,27 @@ class StudentAgent:
                 self._show_toast("📡 班级频道已同步", f"老师已将本教室切换至【频道 {new_ch}】。")
             return
 
+        if cmd == "TEACHER_CHAT":
+            txt = str(msg.get("text", "") or "").strip()
+            sender_name = str(msg.get("sender_name") or "老师")
+            msg_id = str(msg.get("msg_id") or "")
+            ts_val = float(msg.get("ts") or time.time())
+            if txt:
+                entry = self.chat_store.append("teacher", "teacher", txt, ts=ts_val, sender_name=sender_name, msg_id=msg_id)
+                if self._chat_dlg is not None and self._chat_dlg.isVisible():
+                    self._chat_dlg.append_message(entry)
+                    self._chat_dlg.raise_()
+                else:
+                    self._unread_chat_count += 1
+                    if getattr(self, "dock_bar", None) is not None:
+                        self.dock_bar.set_unread_count(self._unread_chat_count)
+                    self._show_toast("老师回复了您的消息", f"{txt[:80]}\n（点击边栏「发消息」或按 Ctrl+Alt+M 回复）")
+            return
+
         if cmd == "SHOW_MSG":
             txt = str(msg.get("text", "") or "").strip()
             if txt:
+                self.chat_store.append("teacher", "teacher", txt, ts=float(msg.get("ts") or time.time()), sender_name="老师通知")
                 self._demote_mpv_topmost()
                 dlg = MessagePopupDialog(txt)
                 self._msg_dlgs = [d for d in self._msg_dlgs if d.isVisible()]

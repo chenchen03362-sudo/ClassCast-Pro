@@ -100,6 +100,7 @@ def main():
         [
             "numpy",
             "pyaudiowpatch",
+            "common.chat_store",
             "common.platform_utils",
             "common.protocol",
             "common.win_integration",
@@ -127,6 +128,7 @@ def main():
             "PIL.ImageDraw",
             "PIL.ImageGrab",
             "pyaudiowpatch",
+            "common.chat_store",
             "common.platform_utils",
             "common.protocol",
             "common.win_integration",
