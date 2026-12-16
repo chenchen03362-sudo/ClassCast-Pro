@@ -2598,6 +2598,7 @@ class GroupingDialog(QDialog):
                 self.flip_cards[0].set_flipped_instant(True)
                 return
 
+            prev_count = len(self.flip_cards)
             self._ensure_card_count(len(formed_gis), preserve_flipped=not initial_reveal)
             for idx, gi in enumerate(formed_gis):
                 mems = buckets_map[gi]
@@ -2607,7 +2608,7 @@ class GroupingDialog(QDialog):
                 card = self.flip_cards[idx]
                 card.card_number = gi + 1
                 card.set_back_data(title=title, content=content, badge_num=f"{gi + 1:02d}")
-                if initial_reveal or not card.is_flipped:
+                if initial_reveal or idx >= prev_count:
                     card.set_flipped_instant(True)
             return
 

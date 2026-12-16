@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QMenu,
@@ -54,6 +55,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSystemTrayIcon,
     QTabWidget,
@@ -2729,13 +2731,13 @@ class TeamInvitePopup(QWidget):
         self.setFixedWidth(346 + self.SHADOW_PAD * 2)
 
         self.setStyleSheet(
-            "QLabel { background: transparent; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
-            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:hover { background: #E4E4E7; }"
-            "QPushButton#AcceptBtn { background: #18181B; color: #FFFFFF; border: none; }"
-            "QPushButton#AcceptBtn:hover { background: #27272A; }"
-            "QPushButton#CloseBtn { background: transparent; color: #71717A; border: none; font-size: 13px; padding: 0px; }"
-            "QPushButton#CloseBtn:hover { background: #F4F4F5; color: #18181B; }"
+            "TeamInvitePopup QLabel { background: transparent; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "TeamInvitePopup QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; min-height: 20px; }"
+            "TeamInvitePopup QPushButton:hover { background: #E4E4E7; }"
+            "TeamInvitePopup QPushButton#AcceptBtn { background: #007AFF; color: #FFFFFF; border: none; }"
+            "TeamInvitePopup QPushButton#AcceptBtn:hover { background: #0066D6; }"
+            "TeamInvitePopup QPushButton#CloseBtn { background: transparent; color: #71717A; border: none; font-size: 13px; padding: 0px; min-height: 18px; }"
+            "TeamInvitePopup QPushButton#CloseBtn:hover { background: #F4F4F5; color: #18181B; }"
         )
 
         pad = self.SHADOW_PAD
@@ -2775,11 +2777,13 @@ class TeamInvitePopup(QWidget):
         btn_row.setSpacing(8)
         self.btn_accept = QPushButton("同意组队")
         self.btn_accept.setObjectName("AcceptBtn")
+        self.btn_accept.setFixedHeight(32)
         self.btn_accept.setCursor(Qt.PointingHandCursor)
         self.btn_accept.clicked.connect(lambda: self._emit_response(True))
         btn_row.addWidget(self.btn_accept, 1)
 
         self.btn_decline = QPushButton("婉拒")
+        self.btn_decline.setFixedHeight(32)
         self.btn_decline.setCursor(Qt.PointingHandCursor)
         self.btn_decline.clicked.connect(lambda: self._emit_response(False))
         btn_row.addWidget(self.btn_decline)
@@ -2846,9 +2850,10 @@ class StudentGroupHubDialog(QDialog):
         self._seen_chat_ids: set[str] = set()
         self._busy_action = False
         self._last_groups_fp: str = ""
+        self._search_text: str = ""
 
         self.setWindowTitle("我的小组与队友互动")
-        self.resize(620, 560)
+        self.resize(660, 600)
         self.setWindowFlags(
             Qt.Window
             | Qt.WindowTitleHint
@@ -2857,20 +2862,36 @@ class StudentGroupHubDialog(QDialog):
             | Qt.WindowMinimizeButtonHint
         )
         self.setStyleSheet(
-            "QDialog { background: #FAFAFA; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QDialog { background: #F5F5F7; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QWidget#GrpHost { background: transparent; }"
+            "QWidget#ChatHost { background: #FFFFFF; }"
+            "QWidget#ChatRow { background: transparent; }"
             "QFrame#HeaderCard, QFrame#SectionCard { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px; }"
+            "QFrame#InviteCard { background: #F0F7FF; border: 1.5px solid #007AFF; border-radius: 12px; }"
+            "QFrame#PeerRow { background: #FAFAFA; border: 1px solid #E4E4E7; border-radius: 10px; }"
+            "QFrame#PeerRow:hover { background: #F4F4F5; border-color: #D4D4D8; }"
+            "QFrame#GroupItemCard { background: #FAFAFA; border: 1px solid #E4E4E7; border-radius: 10px; }"
+            "QFrame#GroupItemCardMine { background: #F4F4F5; border: 1.5px solid #18181B; border-radius: 10px; }"
             "QLabel { color: #18181B; background: transparent; }"
             "QTabWidget::pane { border: none; background: transparent; }"
-            "QTabBar::tab { background: #F4F4F5; color: #71717A; border: 1px solid #E4E4E7; border-radius: 9px; "
-            "  padding: 7px 18px; margin-right: 6px; font-size: 12px; font-weight: 600; }"
-            "QTabBar::tab:selected { background: #18181B; color: #FFFFFF; border-color: #18181B; }"
-            "QLineEdit { background: #FFFFFF; color: #18181B; border: 1px solid #D4D4D8; border-radius: 10px; padding: 8px 12px; font-size: 13px; }"
+            "QTabBar::tab { background: #E9E9EE; color: #52525B; border: none; border-radius: 9px; "
+            "  padding: 8px 18px; margin-right: 6px; font-size: 12px; font-weight: 600; }"
+            "QTabBar::tab:selected { background: #18181B; color: #FFFFFF; }"
+            "QLineEdit { background: #FFFFFF; color: #18181B; border: 1px solid #D4D4D8; border-radius: 9px; padding: 7px 12px; font-size: 13px; }"
             "QLineEdit:focus { border: 1.5px solid #18181B; }"
-            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 13px; font-size: 12px; font-weight: 600; }"
+            "QScrollBar:vertical { background: transparent; width: 7px; margin: 2px 0px; }"
+            "QScrollBar::handle:vertical { background: #D4D4D8; border-radius: 3px; min-height: 28px; }"
+            "QScrollBar::handle:vertical:hover { background: #A1A1AA; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #D4D4D8; border-radius: 8px; padding: 5px 14px; font-size: 12px; font-weight: 600; }"
             "QPushButton:hover { background: #E4E4E7; }"
-            "QPushButton:disabled { color: #A1A1AA; background: #F4F4F5; }"
+            "QPushButton:disabled { color: #71717A; background: #F4F4F5; border-color: #E4E4E7; }"
             "QPushButton#PrimaryBtn { background: #18181B; color: #FFFFFF; border: none; }"
             "QPushButton#PrimaryBtn:hover { background: #27272A; }"
+            "QPushButton#PrimaryBtn:disabled { background: #A1A1AA; color: #FFFFFF; }"
+            "QPushButton#BlueBtn { background: #007AFF; color: #FFFFFF; border: none; }"
+            "QPushButton#BlueBtn:hover { background: #0066D6; }"
+            "QPushButton#BlueBtn:disabled { background: #93C5FD; color: #FFFFFF; }"
             "QPushButton#DangerBtn { background: #FFFFFF; color: #DC2626; border: 1px solid #FECACA; }"
             "QPushButton#DangerBtn:hover { background: #FEF2F2; }"
         )
@@ -2928,7 +2949,7 @@ class StudentGroupHubDialog(QDialog):
         self.chat_scroll.setWidgetResizable(True)
         self.chat_scroll.setStyleSheet("QScrollArea { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px; }")
         self.chat_host = QWidget()
-        self.chat_host.setStyleSheet("background: #FFFFFF;")
+        self.chat_host.setObjectName("ChatHost")
         self.chat_lay = QVBoxLayout(self.chat_host)
         self.chat_lay.setContentsMargins(12, 12, 12, 12)
         self.chat_lay.setSpacing(8)
@@ -2945,6 +2966,7 @@ class StudentGroupHubDialog(QDialog):
 
         self.btn_send_chat = QPushButton("发送")
         self.btn_send_chat.setObjectName("PrimaryBtn")
+        self.btn_send_chat.setFixedHeight(34)
         self.btn_send_chat.setCursor(Qt.PointingHandCursor)
         self.btn_send_chat.clicked.connect(self._send_chat)
         inp_row.addWidget(self.btn_send_chat)
@@ -2960,18 +2982,28 @@ class StudentGroupHubDialog(QDialog):
 
         self.lbl_action_msg = QLabel("")
         self.lbl_action_msg.setVisible(False)
+        self.lbl_action_msg.setWordWrap(True)
         self.lbl_action_msg.setStyleSheet(
-            "background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 10px; font-size: 12px;"
+            "background: #FFFFFF; color: #18181B; border: 1px solid #D4D4D8; border-radius: 9px; padding: 7px 12px; font-size: 12px; font-weight: 600;"
         )
         tgl.addWidget(self.lbl_action_msg)
 
+        # Quick search bar to instantly find a classmate by remark or computer name
+        self.ed_search = QLineEdit()
+        self.ed_search.setPlaceholderText("搜索同学备注或设备名，快速发起组队...")
+        self.ed_search.setClearButtonEnabled(True)
+        self.ed_search.textChanged.connect(self._on_search_changed)
+        tgl.addWidget(self.ed_search)
+
         self.grp_scroll = QScrollArea()
         self.grp_scroll.setWidgetResizable(True)
+        self.grp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grp_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
         self.grp_host = QWidget()
-        self.grp_host.setStyleSheet("background: transparent;")
+        self.grp_host.setObjectName("GrpHost")
         self.grp_lay = QVBoxLayout(self.grp_host)
-        self.grp_lay.setContentsMargins(0, 0, 4, 0)
+        self.grp_lay.setSizeConstraint(QLayout.SetMinimumSize)
+        self.grp_lay.setContentsMargins(0, 0, 6, 8)
         self.grp_lay.setSpacing(10)
         self.grp_lay.addStretch()
         self.grp_scroll.setWidget(self.grp_host)
@@ -2986,10 +3018,16 @@ class StudentGroupHubDialog(QDialog):
         self.chat_sent.connect(self._on_chat_sent)
 
         self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(4000)
+        self._poll_timer.setInterval(2500)
         self._poll_timer.timeout.connect(self.refresh_async)
         self._poll_timer.start()
         self.refresh_async()
+
+    def _on_search_changed(self, text: str):
+        self._search_text = str(text or "").strip().lower()
+        if self._state:
+            self._last_groups_fp = ""
+            self._rebuild_groups_view(self._state)
 
     def closeEvent(self, event):
         self._poll_timer.stop()
@@ -3140,7 +3178,7 @@ class StudentGroupHubDialog(QDialog):
         t_str = datetime.fromtimestamp(ts_val).strftime("%H:%M")
 
         row_w = QWidget()
-        row_w.setStyleSheet("background: transparent;")
+        row_w.setObjectName("ChatRow")
         rlay = QHBoxLayout(row_w)
         rlay.setContentsMargins(0, 0, 0, 0)
 
@@ -3179,8 +3217,11 @@ class StudentGroupHubDialog(QDialog):
         self._seen_chat_ids.clear()
         while self.chat_lay.count() > 1:
             item = self.chat_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w_old = item.widget()
+            if w_old is not None:
+                w_old.hide()
+                w_old.setParent(None)
+                w_old.deleteLater()
 
     def _apply_state(self, data: dict):
         if data and data.get("_net_error"):
@@ -3272,6 +3313,7 @@ class StudentGroupHubDialog(QDialog):
             "ungrouped": data.get("ungrouped") or [],
             "inc": data.get("incoming_invites") or [],
             "out": data.get("outgoing_invites") or [],
+            "q": self._search_text,
         }
         fp = json.dumps(fp_obj, ensure_ascii=False, sort_keys=True)
         if fp == self._last_groups_fp:
@@ -3280,8 +3322,11 @@ class StudentGroupHubDialog(QDialog):
 
         while self.grp_lay.count() > 1:
             item = self.grp_lay.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+            w_old = item.widget()
+            if w_old is not None:
+                w_old.hide()
+                w_old.setParent(None)
+                w_old.deleteLater()
 
         if not data.get("active"):
             empty = QLabel("老师当前尚未开启课堂分组。")
@@ -3297,7 +3342,9 @@ class StudentGroupHubDialog(QDialog):
         groups = list(data.get("groups") or [])
         ungrouped = list(data.get("ungrouped") or [])
         inc_invs = list(data.get("incoming_invites") or [])
-        out_to_oids = {str(x.get("to_oid") or "") for x in (data.get("outgoing_invites") or [])}
+        out_invs = list(data.get("outgoing_invites") or [])
+        out_by_to = {str(x.get("to_oid") or ""): str(x.get("invite_id") or "") for x in out_invs}
+        inc_by_from = {str(x.get("from_oid") or ""): str(x.get("invite_id") or "") for x in inc_invs}
 
         my_group_size = 0
         for g in groups:
@@ -3307,34 +3354,45 @@ class StudentGroupHubDialog(QDialog):
         my_group_full = (my_gi >= 0 and t_max > 0 and my_group_size >= t_max)
 
         pos = 0
-        # 1. Incoming Free-Team Invites
+        # 1. Incoming Free-Team Invites (Highlighted Apple Blue banner)
         if mode == "free_team" and inc_invs:
             card = QFrame()
-            card.setObjectName("SectionCard")
+            card.setObjectName("InviteCard")
             cl = QVBoxLayout(card)
+            cl.setSizeConstraint(QLayout.SetMinimumSize)
             cl.setContentsMargins(14, 12, 14, 12)
             cl.setSpacing(8)
             hdr = QLabel(f"收到的组队申请（{len(inc_invs)}）")
-            hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #18181B;")
+            hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #0066D6;")
             cl.addWidget(hdr)
             for inv in inc_invs:
-                row = QHBoxLayout()
+                row_f = QFrame()
+                row_f.setObjectName("PeerRow")
+                row_f.setFixedHeight(44)
+                row = QHBoxLayout(row_f)
+                row.setContentsMargins(12, 4, 10, 4)
                 row.setSpacing(8)
                 fn = str(inv.get("from_name") or "同学")
                 fgn = str(inv.get("from_group_name") or "")
-                txt = f"{fn} 邀请你加入【{fgn}】" if fgn else f"{fn} 申请与你组队"
-                row.addWidget(QLabel(txt), 1)
+                txt = f"{fn} 邀请你加入【{fgn}】" if fgn else f"{fn} 申请与你自由组队"
+                lbl_t = QLabel(txt)
+                lbl_t.setStyleSheet("font-size: 13px; font-weight: 600; color: #18181B;")
+                row.addWidget(lbl_t, 1)
                 iid = str(inv.get("invite_id") or "")
-                b_ok = QPushButton("同意")
-                b_ok.setObjectName("PrimaryBtn")
+                b_ok = QPushButton("同意组队")
+                b_ok.setObjectName("BlueBtn")
+                b_ok.setFixedHeight(30)
+                b_ok.setMinimumWidth(84)
                 b_ok.setCursor(Qt.PointingHandCursor)
                 b_ok.clicked.connect(lambda _=False, x=iid, b=b_ok: self._post_team_action({"action": "respond", "invite_id": x, "accept": True}, trigger_btn=b))
                 row.addWidget(b_ok)
-                b_no = QPushButton("拒绝")
+                b_no = QPushButton("婉拒")
+                b_no.setFixedHeight(30)
+                b_no.setMinimumWidth(62)
                 b_no.setCursor(Qt.PointingHandCursor)
                 b_no.clicked.connect(lambda _=False, x=iid, b=b_no: self._post_team_action({"action": "respond", "invite_id": x, "accept": False}, trigger_btn=b))
                 row.addWidget(b_no)
-                cl.addLayout(row)
+                cl.addWidget(row_f)
             self.grp_lay.insertWidget(pos, card)
             pos += 1
 
@@ -3342,11 +3400,13 @@ class StudentGroupHubDialog(QDialog):
         g_card = QFrame()
         g_card.setObjectName("SectionCard")
         gl = QVBoxLayout(g_card)
+        gl.setSizeConstraint(QLayout.SetMinimumSize)
         gl.setContentsMargins(14, 12, 14, 12)
         gl.setSpacing(8)
         gl.addWidget(QLabel(f"<b>全班当前分组情况（{len(groups)} 组）</b>"))
         if not groups:
-            lbl_e = QLabel("目前还没有成立的小组，可以在下方邀请未分组同学组队。" if mode == "free_team" else "等待分配中...")
+            lbl_e = QLabel("目前还没有成立的小组，点击下方同学右侧的「申请组队」即可发起组队。" if mode == "free_team" else "等待分配中...")
+            lbl_e.setWordWrap(True)
             lbl_e.setStyleSheet("color: #71717A; font-size: 12px;")
             gl.addWidget(lbl_e)
         else:
@@ -3357,17 +3417,15 @@ class StudentGroupHubDialog(QDialog):
                 is_mine = (gi == my_gi)
                 cap_s = f"/{t_max}人" if (mode == "free_team" and t_max > 0) else "人"
                 item_box = QFrame()
-                item_box.setStyleSheet(
-                    "QFrame { background: #F4F4F5; border: 1.5px solid #18181B; border-radius: 10px; }"
-                    if is_mine
-                    else "QFrame { background: #FAFAFA; border: 1px solid #E4E4E7; border-radius: 10px; }"
-                )
+                item_box.setObjectName("GroupItemCardMine" if is_mine else "GroupItemCard")
+                item_box.setMinimumHeight(56)
                 il = QHBoxLayout(item_box)
-                il.setContentsMargins(12, 8, 12, 8)
+                il.setSizeConstraint(QLayout.SetMinimumSize)
+                il.setContentsMargins(12, 9, 10, 9)
                 il.setSpacing(8)
 
                 left_v = QVBoxLayout()
-                left_v.setSpacing(2)
+                left_v.setSpacing(3)
                 tag = " · 我的小组" if is_mine else ""
                 l1 = QLabel(f"{gn}（{len(mems)}{cap_s}{tag}）")
                 l1.setStyleSheet("font-size: 13px; font-weight: 700; color: #18181B;")
@@ -3381,19 +3439,31 @@ class StudentGroupHubDialog(QDialog):
 
                 if mode == "free_team":
                     if is_mine:
+                        b_chat = QPushButton("队友聊天")
+                        b_chat.setObjectName("PrimaryBtn")
+                        b_chat.setFixedHeight(30)
+                        b_chat.setMinimumWidth(78)
+                        b_chat.setCursor(Qt.PointingHandCursor)
+                        b_chat.clicked.connect(lambda _=False: self.tabs.setCurrentIndex(0))
+                        il.addWidget(b_chat)
                         b_lv = QPushButton("退出本组")
                         b_lv.setObjectName("DangerBtn")
+                        b_lv.setFixedHeight(30)
+                        b_lv.setMinimumWidth(74)
                         b_lv.setCursor(Qt.PointingHandCursor)
-                        b_lv.clicked.connect(lambda _=False: self._post_team_action({"action": "leave"}))
+                        b_lv.clicked.connect(lambda _=False, b=b_lv: self._post_team_action({"action": "leave"}, trigger_btn=b))
                         il.addWidget(b_lv)
                     elif my_gi < 0 and (t_max <= 0 or len(mems) < t_max):
-                        # Invite first online member of that team to join their team
                         target_m = next((m for m in mems if m.get("online", True) and m.get("oid") != my_oid), None)
                         if target_m is not None:
                             toid = str(target_m["oid"])
-                            already = toid in out_to_oids
-                            b_join = QPushButton("已发申请" if already else "申请加入")
+                            already = toid in out_by_to
+                            b_join = QPushButton("等待同意" if already else "申请加入")
+                            if not already:
+                                b_join.setObjectName("PrimaryBtn")
                             b_join.setEnabled(not already)
+                            b_join.setFixedHeight(30)
+                            b_join.setMinimumWidth(84)
                             b_join.setCursor(Qt.PointingHandCursor)
                             b_join.clicked.connect(lambda _=False, x=toid, b=b_join: self._post_team_action({"action": "invite", "target_oid": x}, trigger_btn=b))
                             il.addWidget(b_join)
@@ -3401,49 +3471,98 @@ class StudentGroupHubDialog(QDialog):
         self.grp_lay.insertWidget(pos, g_card)
         pos += 1
 
-        # Map incoming inviter oid -> invite_id so students can also click 「同意组队」 directly on that classmate's row!
-        inc_by_from = {str(x.get("from_oid") or ""): str(x.get("invite_id") or "") for x in inc_invs}
-
-        # 3. Ungrouped Classmates (with Free Team Invite buttons)
+        # 3. Ungrouped Classmates (Crisp bordered rows with high-contrast fixed-height buttons -> smooth scrolling!)
         u_card = QFrame()
         u_card.setObjectName("SectionCard")
         ul = QVBoxLayout(u_card)
+        ul.setSizeConstraint(QLayout.SetMinimumSize)
         ul.setContentsMargins(14, 12, 14, 12)
-        ul.setSpacing(6)
-        ul.addWidget(QLabel(f"<b>未分组在线同学（{len(ungrouped)} 人）</b>"))
-        if not ungrouped:
-            lu = QLabel("全班在线同学均已完成分组。")
-            lu.setStyleSheet("color: #71717A; font-size: 12px;")
+        ul.setSpacing(7)
+        q = self._search_text
+        filtered_ung = [u for u in ungrouped if (not q or q in str(u.get("name") or "").lower())]
+        # Put classmates who invited me first, then other classmates, then myself
+        def _ung_sort_key(u: dict):
+            uoid = str(u.get("oid") or "")
+            if uoid in inc_by_from:
+                return (0, str(u.get("name") or ""))
+            if uoid == my_oid:
+                return (2, str(u.get("name") or ""))
+            return (1, str(u.get("name") or ""))
+
+        filtered_ung.sort(key=_ung_sort_key)
+        hdr_txt = f"<b>未分组在线同学（{len(ungrouped)} 人）</b>" if not q else f"<b>未分组在线同学（匹配 {len(filtered_ung)} / {len(ungrouped)} 人）</b>"
+        ul.addWidget(QLabel(hdr_txt))
+        if not filtered_ung:
+            lu = QLabel("没有匹配的未分组同学。" if q else "全班在线同学均已完成分组。")
+            lu.setStyleSheet("color: #71717A; font-size: 12px; padding: 6px 0px;")
             ul.addWidget(lu)
         else:
-            for u in ungrouped:
+            for u in filtered_ung:
                 uoid = str(u.get("oid") or "")
                 uname = str(u.get("name") or uoid)
-                row = QHBoxLayout()
+                row_f = QFrame()
+                row_f.setObjectName("PeerRow")
+                row_f.setFixedHeight(44)
+                row = QHBoxLayout(row_f)
+                row.setContentsMargins(12, 4, 10, 4)
                 row.setSpacing(8)
+
+                dot = QFrame()
+                dot.setFixedSize(8, 8)
+                dot.setStyleSheet("background: #34C759; border-radius: 4px; border: none;")
+                row.addWidget(dot)
+
                 suffix = "（我）" if uoid == my_oid else ""
-                row.addWidget(QLabel(f"{uname}{suffix}"), 1)
+                lbl_nm = QLabel(f"{uname}{suffix}")
+                lbl_nm.setStyleSheet("font-size: 13px; font-weight: 600; color: #18181B;")
+                row.addWidget(lbl_nm, 1)
+
                 if mode == "free_team" and uoid != my_oid:
                     if uoid in inc_by_from and not my_group_full:
                         iid = inc_by_from[uoid]
                         b_inv = QPushButton("同意组队")
-                        b_inv.setObjectName("PrimaryBtn")
+                        b_inv.setObjectName("BlueBtn")
+                        b_inv.setFixedHeight(30)
+                        b_inv.setMinimumWidth(86)
                         b_inv.setCursor(Qt.PointingHandCursor)
                         b_inv.clicked.connect(lambda _=False, x=iid, b=b_inv: self._post_team_action({"action": "respond", "invite_id": x, "accept": True}, trigger_btn=b))
+                        row.addWidget(b_inv)
+                        b_rej = QPushButton("婉拒")
+                        b_rej.setFixedHeight(30)
+                        b_rej.setMinimumWidth(56)
+                        b_rej.setCursor(Qt.PointingHandCursor)
+                        b_rej.clicked.connect(lambda _=False, x=iid, b=b_rej: self._post_team_action({"action": "respond", "invite_id": x, "accept": False}, trigger_btn=b))
+                        row.addWidget(b_rej)
                     elif my_group_full:
                         b_inv = QPushButton("本组已满")
+                        b_inv.setFixedHeight(30)
+                        b_inv.setMinimumWidth(86)
                         b_inv.setEnabled(False)
-                    elif uoid in out_to_oids:
-                        b_inv = QPushButton("已发申请")
-                        b_inv.setEnabled(False)
+                        row.addWidget(b_inv)
+                    elif uoid in out_by_to:
+                        b_wait = QPushButton("等待同意")
+                        b_wait.setFixedHeight(30)
+                        b_wait.setMinimumWidth(78)
+                        b_wait.setEnabled(False)
+                        row.addWidget(b_wait)
+                        b_cancel = QPushButton("撤回")
+                        b_cancel.setFixedHeight(30)
+                        b_cancel.setMinimumWidth(54)
+                        b_cancel.setCursor(Qt.PointingHandCursor)
+                        b_cancel.clicked.connect(lambda _=False, x=uoid, b=b_cancel: self._post_team_action({"action": "cancel_invite", "target_oid": x}, trigger_btn=b))
+                        row.addWidget(b_cancel)
                     else:
                         b_inv = QPushButton("申请组队")
                         b_inv.setObjectName("PrimaryBtn")
+                        b_inv.setFixedHeight(30)
+                        b_inv.setMinimumWidth(86)
                         b_inv.setCursor(Qt.PointingHandCursor)
                         b_inv.clicked.connect(lambda _=False, x=uoid, b=b_inv: self._post_team_action({"action": "invite", "target_oid": x}, trigger_btn=b))
-                    row.addWidget(b_inv)
-                ul.addLayout(row)
+                        row.addWidget(b_inv)
+                ul.addWidget(row_f)
         self.grp_lay.insertWidget(pos, u_card)
+        self.grp_lay.activate()
+        self.grp_host.adjustSize()
 
 
 def _make_dock_vector_icon(kind: str, color_hex: str = "#1D1D1F", size: int = 16, badge_dot: bool = False) -> QIcon:

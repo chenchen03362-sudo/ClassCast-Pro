@@ -2354,6 +2354,25 @@ class TeacherMainWindow(QMainWindow):
                 else:
                     res = _complete_pair_locked(from_oid, from_ip, from_name)
 
+            elif action == "cancel_invite":
+                target_oid = str(req.get("target_oid") or "").strip()
+                invite_id = str(req.get("invite_id") or "").strip()
+                before_n = len(self._pending_team_invites)
+                self._pending_team_invites = [
+                    x for x in self._pending_team_invites
+                    if not (
+                        x["from_oid"] == my_oid
+                        and ((invite_id and x["invite_id"] == invite_id) or (target_oid and x["to_oid"] == target_oid))
+                    )
+                ]
+                if len(self._pending_team_invites) != before_n:
+                    notify_cmds.append(("GROUP_STATE_CHANGED", ["ALL"], {"session_id": sid}))
+                res = {
+                    "ok": True,
+                    "message": "已撤回组队申请",
+                    "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                }
+
             elif action == "leave":
                 if my_oid not in assignments:
                     return {"ok": True, "state": self._build_group_state_payload_locked(my_oid=my_oid)}

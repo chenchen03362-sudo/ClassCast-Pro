@@ -1294,14 +1294,46 @@ def test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope():
             assert gs3["my_oid"] == "MAC:AA:BB:CC:22:22:03"
             assert len(gs3["incoming_invites"]) == 1 and gs3["incoming_invites"][0]["from_oid"] == "MAC:AA:BB:CC:22:22:01"
 
-            # 4. StudentGroupHubDialog zero-flicker check + direct '同意组队' on Student 1's row!
-            hub = sa.StudentGroupHubDialog(lambda: "http://127.0.0.1:12345", "PC-03", "10.0.0.3", "")
-            hub._apply_state(gs3)
+            # 4. StudentGroupHubDialog zero-flicker, visible high-contrast buttons (NOT white-on-white!) & real scrolling!
+            from PySide6.QtWidgets import QPushButton
+            big_state = dict(gs3)
+            big_state["ungrouped"] = [
+                {"oid": f"MAC:AA:BB:CC:22:22:{i:02d}", "name": f"同学{i:02d}", "online": True}
+                for i in range(1, 16)
+            ]
+            hub = sa.StudentGroupHubDialog(lambda: "http://127.0.0.1:1", "PC-03", "10.0.0.3", "", initial_tab=1)
+            hub._poll_timer.stop()
+            hub.show()
+            hub._apply_state(big_state)
+            QApplication.processEvents()
             fp1 = hub._last_groups_fp
             w_first = hub.grp_lay.itemAt(0).widget()
-            hub._apply_state(gs3)  # Duplicate 4s poll -> MUST NOT destroy/recreate widgets!
+            hub._apply_state(big_state)  # Duplicate poll -> MUST NOT destroy/recreate widgets!
             assert hub._last_groups_fp == fp1 and hub.grp_lay.itemAt(0).widget() is w_first
+            inv_btns = [b for b in hub.grp_host.findChildren(QPushButton) if b.text() == "申请组队"]
+            assert len(inv_btns) >= 12
+            assert inv_btns[0].height() >= 28, f"Button squashed too thin: {inv_btns[0].height()}px"
+            assert hub.grp_scroll.verticalScrollBar().maximum() > 0, "15-student list MUST scroll vertically!"
+            # Verify PrimaryBtn is visibly dark (#18181B), NEVER transparent white-on-white!
+            b_img = inv_btns[0].grab().toImage()
+            c_px = b_img.pixelColor(4, 4)
+            assert c_px.red() < 60 and c_px.green() < 60 and c_px.blue() < 60, (
+                f"PrimaryBtn background leaked transparent/white: rgb=({c_px.red()},{c_px.green()},{c_px.blue()})"
+            )
             hub.close()
+
+            # 4b. Cancel invite works cleanly
+            r_c = ta.TeacherMainWindow._handle_http_group_team_action(dummy, {
+                "ip": "198.18.0.1", "client_ip": "10.0.0.1", "mac": "", "name": "PC-01",
+                "action": "cancel_invite", "target_oid": "MAC:AA:BB:CC:22:22:03",
+            })
+            assert r_c["ok"] is True and len(r_c["state"]["outgoing_invites"]) == 0
+            # Re-send invite from Student 1 -> Student 3 for mutual-match test below
+            r1b = ta.TeacherMainWindow._handle_http_group_team_action(dummy, {
+                "ip": "198.18.0.1", "client_ip": "10.0.0.1", "mac": "", "name": "PC-01",
+                "action": "invite", "target_oid": "MAC:AA:BB:CC:22:22:03",
+            })
+            assert r1b["ok"] is True
 
             # 5. MUTUAL SELECTION: Student 3 clicks '申请组队' on Student 1 -> IMMEDIATELY forms 第 1 组!
             r_mutual = ta.TeacherMainWindow._handle_http_group_team_action(dummy, {
@@ -1313,7 +1345,7 @@ def test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope():
 
         for c in dummy.cards.values():
             c.close()
-    print("[PASS 23] Free Teaming canonical OID matching, single-card scope guard, mutual auto-match & zero-flicker Hub verified")
+    print("[PASS 23] Free Teaming OID match, high-contrast scrollable UI, cancel_invite & mutual auto-match verified")
 
 
 def main():
@@ -1341,7 +1373,7 @@ def main():
     test_21_dual_remarks_teacher_both_and_student_isolation()
     test_22_free_layout_mode_and_direct_swap_both_modes()
     test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope()
-    print("\n=== ALL 23 REGRESSION TESTS PASSED (v7.14 FULLY VERIFIED) ===")
+    print("\n=== ALL 23 REGRESSION TESTS PASSED (v7.15 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
