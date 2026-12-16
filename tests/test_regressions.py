@@ -1421,6 +1421,8 @@ def test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments():
 
         dummy._student_peer_key = lambda ip, mac="", raw_name="": ta.TeacherMainWindow._student_peer_key(dummy, ip, mac=mac, raw_name=raw_name)
         dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._get_teacher_note = lambda *a, **kw: ta.TeacherMainWindow._get_teacher_note(dummy, *a, **kw)
+        dummy._get_student_note = lambda *a, **kw: ta.TeacherMainWindow._get_student_note(dummy, *a, **kw)
         dummy._student_visible_name = lambda ip, raw_name, mac="": ta.TeacherMainWindow._student_visible_name(dummy, ip, raw_name, mac=mac)
         dummy._resolve_student_name = lambda ip, raw_name: ta.TeacherMainWindow._resolve_student_name(dummy, ip, raw_name)
         dummy._save_student_self_note = lambda ip, raw_name, mac, note: False
@@ -1684,6 +1686,139 @@ def test_25_chat_auto_receive_non_c_drive_and_rich_previews():
     print("[PASS 25] Non-C auto-receive directory, background streaming download, video poster & image/video/text inline previews verified")
 
 
+def test_26_class_chat_rate_limit_teacher_approval_and_sidebar():
+    """Verify v7.18 Class-Wide Public Chat:
+    1) Works anytime (even when active_grouping is False).
+    2) Student can send 2 messages/files per rolling 60s; 3rd send is rate_limited=True.
+    3) Student submits /api/class_chat_apply -> Teacher approves (+3 bonus sends) -> pushes CLASS_CHAT_QUOTA ->
+       student immediately succeeds on 3rd, 4th, 5th sends and is rate-limited again on 6th!
+    4) Teacher has ZERO rate limit and can register & share local files directly via register_local_chat_file().
+    5) StudentGroupHubDialog shows '全班聊天室' + '向老师申请继续发送' button when remaining==0;
+       StudentEdgeDockBar exposes btn_class_chat ('班级聊') without breaking btn_group==None when ungrouped.
+    """
+    import types
+    from common.chat_store import ChatHistoryStore
+    import teacher.http_server as hs
+    import teacher.teacher_app as ta
+    import student.student_app as sa
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        sent_cmds = []
+        cc_events = []
+        req_events = []
+
+        class _DummyCtrl:
+            def send(self, cmd, targets, repeat=1, **kw):
+                sent_cmds.append((cmd, list(targets), kw))
+
+        class _DummyMain:
+            pass
+
+        dummy = _DummyMain()
+        dummy._group_lock = threading.Lock()
+        dummy._pending_team_invites = []
+        dummy.group_chat_store = ChatHistoryStore(path=tdir / "grp_v718.json")
+        dummy.class_chat_store = ChatHistoryStore(path=tdir / "cls_v718.json")
+        dummy._class_chat_send_times = {}
+        dummy._class_chat_bonus = {}
+        dummy._class_chat_requests = {}
+        dummy.ctrl_sender = _DummyCtrl()
+        dummy.sig = types.SimpleNamespace(
+            group_state_changed=types.SimpleNamespace(emit=lambda e: None),
+            class_chat_received=types.SimpleNamespace(emit=lambda e: cc_events.append(e)),
+            class_chat_request_received=types.SimpleNamespace(emit=lambda e: req_events.append(e)),
+        )
+        dummy.cfg = {
+            "student_aliases": {"AA:BB:CC:55:55:01": "老师备注-一号"},
+            "student_self_notes": {"AA:BB:CC:55:55:01": "小明"},
+            "active_grouping": {"active": False},  # Grouping OFF -> class chat MUST still work!
+        }
+        c1 = ta.StudentCard("10.0.2.1", "PC-01")
+        c1.mac = "AA:BB:CC:55:55:01"
+        c1.online = True
+        dummy.cards = {"10.0.2.1": c1}
+        dummy._log = lambda s: None
+        dummy._rebuild_class_chat_requests_ui = lambda: None
+        dummy._refresh_sidebar_tab_buttons = lambda: None
+        dummy._student_peer_key = lambda ip, mac="", raw_name="": ta.TeacherMainWindow._student_peer_key(dummy, ip, mac=mac, raw_name=raw_name)
+        dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._get_teacher_note = lambda *a, **kw: ta.TeacherMainWindow._get_teacher_note(dummy, *a, **kw)
+        dummy._get_student_note = lambda *a, **kw: ta.TeacherMainWindow._get_student_note(dummy, *a, **kw)
+        dummy._student_visible_name = lambda ip, raw_name, mac="": ta.TeacherMainWindow._student_visible_name(dummy, ip, raw_name, mac=mac)
+        dummy._resolve_student_name = lambda ip, raw_name: ta.TeacherMainWindow._resolve_student_name(dummy, ip, raw_name)
+        dummy._save_student_self_note = lambda ip, raw_name, mac, note: False
+        dummy._online_student_directory = lambda for_students=False: ta.TeacherMainWindow._online_student_directory(dummy, for_students=for_students)
+        dummy._class_chat_quota_locked = lambda oid, now=None: ta.TeacherMainWindow._class_chat_quota_locked(dummy, oid, now=now)
+        dummy._build_group_state_payload_locked = lambda my_oid="": ta.TeacherMainWindow._build_group_state_payload_locked(dummy, my_oid=my_oid)
+
+        base_req = {"ip": "10.0.2.1", "client_ip": "10.0.2.1", "mac": "AA:BB:CC:55:55:01", "name": "PC-01", "chat_type": "class"}
+
+        # 1) Send #1 (text) & Send #2 (attachment) within 1 min -> BOTH succeed!
+        r1 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {**base_req, "text": "大家好！", "msg_id": "cc1"})
+        assert r1["ok"] is True and r1["quota"]["remaining"] == 1
+        assert r1["message"]["sender_name"] == "小明"  # Never leaks teacher remark to students!
+        r2 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {
+            **base_req, "text": "", "attachment": {"file_id": "fid_1", "filename": "素材.png", "size": 1234, "url": "/chat_file/fid_1"}, "msg_id": "cc2",
+        })
+        assert r2["ok"] is True and r2["quota"]["remaining"] == 0
+
+        # 2) Send #3 within same minute -> MUST be rate-limited!
+        r3 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {**base_req, "text": "第三条应该被拦截", "msg_id": "cc3"})
+        assert r3["ok"] is False and r3.get("rate_limited") is True and int(r3.get("wait_seconds", 0)) >= 1
+
+        # 3) Student applies for extra quota -> Teacher receives request & approves (+3 sends)
+        ra = ta.TeacherMainWindow._handle_http_class_chat_apply(dummy, base_req)
+        assert ra["ok"] is True and len(req_events) == 1
+        assert "MAC:AA:BB:CC:55:55:01" in dummy._class_chat_requests
+        ta.TeacherMainWindow._respond_class_chat_request(dummy, "MAC:AA:BB:CC:55:55:01", approve=True, grant_count=3)
+        quota_cmds = [c for c in sent_cmds if c[0] == "CLASS_CHAT_QUOTA"]
+        assert len(quota_cmds) == 1 and quota_cmds[0][2]["approved"] is True and quota_cmds[0][2]["added"] == 3
+
+        # 4) After approval, sends #3, #4, #5 succeed; send #6 is rate-limited again!
+        for k in (3, 4, 5):
+            rk = ta.TeacherMainWindow._handle_http_group_chat(dummy, {**base_req, "text": f"放行消息{k}", "msg_id": f"cc_ok_{k}"})
+            assert rk["ok"] is True, f"Bonus send {k} should succeed: {rk}"
+        r6 = ta.TeacherMainWindow._handle_http_group_chat(dummy, {**base_req, "text": "第六条再次受限", "msg_id": "cc6"})
+        assert r6["ok"] is False and r6.get("rate_limited") is True
+
+        # 5) Teacher register_local_chat_file works cleanly (zero rate limit)
+        srv = hs.TeacherHttpServer(port=0, upload_dir=tdir / "uploads")
+        srv.chat_attach_dir = tdir / "chat_att"
+        sample_f = tdir / "讲义.txt"
+        sample_f.write_text("班级公共文件测试", encoding="utf-8")
+        reg = srv.register_local_chat_file(sample_f)
+        assert reg["filename"] == "讲义.txt" and srv.get_chat_file_path(reg["file_id"]) is not None
+
+        # 6) State payload includes class_chat_messages & class_chat_quota even when active_grouping=False!
+        st = ta.TeacherMainWindow._handle_http_group_state(dummy, base_req)
+        assert st["active"] is False and len(st["class_chat_messages"]) == 5
+        assert st["class_chat_quota"]["remaining"] == 0
+
+        # 7) Student UI renders '全班聊天室' & visible '向老师申请继续发送' button when remaining == 0!
+        hub = sa.StudentGroupHubDialog(
+            lambda: "http://127.0.0.1:1", "PC-01", "10.0.2.1", "AA:BB:CC:55:55:01",
+            initial_tab=0, initial_conv="class",
+            attach_mgr=sa.ChatAttachmentManager(tdir / "stu_files"),
+        )
+        hub._poll_timer.stop()
+        hub.show()
+        hub._apply_state(st)
+        QApplication.processEvents()
+        assert hub._active_conv_key == "class"
+        assert hub.btn_apply_quota.isVisible() is True
+        hub.close()
+
+        # 8) StudentEdgeDockBar exposes btn_class_chat while preserving btn_group==None when ungrouped
+        dock = sa.StudentEdgeDockBar(position="top", enabled=True, auto_hide=False)
+        assert dock.btn_class_chat is not None and dock.btn_group is None
+        dock.set_class_unread_count(2)
+        assert "(2)" in dock.btn_class_chat.text()
+        dock.close()
+        c1.close()
+    print("[PASS 26] Class-wide chat, 2/min student rate limit, Teacher approval (+3), Teacher file share & UIs verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1711,7 +1846,8 @@ def main():
     test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope()
     test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments()
     test_25_chat_auto_receive_non_c_drive_and_rich_previews()
-    print("\n=== ALL 25 REGRESSION TESTS PASSED (v7.17 FULLY VERIFIED) ===")
+    test_26_class_chat_rate_limit_teacher_approval_and_sidebar()
+    print("\n=== ALL 26 REGRESSION TESTS PASSED (v7.18 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

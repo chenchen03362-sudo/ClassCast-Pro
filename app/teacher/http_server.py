@@ -1,6 +1,7 @@
 import base64
 import json
 import queue
+import shutil
 import socket
 import struct
 import threading
@@ -77,6 +78,7 @@ class TeacherHttpServer:
         on_group_state: Optional[Callable[[dict], dict]] = None,
         on_group_team_action: Optional[Callable[[dict], dict]] = None,
         on_group_chat: Optional[Callable[[dict], dict]] = None,
+        on_class_chat_apply: Optional[Callable[[dict], dict]] = None,
         get_group_session_id: Optional[Callable[[], str]] = None,
         upload_dir: Optional[Path] = None,
         channel: int = 1,
@@ -95,6 +97,7 @@ class TeacherHttpServer:
         self.on_group_state = on_group_state
         self.on_group_team_action = on_group_team_action
         self.on_group_chat = on_group_chat
+        self.on_class_chat_apply = on_class_chat_apply
         self.get_group_session_id = get_group_session_id
         self.students: dict[str, dict] = {}  # ip -> info dict
         self.shared_files: dict[str, Path] = {}  # file_id -> Path
@@ -164,6 +167,45 @@ class TeacherHttpServer:
                     pass
         except Exception:
             pass
+
+    def register_local_chat_file(self, src_path: Path) -> dict:
+        """Register a local file from the Teacher PC into chat_attachments for instant unlimited student download."""
+        p = Path(src_path)
+        orig_name = p.name or f"file_{int(time.time())}"
+        safe_name = "".join(c for c in orig_name if c not in r'\/:*?"<>|').strip() or f"file_{int(time.time())}"
+        if len(safe_name) > 160:
+            safe_name = f"{Path(safe_name).stem[:120]}{Path(safe_name).suffix[:30]}"
+        fid = uuid.uuid4().hex[:12]
+        self.chat_attach_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.chat_attach_dir / f"{fid}_{safe_name}"
+        shutil.copy2(p, dest)
+        fsize = int(dest.stat().st_size)
+        with self._lock:
+            self.chat_files[fid] = (dest, orig_name, fsize)
+        q_nm = urllib.parse.quote(orig_name, safe="")
+        return {
+            "file_id": fid,
+            "filename": orig_name,
+            "size": fsize,
+            "url": f"/chat_file/{fid}/{q_nm}",
+            "local_path": str(dest),
+        }
+
+    def get_chat_file_path(self, file_id: str) -> Path | None:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return None
+        with self._lock:
+            rec = self.chat_files.get(fid)
+        if rec is not None and rec[0].exists():
+            return rec[0]
+        try:
+            for cand in self.chat_attach_dir.glob(f"{fid}_*"):
+                if cand.is_file():
+                    return cand
+        except Exception:
+            pass
+        return None
 
     def set_channel_redirect(self, old_channel: int, new_channel: int, duration: float = 8.0) -> None:
         """Keep a short migration window so students still heartbeating on old_channel smoothly switch."""
@@ -1324,6 +1366,31 @@ class TeacherHttpServer:
                             res = parent.on_group_team_action(act_req) or {"ok": False, "error": "组队服务未就绪"}
                         else:
                             res = {"ok": False, "error": "组队服务未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                    return
+
+                if parsed.path == "/api/class_chat_apply":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        app_req = json.loads(body.decode("utf-8"))
+                        app_req["client_ip"] = self.client_address[0]
+                        app_req["ip"] = app_req.get("ip") or self.client_address[0]
+                        if parent.on_class_chat_apply:
+                            res = parent.on_class_chat_apply(app_req) or {"ok": False, "error": "申请服务未就绪"}
+                        else:
+                            res = {"ok": False, "error": "申请服务未就绪"}
                         resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")

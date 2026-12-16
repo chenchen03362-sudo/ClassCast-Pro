@@ -3259,6 +3259,7 @@ class ChatAttachmentManager(QObject):
                 if not ff:
                     return
                 out_jpg = self._thumb_dir / f"{fid}.jpg"
+                tmp_jpg = self._thumb_dir / f"{fid}.tmp.jpg"
                 dur_p = self._thumb_dir / f"{fid}.dur"
                 dur_str = ""
                 for ss_val in ("0.5", "0"):
@@ -3269,7 +3270,7 @@ class ChatAttachmentManager(QObject):
                         "-vframes", "1",
                         "-vf", "scale=320:-2",
                         "-q:v", "4",
-                        str(out_jpg),
+                        str(tmp_jpg),
                     ]
                     cp = subprocess.run(
                         cmd,
@@ -3284,14 +3285,15 @@ class ChatAttachmentManager(QObject):
                         if m:
                             hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
                             dur_str = f"{hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm:02d}:{ss:02d}"
-                    if out_jpg.exists() and out_jpg.stat().st_size > 200:
+                    if tmp_jpg.exists() and tmp_jpg.stat().st_size > 200:
                         break
                 if dur_str:
                     try:
                         dur_p.write_text(dur_str, encoding="utf-8")
                     except Exception:
                         pass
-                if out_jpg.exists() and out_jpg.stat().st_size > 200:
+                if tmp_jpg.exists() and tmp_jpg.stat().st_size > 200:
+                    os.replace(tmp_jpg, out_jpg)
                     self.video_thumb_ready.emit(fid, str(out_jpg), dur_str)
             except Exception:
                 pass
@@ -3691,6 +3693,7 @@ class StudentGroupHubDialog(QDialog):
     state_loaded = Signal(dict)
     action_finished = Signal(dict)
     chat_sent = Signal(dict)
+    class_apply_done = Signal(dict)
     xfer_progress = Signal(int, str)  # pct (0..100, -1 to hide), status text
     xfer_done = Signal(bool, str, str)  # ok, message, saved_path (empty for upload)
 
@@ -3705,6 +3708,7 @@ class StudentGroupHubDialog(QDialog):
         get_student_note=None,
         on_edit_note=None,
         attach_mgr: ChatAttachmentManager | None = None,
+        initial_conv: str = "group",
         parent=None,
     ):
         super().__init__(parent)
@@ -3719,7 +3723,8 @@ class StudentGroupHubDialog(QDialog):
             attach_mgr if attach_mgr is not None else ChatAttachmentManager(select_default_chat_files_dir(), self)
         )
         self._state: dict = {}
-        self._active_conv_key: str = "group"  # "group" or "dm:<peer_oid>"
+        self._active_conv_key: str = str(initial_conv or "group")  # "class" | "group" | "dm:<peer_oid>"
+        self._class_quota: dict = {"limit": 2, "window_sec": 60, "used_in_window": 0, "bonus": 0, "remaining": 2, "wait_seconds": 0, "pending_apply": False}
         self._conv_messages: dict[str, list[dict]] = {}
         self._conv_seen_ids: dict[str, set[str]] = {}
         self._conv_unread: dict[str, int] = {}
@@ -3728,13 +3733,14 @@ class StudentGroupHubDialog(QDialog):
         self._peer_names: dict[str, str] = {}
         self._busy_action = False
         self._busy_upload = False
+        self._busy_apply = False
         self._initial_sync_done = False
         self._last_groups_fp: str = ""
         self._last_conv_fp: str = ""
         self._search_text: str = ""
 
-        self.setWindowTitle("我的小组与队友互动")
-        self.resize(800, 640)
+        self.setWindowTitle("班级聊天与小组互动")
+        self.resize(820, 640)
         self.setAcceptDrops(True)
         self.setWindowFlags(
             Qt.Window
@@ -3897,6 +3903,16 @@ class StudentGroupHubDialog(QDialog):
         ctl.addWidget(self.lbl_teammates)
         ctl_outer.addLayout(ctl, 1)
 
+        self.btn_apply_quota = QPushButton("申请继续发送")
+        self.btn_apply_quota.setObjectName("BlueBtn")
+        self.btn_apply_quota.setAutoDefault(False)
+        self.btn_apply_quota.setDefault(False)
+        self.btn_apply_quota.setFixedHeight(26)
+        self.btn_apply_quota.setCursor(Qt.PointingHandCursor)
+        self.btn_apply_quota.setVisible(False)
+        self.btn_apply_quota.clicked.connect(self._request_class_chat_quota)
+        ctl_outer.addWidget(self.btn_apply_quota)
+
         self.btn_recv_dir = QPushButton(self._fmt_recv_dir_text())
         self.btn_recv_dir.setObjectName("RecvDirPill")
         self.btn_recv_dir.setAutoDefault(False)
@@ -4008,6 +4024,7 @@ class StudentGroupHubDialog(QDialog):
         self.state_loaded.connect(self._apply_state)
         self.action_finished.connect(self._on_action_finished)
         self.chat_sent.connect(self._on_chat_sent)
+        self.class_apply_done.connect(self._on_class_apply_done)
         self.xfer_progress.connect(self._on_xfer_progress)
         self.xfer_done.connect(self._on_xfer_done)
         self.attach_mgr.file_ready.connect(self._on_attach_file_ready)
@@ -4135,24 +4152,28 @@ class StudentGroupHubDialog(QDialog):
         return str(self.get_student_note() or "").strip() if callable(self.get_student_note) else ""
 
     def _active_chat_params(self) -> tuple[str, str]:
+        if self._active_conv_key == "class":
+            return "class", ""
         if self._active_conv_key.startswith("dm:"):
             return "dm", self._active_conv_key[3:]
         return "group", ""
 
     def _can_send_in_active_conv(self) -> tuple[bool, str]:
-        if not bool(self._state.get("active")):
-            return False, "老师当前尚未开启课堂分组。"
         ctype, toid = self._active_chat_params()
+        if ctype == "class":
+            return True, ""
+        if not bool(self._state.get("active")):
+            return False, "老师当前尚未开启课堂分组，请切换到左侧「全班聊天室」自由聊天。"
         if ctype == "group":
             if int(self._state.get("my_group_index", -1)) < 0:
-                return False, "请先加入小组后再使用小组群聊，或在左侧点击同学进行 1对1 单聊。"
+                return False, "请先加入小组后再使用小组群聊，或在左侧切换到「全班聊天室」或同学单聊。"
             return True, ""
         if not toid:
             return False, "请先在左侧选择一位同学。"
         return True, ""
 
     def select_conversation(self, conv_key: str):
-        conv_key = str(conv_key or "group")
+        conv_key = str(conv_key or "class")
         if conv_key != self._active_conv_key:
             self._active_conv_key = conv_key
             self._conv_unread[conv_key] = 0
@@ -4170,16 +4191,42 @@ class StudentGroupHubDialog(QDialog):
         my_mems = list(self._state.get("my_members") or [])
         ctype, toid = self._active_chat_params()
 
-        if ctype == "group":
+        if ctype == "class":
+            q = self._class_quota or {}
+            lim = int(q.get("limit", 2))
+            rem = int(q.get("remaining", lim))
+            bonus = int(q.get("bonus", 0))
+            wait_s = int(q.get("wait_seconds", 0))
+            pending = bool(q.get("pending_apply", False))
+            self.lbl_conv_title.setText("全班聊天室（班级公共聊）")
+            if rem > 0:
+                extra_s = f"（含老师放行 +{bonus} 次）" if bonus > 0 else ""
+                self.lbl_teammates.setText(f"1 分钟内限发 {lim} 条消息/文件 · 当前剩余 {rem} 次{extra_s}")
+                self.btn_apply_quota.setVisible(False)
+            else:
+                if pending:
+                    self.lbl_teammates.setText(f"已达每分钟 {lim} 条上限 · 已向老师提交申请，等待审批（或等待 {wait_s} 秒）")
+                    self.btn_apply_quota.setText("等待老师审批...")
+                    self.btn_apply_quota.setEnabled(False)
+                    self.btn_apply_quota.setVisible(True)
+                else:
+                    self.lbl_teammates.setText(f"已达每分钟 {lim} 条上限（约 {wait_s} 秒后恢复），超额可向老师申请继续发送")
+                    self.btn_apply_quota.setText("向老师申请继续发送")
+                    self.btn_apply_quota.setEnabled(not self._busy_apply)
+                    self.btn_apply_quota.setVisible(True)
+            self.ed_chat.setPlaceholderText("在全班聊天室发言 (Enter 发送，支持拖入任意文件)...")
+        elif ctype == "group":
+            self.btn_apply_quota.setVisible(False)
             if active and my_gi >= 0 and my_gn:
                 self.lbl_conv_title.setText(f"{my_gn} · 小组群聊（{len(my_mems)}人）")
                 self.lbl_teammates.setText("成员：" + (" · ".join(my_mems) if my_mems else "暂无"))
                 self.ed_chat.setPlaceholderText(f"在【{my_gn}】群聊中发言 (Enter 发送，支持拖入任意文件)...")
             else:
                 self.lbl_conv_title.setText("小组群聊（尚未入组）")
-                self.lbl_teammates.setText("加入小组后可群聊，或在左侧直接点选同学进行 1对1 单聊。")
-                self.ed_chat.setPlaceholderText("请先加入小组或在左侧选择同学单聊...")
+                self.lbl_teammates.setText("加入小组后可群聊，或在左侧切换到「全班聊天室」或同学单聊。")
+                self.ed_chat.setPlaceholderText("请先加入小组或在左侧切换到全班聊天室...")
         else:
+            self.btn_apply_quota.setVisible(False)
             pname = self._peer_names.get(toid) or toid
             is_tm = any(str(m.get("oid") or "") == toid for m in (self._state.get("my_teammates") or []))
             role_tag = "同组队友 · 1对1 单聊" if is_tm else "同学 · 1对1 单聊"
@@ -4259,8 +4306,11 @@ class StudentGroupHubDialog(QDialog):
             self.conv_lay.insertWidget(pos, l)
             pos += 1
 
-        grp_lbl = f"{my_gn} · 群聊" if (my_gi >= 0 and my_gn) else "小组群聊 (未入组)"
-        _add_conv_btn("group", grp_lbl, enabled=True)
+        _add_conv_btn("class", "全班聊天室", enabled=True)
+
+        if active or my_gi >= 0:
+            grp_lbl = f"{my_gn} · 群聊" if (my_gi >= 0 and my_gn) else "小组群聊 (未入组)"
+            _add_conv_btn("group", grp_lbl, enabled=True)
 
         if teammates:
             _add_sec_lbl(f"本组队友 · 单聊 ({len(teammates)})")
@@ -4414,10 +4464,66 @@ class StudentGroupHubDialog(QDialog):
         if files:
             self._upload_and_send_files(files)
 
+    def _request_class_chat_quota(self):
+        if self._busy_apply:
+            return
+        self._busy_apply = True
+        self.btn_apply_quota.setEnabled(False)
+        self.btn_apply_quota.setText("正在申请...")
+        base = self.get_teacher_http()
+        url = f"{base}/api/class_chat_apply"
+        body = {
+            "ip": self.student_ip,
+            "mac": self.student_mac,
+            "name": self.student_name,
+            "student_note": self._current_note(),
+        }
+
+        def _worker():
+            try:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                self.class_apply_done.emit(res if isinstance(res, dict) else {"ok": False})
+            except Exception as e:
+                self.class_apply_done.emit({"ok": False, "error": str(e)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_class_apply_done(self, res: dict):
+        self._busy_apply = False
+        if res.get("ok"):
+            if isinstance(res.get("quota"), dict):
+                self._class_quota = dict(res["quota"])
+            else:
+                self._class_quota["pending_apply"] = True
+            self._update_active_conv_header()
+            QMessageBox.information(self, "申请已发送", "已向老师提交继续发言/传文件申请，老师同意后将立即恢复发送额度。")
+        else:
+            self._update_active_conv_header()
+            QMessageBox.warning(self, "申请失败", str(res.get("error") or "无法连接教师端"))
+
+    def _prompt_apply_if_rate_limited(self, err_text: str):
+        box = QMessageBox(self)
+        box.setWindowTitle("发言频率受限")
+        box.setText(err_text or "1 分钟内最多发送 2 条消息或文件，超过数量需要向老师申请。")
+        btn_apply = box.addButton("向老师申请继续发送", QMessageBox.AcceptRole)
+        box.addButton("稍等再发", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is btn_apply:
+            self._request_class_chat_quota()
+
     def _upload_and_send_files(self, files: list[str]):
         ok, err_msg = self._can_send_in_active_conv()
         if not ok:
             QMessageBox.information(self, "无法发送附件", err_msg)
+            return
+        if self._active_conv_key == "class" and int(self._class_quota.get("remaining", 2)) <= 0:
+            ws = int(self._class_quota.get("wait_seconds") or 1)
+            self._prompt_apply_if_rate_limited(
+                f"全班聊天室 1 分钟内最多发送 2 条消息或文件（约 {ws} 秒后恢复），是否立即向老师申请继续发送？"
+            )
             return
         if self._busy_upload:
             QMessageBox.information(self, "正在发送", "上一个附件正在上传中，请稍候。")
@@ -4514,8 +4620,10 @@ class StudentGroupHubDialog(QDialog):
                     if isinstance(c_res, dict):
                         c_res.setdefault("_conv_key", conv_key)
                         self.chat_sent.emit(c_res)
+                        if not c_res.get("ok"):
+                            break
                 self.xfer_progress.emit(-1, "")
-                self.xfer_done.emit(True, f"已发送 {total_files} 个附件文件", "")
+                self.xfer_done.emit(True, f"已发送附件文件", "")
             except Exception as e:
                 self.xfer_progress.emit(-1, "")
                 self.xfer_done.emit(False, f"附件发送失败：{e}", "")
@@ -4607,21 +4715,31 @@ class StudentGroupHubDialog(QDialog):
             open_path_in_os(Path(saved_path))
 
     def _on_chat_sent(self, res: dict):
+        if isinstance(res.get("quota"), dict):
+            self._class_quota = dict(res["quota"])
+            self._update_active_conv_header()
         if res.get("ok") and isinstance(res.get("message"), dict):
             ctype = str(res.get("chat_type") or "group")
             toid = str(res.get("target_oid") or "")
-            conv_key = str(res.get("_conv_key") or (f"dm:{toid}" if ctype == "dm" and toid else "group"))
+            if ctype == "class":
+                conv_key = "class"
+            else:
+                conv_key = str(res.get("_conv_key") or (f"dm:{toid}" if ctype == "dm" and toid else "group"))
             self._ingest_message(conv_key, res["message"], mark_unread=False)
+        elif res.get("rate_limited"):
+            self._prompt_apply_if_rate_limited(str(res.get("error") or ""))
         elif not res.get("ok") and res.get("error"):
             QMessageBox.warning(self, "发送失败", str(res.get("error")))
 
     def on_incoming_chat_message(self, entry: dict):
-        """Route a real-time GROUP_CHAT_MSG push (group OR 1-on-1 DM) to its exact conversation."""
+        """Route a real-time GROUP_CHAT_MSG push (class, group OR 1-on-1 DM) to its exact conversation."""
         ctype = str(entry.get("chat_type") or "group").strip().lower()
         my_oid = str(self._state.get("my_oid") or "")
         sender_oid = str(entry.get("sender_oid") or entry.get("sender") or "")
         sender_name = str(entry.get("sender_name") or "")
-        if ctype == "dm":
+        if ctype == "class":
+            conv_key = "class"
+        elif ctype == "dm":
             peer_oid = str(entry.get("peer_oid") or "")
             target_oid = str(entry.get("target_oid") or "")
             if not peer_oid or (my_oid and peer_oid == my_oid):
@@ -4690,9 +4808,13 @@ class StudentGroupHubDialog(QDialog):
         blay.setContentsMargins(11, 7, 11, 7)
         blay.setSpacing(5)
 
-        meta_lbl = QLabel(f"{'我' if is_me else sender_name} · {t_str}")
+        is_teacher = (sender_oid == "TEACHER")
+        meta_txt = f"{'我' if is_me else ('老师' if is_teacher else sender_name)} · {t_str}"
+        meta_lbl = QLabel(meta_txt)
         meta_lbl.setStyleSheet(
-            "font-size: 10px; color: rgba(255,255,255,0.68);" if is_me else "font-size: 10px; color: #71717A;"
+            "font-size: 10px; color: rgba(255,255,255,0.68);"
+            if is_me else
+            ("font-size: 10px; font-weight: 700; color: #007AFF;" if is_teacher else "font-size: 10px; color: #71717A;")
         )
         blay.addWidget(meta_lbl)
 
@@ -4749,12 +4871,31 @@ class StudentGroupHubDialog(QDialog):
                 self.lbl_my_group.setText("连接教师端中...")
                 self.lbl_rule.setText(f"暂未连上教师端，请点「刷新」重试（{data['_net_error']}）")
             return
+        if data and data.get("ok") is False and self._state:
+            return
         prev_gi = int(self._state.get("my_group_index", -1)) if self._state else -1
         self._state = dict(data or {})
+        if isinstance(data.get("class_chat_quota"), dict):
+            self._class_quota = dict(data["class_chat_quota"])
+
+        # Always sync Class-Wide Public Chat messages (works even when grouping is NOT active!)
+        my_oid_now = str(data.get("my_oid") or "")
+        for m in list(data.get("class_chat_messages") or []):
+            soid = str(m.get("sender_oid") or m.get("sender") or "")
+            self._ingest_message(
+                "class",
+                m,
+                mark_unread=(self._initial_sync_done and bool(soid) and soid != my_oid_now and self._active_conv_key != "class"),
+            )
+
         active = bool(data.get("active"))
         if not active:
-            self.lbl_my_group.setText("当前未开启分组")
-            self.lbl_rule.setText("等待老师发起分组或自由组队")
+            self.lbl_my_group.setText("全班聊天室（当前未分组）")
+            self.lbl_rule.setText("随时可在「全班聊天室」自由聊天与收发文件")
+            if self._active_conv_key == "group":
+                self._active_conv_key = "class"
+                self._render_active_conversation(full_rebuild=True)
+            self._initial_sync_done = True
             self._update_active_conv_header()
             self._rebuild_conv_sidebar()
             self._rebuild_groups_view(data)
@@ -5473,6 +5614,7 @@ class StudentEdgeDockBar(QWidget):
 
     hand_clicked = Signal()
     chat_clicked = Signal()
+    class_chat_clicked = Signal()
     homework_clicked = Signal()
     group_clicked = Signal()
     note_clicked = Signal()
@@ -5506,6 +5648,7 @@ class StudentEdgeDockBar(QWidget):
         self._edge_hidden: bool = False
         self._hand_raised: bool = False
         self._unread_count: int = 0
+        self._class_unread_count: int = 0
         self._group_unread_count: int = 0
         self._group_name: str = ""
         self._group_color: str = "#1D1D1F"
@@ -5537,6 +5680,7 @@ class StudentEdgeDockBar(QWidget):
         self._container: QWidget | None = None
         self.btn_group: QPushButton | None = None
         self.btn_hand: QPushButton | None = None
+        self.btn_class_chat: QPushButton | None = None
         self.btn_chat: QPushButton | None = None
         self.btn_hw: QPushButton | None = None
         self.btn_pos: QPushButton | None = None
@@ -5584,7 +5728,7 @@ class StudentEdgeDockBar(QWidget):
             p.drawRoundedRect(rect, r, r)
             # Subtle inner grip line
             p.setPen(Qt.NoPen)
-            if (self._unread_count + self._group_unread_count) > 0:
+            if (self._unread_count + self._class_unread_count + self._group_unread_count) > 0:
                 p.setBrush(QColor("#FF3B30"))
             elif self._hand_raised:
                 p.setBrush(QColor("#1D1D1F"))
@@ -5651,6 +5795,7 @@ class StudentEdgeDockBar(QWidget):
             w.setCursor(Qt.PointingHandCursor)
             self.btn_group = None
             self.btn_hand = None
+            self.btn_class_chat = None
             self.btn_chat = None
             self.btn_hw = None
             self.btn_pos = None
@@ -5679,7 +5824,7 @@ class StudentEdgeDockBar(QWidget):
             lbl = self._group_name or ("去组队" if self._free_team_active else ("已举手" if self._hand_raised else ("展开" if is_horiz else "展\n开")))
             btn_exp = _DragFriendlyButton(lbl, w, dock_owner=self)
             btn_exp.setStyleSheet(self._btn_qss(active=self._hand_raised))
-            if (self._unread_count + self._group_unread_count) > 0:
+            if (self._unread_count + self._class_unread_count + self._group_unread_count) > 0:
                 btn_exp.setIcon(_make_dock_vector_icon("chat", "#FFFFFF" if self._hand_raised else "#1D1D1F", 15, badge_dot=True))
                 btn_exp.setIconSize(QSize(15, 15))
             btn_exp.setToolTip("展开学生悬浮快捷栏（可自由拖动）")
@@ -5687,6 +5832,7 @@ class StudentEdgeDockBar(QWidget):
             lay.addWidget(btn_exp)
             self.btn_group = None
             self.btn_hand = None
+            self.btn_class_chat = None
             self.btn_chat = None
             self.btn_hw = None
             self.btn_pos = None
@@ -5729,7 +5875,17 @@ class StudentEdgeDockBar(QWidget):
             self.btn_hand.clicked.connect(self.hand_clicked.emit)
             lay.addWidget(self.btn_hand)
 
-            # 2. Message Teacher (crisp red dot on icon when unread!)
+            # 2. Class-Wide Public Chatroom (always accessible, even without grouping!)
+            cc_txt = f"班级聊({self._class_unread_count})" if self._class_unread_count > 0 else "班级聊"
+            self.btn_class_chat = _DragFriendlyButton(cc_txt, w, dock_owner=self)
+            self.btn_class_chat.setIcon(_make_dock_vector_icon("group", "#1D1D1F", 15, badge_dot=(self._class_unread_count > 0)))
+            self.btn_class_chat.setIconSize(QSize(15, 15))
+            self.btn_class_chat.setStyleSheet(self._btn_qss(active=False))
+            self.btn_class_chat.setToolTip("打开全班聊天室与小组互动（支持发消息、发文件与直接预览）")
+            self.btn_class_chat.clicked.connect(self.class_chat_clicked.emit)
+            lay.addWidget(self.btn_class_chat)
+
+            # 3. Message Teacher (crisp red dot on icon when unread!)
             chat_txt = f"发消息({self._unread_count})" if self._unread_count > 0 else "发消息"
             self.btn_chat = _DragFriendlyButton(chat_txt, w, dock_owner=self)
             self.btn_chat.setIcon(_make_dock_vector_icon("chat", "#1D1D1F", 15, badge_dot=(self._unread_count > 0)))
@@ -6185,6 +6341,11 @@ class StudentEdgeDockBar(QWidget):
         self._rebuild_contents()
         self._realign_to_anchor_if_visible()
 
+    def set_class_unread_count(self, count: int):
+        self._class_unread_count = max(0, int(count))
+        self._rebuild_contents()
+        self._realign_to_anchor_if_visible()
+
     def set_group_info(self, group_name: str, group_color: str = "#1D1D1F", free_team_active: bool = False):
         self._group_name = str(group_name or "").strip()
         self._group_color = str(group_color or "#1D1D1F")
@@ -6450,6 +6611,7 @@ class StudentAgent:
             select_default_chat_files_dir(str(self.cfg.get("chat_files_dir") or ""))
         )
         self._unread_chat_count: int = 0
+        self._class_unread_count: int = 0
         self._group_unread_count: int = 0
         raw_grp = self.cfg.get("active_group_info")
         self.active_group_info: dict = (
@@ -6689,6 +6851,7 @@ class StudentAgent:
             saved_y=sy,
         )
         self.dock_bar.hand_clicked.connect(self._toggle_raise_hand)
+        self.dock_bar.class_chat_clicked.connect(lambda: self._show_my_group_info(initial_tab=0, initial_conv="class"))
         self.dock_bar.chat_clicked.connect(self._open_chat_dialog)
         self.dock_bar.homework_clicked.connect(self._open_submit_box_manual)
         self.dock_bar.group_clicked.connect(self._show_my_group_info)
@@ -6733,15 +6896,24 @@ class StudentAgent:
                 self.dock_bar.set_group_unread_count(0)
                 self.dock_bar.set_group_info("", "", free_team_active=False)
 
-    def _show_my_group_info(self, initial_tab: int | None = None):
+    def _show_my_group_info(self, initial_tab: int | None = None, initial_conv: str | None = None):
         self._demote_mpv_topmost()
         self._group_unread_count = 0
+        self._class_unread_count = 0
         if getattr(self, "dock_bar", None) is not None:
             self.dock_bar.set_group_unread_count(0)
-        tab_idx = initial_tab if initial_tab is not None else (0 if self.active_group_info.get("group_name") else 1)
+            self.dock_bar.set_class_unread_count(0)
+        if initial_conv == "class":
+            tab_idx = 0
+            conv = "class"
+        else:
+            tab_idx = initial_tab if initial_tab is not None else (0 if self.active_group_info.get("group_name") else 1)
+            conv = initial_conv or ("group" if self.active_group_info.get("group_name") else "class")
         if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
-            if initial_tab is not None:
+            if initial_tab is not None or initial_conv == "class":
                 self._group_hub_dlg.tabs.setCurrentIndex(tab_idx)
+            if initial_conv:
+                self._group_hub_dlg.select_conversation(conv)
             self._group_hub_dlg.refresh_async()
             _bring_dialog_to_front(self._group_hub_dlg)
             return
@@ -6755,6 +6927,7 @@ class StudentAgent:
             get_student_note=lambda: self.student_note,
             on_edit_note=self._prompt_student_note,
             attach_mgr=self.chat_attach_mgr,
+            initial_conv=conv,
         )
         self._group_hub_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_group_hub_dlg", None) if self._group_hub_dlg is _d else None)
@@ -7006,8 +7179,8 @@ class StudentAgent:
         self.act_hw.triggered.connect(self._open_submit_box_manual)
         menu.addAction(self.act_hw)
 
-        self.act_group = QAction("👥 我的小组与队友聊天...", self.app)
-        self.act_group.triggered.connect(lambda: self._show_my_group_info())
+        self.act_group = QAction("👥 班级聊天与小组互动...", self.app)
+        self.act_group.triggered.connect(lambda: self._show_my_group_info(initial_tab=0, initial_conv="class"))
         menu.addAction(self.act_group)
 
         self.act_note = QAction("🏷️ 设置我的设备备注...", self.app)
@@ -7615,6 +7788,21 @@ class StudentAgent:
                 self._group_hub_dlg.refresh_async()
             return
 
+        if cmd == "CLASS_CHAT_QUOTA":
+            approved = bool(msg.get("approved", False))
+            added = int(msg.get("added", 0))
+            if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                if isinstance(msg.get("quota"), dict):
+                    self._group_hub_dlg._class_quota = dict(msg["quota"])
+                    self._group_hub_dlg._update_active_conv_header()
+                self._group_hub_dlg.refresh_async()
+            if not (self.casting and self.cast_locked):
+                if approved:
+                    self._show_toast("老师已同意申请", f"你在全班聊天室额外获得了 +{added} 次发言/发文件额度！")
+                else:
+                    self._show_toast("班级聊天通知", "老师暂未批准此次额外发言申请，请稍后再试。")
+            return
+
         if cmd == "GROUP_CHAT_MSG":
             att = msg.get("attachment") if isinstance(msg.get("attachment"), dict) else None
             chat_type = str(msg.get("chat_type") or "group").strip().lower()
@@ -7638,15 +7826,20 @@ class StudentAgent:
                 if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
                     self._group_hub_dlg.on_incoming_chat_message(entry)
                 else:
-                    self._group_unread_count += 1
-                    if getattr(self, "dock_bar", None) is not None:
-                        self.dock_bar.set_group_unread_count(self._group_unread_count)
+                    if chat_type == "class":
+                        self._class_unread_count += 1
+                        if getattr(self, "dock_bar", None) is not None:
+                            self.dock_bar.set_class_unread_count(self._class_unread_count)
+                    else:
+                        self._group_unread_count += 1
+                        if getattr(self, "dock_bar", None) is not None:
+                            self.dock_bar.set_group_unread_count(self._group_unread_count)
                     if not (self.casting and self.cast_locked):
                         if att and att.get("filename"):
                             short = f"[附件] {att['filename']}"
                         else:
                             short = entry["text"][:40] + ("…" if len(entry["text"]) > 40 else "")
-                        title_tag = "私聊消息" if chat_type == "dm" else "小组群聊"
+                        title_tag = "全班聊天室" if chat_type == "class" else ("私聊消息" if chat_type == "dm" else "小组群聊")
                         self._show_toast(f"{title_tag} - {entry['sender_name']}", short)
             return
 

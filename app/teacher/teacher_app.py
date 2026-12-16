@@ -1,7 +1,9 @@
 import ctypes
+import math
 import os
 import random
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +43,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QStackedWidget,
     QSystemTrayIcon,
     QTextEdit,
     QVBoxLayout,
@@ -48,7 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from common.chat_store import ChatHistoryStore
-from common.platform_utils import IS_MAC, IS_WIN, acquire_single_instance, open_path_in_os
+from common.platform_utils import IS_MAC, IS_WIN, SUBPROCESS_FLAGS, acquire_single_instance, open_path_in_os
 from common.protocol import (
     APP_VERSION,
     GROUP_PALETTE,
@@ -96,6 +99,8 @@ class _UiSignals(QObject):
     student_chat_received = Signal(dict)
     group_draw_received = Signal(dict)
     group_state_changed = Signal(dict)
+    class_chat_received = Signal(dict)
+    class_chat_request_received = Signal(dict)
     media_stats = Signal(dict)
     media_stopped = Signal(str)
     rec_stats = Signal(dict)
@@ -105,6 +110,37 @@ class _UiSignals(QObject):
 
 STUDENT_CARD_MIME = "application/x-classcast-student-key"
 STUDENT_CARD_OFFSET_MIME = "application/x-classcast-student-offset"
+CLASS_CHAT_LIMIT_PER_MIN = 2
+CLASS_CHAT_WINDOW_SEC = 60.0
+CLASS_CHAT_APPROVE_BONUS = 3
+CLASS_CHAT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+
+
+class _ClassChatDropPanel(QWidget):
+    """Class-chat panel container supporting direct drag-and-drop of any file by the Teacher."""
+
+    files_dropped = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData() and event.mimeData().hasUrls():
+            for u in event.mimeData().urls():
+                if u.isLocalFile() and os.path.isfile(u.toLocalFile()):
+                    event.acceptProposedAction()
+                    return
+        event.ignore()
+
+    def dropEvent(self, event):
+        if event.mimeData() and event.mimeData().hasUrls():
+            files = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+            if files:
+                event.acceptProposedAction()
+                self.files_dropped.emit(files)
+                return
+        event.ignore()
 
 
 class _StudentGridCanvas(QWidget):
@@ -617,6 +653,8 @@ class TeacherMainWindow(QMainWindow):
         self.sig.student_chat_received.connect(self._on_student_chat_received)
         self.sig.group_draw_received.connect(self._on_group_draw_received)
         self.sig.group_state_changed.connect(self._on_group_state_changed)
+        self.sig.class_chat_received.connect(self._on_class_chat_received)
+        self.sig.class_chat_request_received.connect(self._on_class_chat_request_received)
         self.sig.media_stats.connect(self._on_media_stats)
         self.sig.media_stopped.connect(self._on_media_stopped)
         self.sig.rec_stats.connect(self._on_rec_stats)
@@ -648,6 +686,13 @@ class TeacherMainWindow(QMainWindow):
         self._transfer_dlgs: dict[str, FileTransferProgressDialog] = {}
         self.chat_store = ChatHistoryStore("teacher_chat_history.json")
         self.group_chat_store = ChatHistoryStore("teacher_group_chat_history.json")
+        self.class_chat_store = ChatHistoryStore("teacher_class_chat_history.json")
+        self._class_chat_send_times: dict[str, list[float]] = {}  # oid -> send timestamps within rolling 60s
+        self._class_chat_bonus: dict[str, int] = {}  # oid -> teacher-approved bonus sends
+        self._class_chat_requests: dict[str, dict] = {}  # oid -> pending quota application
+        self._cc_seen_ids: set[str] = set()
+        self._cc_unread_count: int = 0
+        self._sidebar_mode: str = "activity"  # "activity" or "class_chat"
         self._chat_dlgs: dict[str, TeacherChatDialog] = {}  # peer_key -> dialog
         self._floating_msgs: dict[str, FloatingStudentMsgPopup] = {}  # peer_key -> popup
         self._unread_chats: dict[str, int] = {}  # peer_key -> count
@@ -672,6 +717,7 @@ class TeacherMainWindow(QMainWindow):
             on_group_state=self._handle_http_group_state,
             on_group_team_action=self._handle_http_group_team_action,
             on_group_chat=self._handle_http_group_chat,
+            on_class_chat_apply=self._handle_http_class_chat_apply,
             get_group_session_id=self._get_active_group_session_id,
             upload_dir=self.homework_dir,
             channel=self.channel,
@@ -951,14 +997,28 @@ class TeacherMainWindow(QMainWindow):
 
         sidebar = QFrame()
         sidebar.setObjectName("RightSidebar")
-        sidebar.setFixedWidth(308)
+        sidebar.setFixedWidth(332)
         right_panel = QVBoxLayout(sidebar)
-        right_panel.setContentsMargins(14, 14, 14, 12)
-        right_panel.setSpacing(10)
+        right_panel.setContentsMargins(14, 12, 14, 12)
+        right_panel.setSpacing(9)
 
-        sec_hdr = QLabel("教室动态")
-        sec_hdr.setObjectName("SectionTitle")
-        right_panel.addWidget(sec_hdr)
+        # Apple segmented switcher: 教室动态 | 班级聊天 (strictly emoji-free)
+        seg_host = QFrame()
+        seg_host.setObjectName("SidebarSegHost")
+        seg_lay = QHBoxLayout(seg_host)
+        seg_lay.setContentsMargins(3, 3, 3, 3)
+        seg_lay.setSpacing(3)
+        self.btn_tab_activity = QPushButton("教室动态")
+        self.btn_tab_activity.setObjectName("SidebarSegBtnActive")
+        self.btn_tab_activity.setCursor(Qt.PointingHandCursor)
+        self.btn_tab_activity.clicked.connect(lambda: self._switch_sidebar_tab("activity"))
+        self.btn_tab_class_chat = QPushButton("班级聊天")
+        self.btn_tab_class_chat.setObjectName("SidebarSegBtn")
+        self.btn_tab_class_chat.setCursor(Qt.PointingHandCursor)
+        self.btn_tab_class_chat.clicked.connect(lambda: self._switch_sidebar_tab("class_chat"))
+        seg_lay.addWidget(self.btn_tab_activity, 1)
+        seg_lay.addWidget(self.btn_tab_class_chat, 1)
+        right_panel.addWidget(seg_host)
 
         pills_row = QHBoxLayout()
         pills_row.setSpacing(6)
@@ -975,15 +1035,84 @@ class TeacherMainWindow(QMainWindow):
         pills_row.addStretch()
         right_panel.addLayout(pills_row)
 
+        self.sidebar_stack = QStackedWidget()
+
+        # Page 0: 教室动态 (existing log feed)
+        page_act = QWidget()
+        act_lay = QVBoxLayout(page_act)
+        act_lay.setContentsMargins(0, 0, 0, 0)
+        act_lay.setSpacing(8)
         self.online_lbl = QLabel("未选中时默认操作全班")
         self.online_lbl.setObjectName("MutedLabel")
-        right_panel.addWidget(self.online_lbl)
-
+        act_lay.addWidget(self.online_lbl)
         self.log_list = QListWidget()
         self.log_list.setObjectName("LogList")
         self.log_list.setWordWrap(True)
         self.log_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        right_panel.addWidget(self.log_list, 1)
+        act_lay.addWidget(self.log_list, 1)
+        self.sidebar_stack.addWidget(page_act)
+
+        # Page 1: 班级聊天 (public class chat + teacher unlimited text/files + student 2/min quota approval)
+        page_cc = _ClassChatDropPanel()
+        page_cc.files_dropped.connect(self._send_teacher_class_files)
+        cc_lay = QVBoxLayout(page_cc)
+        cc_lay.setContentsMargins(0, 0, 0, 0)
+        cc_lay.setSpacing(8)
+
+        lbl_cc_rule = QLabel("老师自由发言/传文件 · 学生每分钟限 2 条，超额需申请")
+        lbl_cc_rule.setWordWrap(True)
+        lbl_cc_rule.setStyleSheet("font-size: 11px; color: #6E6E73;")
+        cc_lay.addWidget(lbl_cc_rule)
+
+        # Pending student quota approval banner (auto-shown when students request extra sends)
+        self.cc_req_frame = QFrame()
+        self.cc_req_frame.setObjectName("CCReqBox")
+        self.cc_req_frame.setVisible(False)
+        self.cc_req_lay = QVBoxLayout(self.cc_req_frame)
+        self.cc_req_lay.setContentsMargins(8, 7, 8, 7)
+        self.cc_req_lay.setSpacing(5)
+        cc_lay.addWidget(self.cc_req_frame)
+
+        self.cc_scroll = QScrollArea()
+        self.cc_scroll.setWidgetResizable(True)
+        self.cc_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.cc_scroll.setStyleSheet("QScrollArea { background: #FBFBFD; border: 1px solid #E5E5EA; border-radius: 10px; }")
+        self.cc_host = QWidget()
+        self.cc_host.setObjectName("CCHost")
+        self.cc_lay = QVBoxLayout(self.cc_host)
+        self.cc_lay.setContentsMargins(8, 8, 8, 8)
+        self.cc_lay.setSpacing(7)
+        self.cc_lay.addStretch()
+        self.cc_scroll.setWidget(self.cc_host)
+        cc_lay.addWidget(self.cc_scroll, 1)
+
+        cc_inp_row = QHBoxLayout()
+        cc_inp_row.setSpacing(5)
+        self.btn_cc_file = QPushButton("传文件")
+        self.btn_cc_file.setObjectName("CCFileBtn")
+        self.btn_cc_file.setCursor(Qt.PointingHandCursor)
+        self.btn_cc_file.setToolTip("向全班聊天室发送任意文件（支持多选，也可直接拖入聊天区）")
+        self.btn_cc_file.clicked.connect(self._on_teacher_pick_class_files)
+        cc_inp_row.addWidget(self.btn_cc_file)
+
+        self.ed_class_chat = QLineEdit()
+        self.ed_class_chat.setObjectName("CCInput")
+        self.ed_class_chat.setPlaceholderText("全班发言 (Enter 发送)...")
+        self.ed_class_chat.returnPressed.connect(self._send_teacher_class_chat)
+        cc_inp_row.addWidget(self.ed_class_chat, 1)
+
+        self.btn_cc_send = QPushButton("发送")
+        self.btn_cc_send.setObjectName("CCSendBtn")
+        self.btn_cc_send.setCursor(Qt.PointingHandCursor)
+        self.btn_cc_send.clicked.connect(self._send_teacher_class_chat)
+        cc_inp_row.addWidget(self.btn_cc_send)
+        cc_lay.addLayout(cc_inp_row)
+
+        self.sidebar_stack.addWidget(page_cc)
+        right_panel.addWidget(self.sidebar_stack, 1)
+
+        # Load recent 24h class chat history immediately into Teacher sidebar
+        self._load_initial_class_chat()
 
         body.addWidget(sidebar)
         root.addLayout(body, 1)
@@ -1965,18 +2094,66 @@ class TeacherMainWindow(QMainWindow):
             if inv.get("session_id") == sid and float(inv.get("ts", 0.0)) >= cutoff
         ]
 
+    def _class_chat_quota_locked(self, oid: str, now: float | None = None) -> dict:
+        t = time.time() if now is None else float(now)
+        times = [x for x in self._class_chat_send_times.get(oid, []) if (t - x) < CLASS_CHAT_WINDOW_SEC]
+        self._class_chat_send_times[oid] = times
+        used = len(times)
+        base_rem = max(0, CLASS_CHAT_LIMIT_PER_MIN - used)
+        bonus = max(0, int(self._class_chat_bonus.get(oid, 0)))
+        wait_sec = 0
+        if base_rem == 0 and bonus == 0 and times:
+            wait_sec = max(1, int(math.ceil(CLASS_CHAT_WINDOW_SEC - (t - times[0]))))
+        return {
+            "limit": CLASS_CHAT_LIMIT_PER_MIN,
+            "window_sec": int(CLASS_CHAT_WINDOW_SEC),
+            "used_in_window": used,
+            "bonus": bonus,
+            "remaining": base_rem + bonus,
+            "wait_seconds": wait_sec,
+            "pending_apply": oid in self._class_chat_requests,
+        }
+
     def _build_group_state_payload_locked(self, my_oid: str = "") -> dict:
+        ccs = getattr(self, "class_chat_store", None)
+        class_msgs = ccs.get_messages("class_public") if isinstance(ccs, ChatHistoryStore) else []
+        class_quota = (
+            self._class_chat_quota_locked(my_oid)
+            if (my_oid and isinstance(getattr(self, "_class_chat_send_times", None), dict))
+            else {
+                "limit": CLASS_CHAT_LIMIT_PER_MIN,
+                "window_sec": int(CLASS_CHAT_WINDOW_SEC),
+                "used_in_window": 0,
+                "bonus": 0,
+                "remaining": CLASS_CHAT_LIMIT_PER_MIN,
+                "wait_seconds": 0,
+                "pending_apply": False,
+            }
+        )
         st = self.cfg.get("active_grouping") or {}
         active = bool(st.get("active"))
+        online_dir = self._online_student_directory(for_students=True)
         if not active:
-            return {"ok": True, "active": False, "my_oid": my_oid}
+            all_online_idle = [
+                {"oid": oid, "name": disp, "online": True}
+                for oid, (_ip, disp) in online_dir.items()
+                if oid != my_oid
+            ]
+            all_online_idle.sort(key=lambda x: str(x.get("name") or "").lower())
+            return {
+                "ok": True,
+                "active": False,
+                "my_oid": my_oid,
+                "all_online": all_online_idle,
+                "class_chat_messages": class_msgs,
+                "class_chat_quota": class_quota,
+            }
 
         sid = str(st.get("session_id") or "")
         mode = str(st.get("mode") or "teacher_auto")
         gnames = list(st.get("group_names") or [])
         assignments: dict[str, int] = dict(st.get("assignments") or {})
         meta: dict[str, dict] = dict(st.get("student_meta") or {})
-        online_dir = self._online_student_directory(for_students=True)
         self._prune_invites_locked(sid)
 
         if mode == "free_team":
@@ -2102,6 +2279,8 @@ class TeacherMainWindow(QMainWindow):
             "outgoing_invites": out_invites,
             "chat_messages": chat_msgs,
             "dm_threads": dm_threads,
+            "class_chat_messages": class_msgs,
+            "class_chat_quota": class_quota,
         }
 
     def _resolve_req_card_and_oid(self, req: dict) -> tuple[str, str, str, str]:
@@ -2456,10 +2635,34 @@ class TeacherMainWindow(QMainWindow):
             self.sig.group_state_changed.emit(emit_event)
         return res
 
+    def _handle_http_class_chat_apply(self, req: dict) -> dict:
+        """Student applies to Teacher for extra class-chat send quota after hitting the 2/min limit."""
+        my_oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
+        reason = str(req.get("reason") or "").strip()[:120]
+        with self._group_lock:
+            if "student_note" in req:
+                self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
+            stu_name = self._student_visible_name(ip, raw_name, mac=mac)
+            teacher_disp = self._resolve_student_name(ip, raw_name)
+            req_obj = {
+                "req_id": uuid.uuid4().hex[:10],
+                "oid": my_oid,
+                "ip": ip,
+                "name": teacher_disp,
+                "student_name": stu_name,
+                "reason": reason,
+                "ts": time.time(),
+            }
+            self._class_chat_requests[my_oid] = req_obj
+            quota = self._class_chat_quota_locked(my_oid)
+        if hasattr(self, "sig") and hasattr(self.sig, "class_chat_request_received"):
+            self.sig.class_chat_request_received.emit(req_obj)
+        return {"ok": True, "message": "已向老师提交申请，等待老师同意", "quota": quota}
+
     def _handle_http_group_chat(self, req: dict) -> dict:
-        """Relay and persist teammate group chat & 1-on-1 DM messages (with unlimited file attachments)."""
+        """Relay and persist class-wide chat (2/min student rate limit + approval), group chat & 1-on-1 DM."""
         chat_type = str(req.get("chat_type") or "group").strip().lower()
-        if chat_type not in ("group", "dm"):
+        if chat_type not in ("group", "dm", "class"):
             chat_type = "group"
         target_oid = str(req.get("target_oid") or "").strip()
         text = str(req.get("text") or "").strip()
@@ -2481,6 +2684,65 @@ class TeacherMainWindow(QMainWindow):
         my_oid, ip, raw_name, mac = TeacherMainWindow._resolve_req_card_and_oid(self, req)
         ts_val = float(req.get("ts") or time.time())
         msg_id = str(req.get("msg_id") or uuid.uuid4().hex[:12])
+
+        # ---- Class-Wide Public Chat (works anytime, enforces 2/min student limit unless Teacher approved bonus) ----
+        if chat_type == "class":
+            now_t = time.time()
+            with self._group_lock:
+                if "student_note" in req:
+                    self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
+                my_name = self._student_visible_name(ip, raw_name, mac=mac)
+                teacher_disp = self._resolve_student_name(ip, raw_name)
+                times = [x for x in self._class_chat_send_times.get(my_oid, []) if (now_t - x) < CLASS_CHAT_WINDOW_SEC]
+                self._class_chat_send_times[my_oid] = times
+                bonus = max(0, int(self._class_chat_bonus.get(my_oid, 0)))
+                if len(times) < CLASS_CHAT_LIMIT_PER_MIN:
+                    times.append(now_t)
+                elif bonus > 0:
+                    self._class_chat_bonus[my_oid] = bonus - 1
+                else:
+                    quota = self._class_chat_quota_locked(my_oid, now=now_t)
+                    ws = int(quota.get("wait_seconds") or 1)
+                    return {
+                        "ok": False,
+                        "rate_limited": True,
+                        "wait_seconds": ws,
+                        "quota": quota,
+                        "error": f"1 分钟内最多发送 {CLASS_CHAT_LIMIT_PER_MIN} 条消息或文件，请向老师申请继续发送（或等待 {ws} 秒）。",
+                    }
+                entry = self.class_chat_store.append(
+                    "class_public",
+                    my_oid,
+                    text,
+                    ts=ts_val,
+                    sender_name=my_name,
+                    msg_id=msg_id,
+                    attachment=attachment,
+                )
+                quota_after = self._class_chat_quota_locked(my_oid, now=now_t)
+
+            teacher_entry = dict(entry)
+            teacher_entry["teacher_display_name"] = teacher_disp
+            if hasattr(self, "sig") and hasattr(self.sig, "class_chat_received"):
+                self.sig.class_chat_received.emit(teacher_entry)
+
+            cmd_kwargs = {
+                "chat_type": "class",
+                "sender_oid": my_oid,
+                "sender_name": my_name,
+                "text": text,
+                "ts": ts_val,
+                "msg_id": msg_id,
+            }
+            if attachment is not None:
+                cmd_kwargs["attachment"] = attachment
+            self.ctrl_sender.send("GROUP_CHAT_MSG", ["ALL"], repeat=2, **cmd_kwargs)
+            return {
+                "ok": True,
+                "chat_type": "class",
+                "message": entry,
+                "quota": quota_after,
+            }
 
         target_ips: list[str] = []
         gi = -1
@@ -2558,6 +2820,356 @@ class TeacherMainWindow(QMainWindow):
             "target_oid": target_oid,
             "message": entry,
         }
+
+    # ---------- Teacher Sidebar Class Chat UI & Quota Approval ----------
+
+    def _switch_sidebar_tab(self, mode: str):
+        self._sidebar_mode = "class_chat" if mode == "class_chat" else "activity"
+        if self._sidebar_mode == "class_chat":
+            self._cc_unread_count = 0
+            self.sidebar_stack.setCurrentIndex(1)
+            QTimer.singleShot(25, self._scroll_class_chat_bottom)
+        else:
+            self.sidebar_stack.setCurrentIndex(0)
+        self._refresh_sidebar_tab_buttons()
+
+    def _refresh_sidebar_tab_buttons(self):
+        if not hasattr(self, "btn_tab_activity"):
+            return
+        req_cnt = len(self._class_chat_requests)
+        if self._sidebar_mode == "activity":
+            self.btn_tab_activity.setObjectName("SidebarSegBtnActive")
+            if req_cnt > 0:
+                self.btn_tab_class_chat.setText(f"班级聊天 ({req_cnt}申请)")
+                self.btn_tab_class_chat.setObjectName("SidebarSegBtnAlert")
+            elif self._cc_unread_count > 0:
+                self.btn_tab_class_chat.setText(f"班级聊天 ({self._cc_unread_count})")
+                self.btn_tab_class_chat.setObjectName("SidebarSegBtnAlert")
+            else:
+                self.btn_tab_class_chat.setText("班级聊天")
+                self.btn_tab_class_chat.setObjectName("SidebarSegBtn")
+        else:
+            self.btn_tab_activity.setObjectName("SidebarSegBtn")
+            self.btn_tab_class_chat.setText(f"班级聊天 ({req_cnt}申请)" if req_cnt > 0 else "班级聊天")
+            self.btn_tab_class_chat.setObjectName("SidebarSegBtnActive")
+        for b in (self.btn_tab_activity, self.btn_tab_class_chat):
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _load_initial_class_chat(self):
+        for m in self.class_chat_store.get_messages("class_public"):
+            self._append_teacher_class_chat_bubble(m, auto_scroll=False)
+        QTimer.singleShot(40, self._scroll_class_chat_bottom)
+
+    def _scroll_class_chat_bottom(self):
+        if hasattr(self, "cc_scroll"):
+            sb = self.cc_scroll.verticalScrollBar()
+            sb.setValue(sb.maximum())
+
+    def _on_class_chat_received(self, entry: dict):
+        self._append_teacher_class_chat_bubble(entry, auto_scroll=True)
+        if self._sidebar_mode != "class_chat":
+            self._cc_unread_count += 1
+            self._refresh_sidebar_tab_buttons()
+
+    def _on_class_chat_request_received(self, req_obj: dict):
+        nm = str(req_obj.get("name") or req_obj.get("student_name") or "学生")
+        self._log(f"[班级聊天申请] {nm} 已超过每分钟 2 条限制，申请继续发言/传文件（请切至「班级聊天」审批）")
+        self._rebuild_class_chat_requests_ui()
+        self._refresh_sidebar_tab_buttons()
+
+    def _rebuild_class_chat_requests_ui(self):
+        if not hasattr(self, "cc_req_lay"):
+            return
+        while self.cc_req_lay.count() > 0:
+            item = self.cc_req_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        reqs = list(self._class_chat_requests.values())
+        if not reqs:
+            self.cc_req_frame.setVisible(False)
+            return
+        self.cc_req_frame.setVisible(True)
+        hdr = QLabel(f"学生超额发言申请（{len(reqs)}）")
+        hdr.setStyleSheet("font-size: 11px; font-weight: 700; color: #0066D6; background: transparent;")
+        self.cc_req_lay.addWidget(hdr)
+        for r in reqs:
+            oid = str(r.get("oid") or "")
+            nm = str(r.get("name") or r.get("student_name") or oid)
+            row_f = QFrame()
+            row_f.setObjectName("CCReqRow")
+            rl = QHBoxLayout(row_f)
+            rl.setContentsMargins(7, 5, 6, 5)
+            rl.setSpacing(5)
+            lbl = QLabel(f"{nm} 申请放行")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #1D1D1F; background: transparent;")
+            rl.addWidget(lbl, 1)
+            b_ok = QPushButton(f"同意(+{CLASS_CHAT_APPROVE_BONUS}次)")
+            b_ok.setObjectName("CCApproveBtn")
+            b_ok.setCursor(Qt.PointingHandCursor)
+            b_ok.clicked.connect(lambda _=False, x=oid: self._respond_class_chat_request(x, True))
+            rl.addWidget(b_ok)
+            b_no = QPushButton("拒绝")
+            b_no.setObjectName("CCDeclineBtn")
+            b_no.setCursor(Qt.PointingHandCursor)
+            b_no.clicked.connect(lambda _=False, x=oid: self._respond_class_chat_request(x, False))
+            rl.addWidget(b_no)
+            self.cc_req_lay.addWidget(row_f)
+
+    def _respond_class_chat_request(self, oid: str, approve: bool, grant_count: int = CLASS_CHAT_APPROVE_BONUS):
+        with self._group_lock:
+            req_obj = self._class_chat_requests.pop(oid, None)
+            if approve:
+                self._class_chat_bonus[oid] = int(self._class_chat_bonus.get(oid, 0)) + int(grant_count)
+            quota = self._class_chat_quota_locked(oid)
+            online_dir = self._online_student_directory()
+            target_ip = online_dir[oid][0] if oid in online_dir else str((req_obj or {}).get("ip") or "")
+            nm = str((req_obj or {}).get("name") or oid)
+        if target_ip:
+            self.ctrl_sender.send(
+                "CLASS_CHAT_QUOTA",
+                [target_ip],
+                repeat=2,
+                approved=bool(approve),
+                added=int(grant_count) if approve else 0,
+                quota=quota,
+            )
+        self._log(
+            f"[班级聊天审批] 已同意 {nm} 的发言申请（额外 +{grant_count} 次）"
+            if approve else
+            f"[班级聊天审批] 已拒绝 {nm} 的额外发言申请"
+        )
+        self._rebuild_class_chat_requests_ui()
+        self._refresh_sidebar_tab_buttons()
+
+    def _send_teacher_class_chat(self):
+        txt = self.ed_class_chat.text().strip()
+        if not txt:
+            return
+        if len(txt) > 1000:
+            txt = txt[:1000]
+        self.ed_class_chat.clear()
+        ts_val = time.time()
+        msg_id = f"tc_{int(ts_val * 1000)}_{uuid.uuid4().hex[:6]}"
+        entry = self.class_chat_store.append(
+            "class_public",
+            "TEACHER",
+            txt,
+            ts=ts_val,
+            sender_name="老师",
+            msg_id=msg_id,
+        )
+        self._append_teacher_class_chat_bubble(entry, auto_scroll=True)
+        self.ctrl_sender.send(
+            "GROUP_CHAT_MSG",
+            ["ALL"],
+            repeat=2,
+            chat_type="class",
+            sender_oid="TEACHER",
+            sender_name="老师",
+            text=txt,
+            ts=ts_val,
+            msg_id=msg_id,
+        )
+
+    def _on_teacher_pick_class_files(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "选择发送到班级聊天室的文件（不限类型与大小）")
+        if files:
+            self._send_teacher_class_files(files)
+
+    def _send_teacher_class_files(self, files: list[str]):
+        valid = [Path(p) for p in files if p and os.path.isfile(p)]
+        if not valid:
+            return
+        self.btn_cc_file.setEnabled(False)
+        self.btn_cc_file.setText("发送中...")
+
+        def _worker():
+            sent_entries: list[dict] = []
+            try:
+                for fpath in valid:
+                    meta = self.http_srv.register_local_chat_file(fpath)
+                    att = {
+                        "file_id": meta["file_id"],
+                        "filename": meta["filename"],
+                        "size": int(meta["size"]),
+                        "url": meta["url"],
+                    }
+                    ts_val = time.time()
+                    msg_id = f"tca_{int(ts_val * 1000)}_{uuid.uuid4().hex[:6]}"
+                    entry = self.class_chat_store.append(
+                        "class_public",
+                        "TEACHER",
+                        "",
+                        ts=ts_val,
+                        sender_name="老师",
+                        msg_id=msg_id,
+                        attachment=att,
+                    )
+                    self.ctrl_sender.send(
+                        "GROUP_CHAT_MSG",
+                        ["ALL"],
+                        repeat=2,
+                        chat_type="class",
+                        sender_oid="TEACHER",
+                        sender_name="老师",
+                        text="",
+                        attachment=att,
+                        ts=ts_val,
+                        msg_id=msg_id,
+                    )
+                    sent_entries.append(entry)
+            except Exception as e:
+                QTimer.singleShot(0, lambda err=str(e): QMessageBox.warning(self, "发送文件失败", err))
+            finally:
+                def _finish():
+                    self.btn_cc_file.setEnabled(True)
+                    self.btn_cc_file.setText("传文件")
+                    for ent in sent_entries:
+                        self._append_teacher_class_chat_bubble(ent, auto_scroll=True)
+                QTimer.singleShot(0, _finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_teacher_chat_file(self, file_id: str, reveal: bool = False):
+        p = self.http_srv.get_chat_file_path(file_id)
+        if p is None or not p.exists():
+            QMessageBox.information(self, "文件不可用", "该聊天附件已过期或被清理。")
+            return
+        if reveal and IS_WIN:
+            try:
+                subprocess.Popen(["explorer", f"/select,{str(p)}"], creationflags=SUBPROCESS_FLAGS)
+                return
+            except Exception:
+                pass
+        open_path_in_os(p)
+
+    def _append_teacher_class_chat_bubble(self, entry: dict, auto_scroll: bool = True):
+        if not hasattr(self, "cc_lay"):
+            return
+        mid = str(entry.get("msg_id") or entry.get("id") or "")
+        if mid and mid in self._cc_seen_ids:
+            return
+        if mid:
+            self._cc_seen_ids.add(mid)
+
+        sender = str(entry.get("sender") or entry.get("sender_oid") or "")
+        is_teacher = (sender == "TEACHER")
+        disp_name = "我（老师）" if is_teacher else str(entry.get("teacher_display_name") or entry.get("sender_name") or sender or "学生")
+        ts_val = float(entry.get("ts") or time.time())
+        t_str = datetime.fromtimestamp(ts_val).strftime("%H:%M")
+
+        row_w = QWidget()
+        row_w.setObjectName("CCRow")
+        rlay = QHBoxLayout(row_w)
+        rlay.setContentsMargins(0, 0, 0, 0)
+
+        bubble = QFrame()
+        bubble.setObjectName("CCBubbleMe" if is_teacher else "CCBubbleStu")
+        blay = QVBoxLayout(bubble)
+        blay.setContentsMargins(9, 6, 9, 6)
+        blay.setSpacing(4)
+
+        meta_lbl = QLabel(f"{disp_name} · {t_str}")
+        meta_lbl.setStyleSheet(
+            "font-size: 10px; color: rgba(255,255,255,0.70); background: transparent; border: none;"
+            if is_teacher else
+            "font-size: 10px; color: #71717A; background: transparent; border: none;"
+        )
+        blay.addWidget(meta_lbl)
+
+        txt = str(entry.get("text") or "").strip()
+        if txt:
+            txt_lbl = QLabel(txt)
+            txt_lbl.setWordWrap(True)
+            txt_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            txt_lbl.setStyleSheet(
+                "font-size: 12px; color: #FFFFFF; background: transparent; border: none;"
+                if is_teacher else
+                "font-size: 12px; color: #18181B; background: transparent; border: none;"
+            )
+            blay.addWidget(txt_lbl)
+
+        att = entry.get("attachment")
+        if isinstance(att, dict) and att.get("file_id"):
+            fid = str(att.get("file_id") or "")
+            fname = str(att.get("filename") or "附件文件")
+            fsize = int(att.get("size") or 0)
+            att_f = QFrame()
+            att_f.setObjectName("CCAttachMe" if is_teacher else "CCAttachStu")
+            al = QVBoxLayout(att_f)
+            al.setContentsMargins(7, 6, 7, 6)
+            al.setSpacing(4)
+
+            # Inline thumbnail preview in Teacher sidebar if image file exists locally!
+            local_p = self.http_srv.get_chat_file_path(fid)
+            if local_p is not None and local_p.suffix.lower() in CLASS_CHAT_IMAGE_EXTS:
+                pm = QPixmap(str(local_p))
+                if not pm.isNull():
+                    img_lbl = QLabel()
+                    img_lbl.setPixmap(pm.scaled(210, 120, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                    img_lbl.setStyleSheet("background: transparent; border: none;")
+                    al.addWidget(img_lbl)
+
+            fn_lbl = QLabel(fname)
+            fn_lbl.setWordWrap(True)
+            fn_lbl.setStyleSheet(
+                "font-size: 11px; font-weight: 700; color: #FFFFFF; background: transparent; border: none;"
+                if is_teacher else
+                "font-size: 11px; font-weight: 700; color: #18181B; background: transparent; border: none;"
+            )
+            al.addWidget(fn_lbl)
+
+            sz_row = QHBoxLayout()
+            sz_row.setSpacing(5)
+            sz_lbl = QLabel(format_bytes(fsize))
+            sz_lbl.setStyleSheet(
+                "font-size: 10px; color: rgba(255,255,255,0.75); background: transparent; border: none;"
+                if is_teacher else
+                "font-size: 10px; color: #71717A; background: transparent; border: none;"
+            )
+            sz_row.addWidget(sz_lbl, 1)
+
+            b_open = QPushButton("打开")
+            b_open.setFixedHeight(22)
+            b_open.setCursor(Qt.PointingHandCursor)
+            b_open.setStyleSheet(
+                "QPushButton { background: #FFFFFF; color: #18181B; border: none; border-radius: 5px; padding: 2px 8px; font-size: 10px; font-weight: 700; }"
+                if is_teacher else
+                "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 5px; padding: 2px 8px; font-size: 10px; font-weight: 700; }"
+            )
+            b_open.clicked.connect(lambda _=False, x=fid: self._open_teacher_chat_file(x, reveal=False))
+            sz_row.addWidget(b_open)
+
+            b_dir = QPushButton("目录")
+            b_dir.setFixedHeight(22)
+            b_dir.setCursor(Qt.PointingHandCursor)
+            b_dir.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.20); color: #FFFFFF; border: none; border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 600; }"
+                if is_teacher else
+                "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #D4D4D8; border-radius: 5px; padding: 2px 7px; font-size: 10px; font-weight: 600; }"
+            )
+            b_dir.clicked.connect(lambda _=False, x=fid: self._open_teacher_chat_file(x, reveal=True))
+            sz_row.addWidget(b_dir)
+            al.addLayout(sz_row)
+            blay.addWidget(att_f)
+
+        bubble.setMaximumWidth(256)
+        if is_teacher:
+            rlay.addStretch()
+            rlay.addWidget(bubble)
+        else:
+            rlay.addWidget(bubble)
+            rlay.addStretch()
+
+        idx = max(0, self.cc_lay.count() - 1)
+        self.cc_lay.insertWidget(idx, row_w)
+        if auto_scroll:
+            QTimer.singleShot(25, self._scroll_class_chat_bottom)
 
     def _on_group_state_changed(self, evt: dict):
         self._refresh_group_ui()
