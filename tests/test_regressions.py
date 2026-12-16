@@ -1,4 +1,4 @@
-"""Automated regression test suite for ClassCast Pro v7.5.1 fixes."""
+"""Automated regression test suite for ClassCast Pro v7.6 features & fixes."""
 from __future__ import annotations
 
 import collections
@@ -146,6 +146,10 @@ def test_5_crash_cleanup_and_student_unlock():
     dummy._last_cast_stat = {"fps": "60"}
     dummy._auto_started_rec = True
     dummy._rec_start_mono = time.monotonic() - 30.0
+    dummy._rec_paused = False
+    dummy._rec_paused_accum = 0.0
+    dummy._rec_paused_parts = []
+    dummy._rec_paused_bytes = 0
     dummy._rec_seg_index = 1
     dummy.cfg = {"keep_record_on_cast_stop": False, "record_min_seconds": 15}
     dummy.recorder = MagicMock()
@@ -153,13 +157,15 @@ def test_5_crash_cleanup_and_student_unlock():
     dummy.recorder.current_record_path = Path("test.mp4")
     dummy.http_srv = MagicMock()
     dummy.ctrl_sender = MagicMock()
+    dummy._get_rec_elapsed_seconds.side_effect = lambda: ta.TeacherMainWindow._get_rec_elapsed_seconds(dummy)
+    dummy._get_rec_elapsed_str.side_effect = lambda: ta.TeacherMainWindow._get_rec_elapsed_str(dummy)
     dummy._stop_recording_with_min_check.side_effect = lambda msg="": ta.TeacherMainWindow._stop_recording_with_min_check(dummy, msg)
     ta.TeacherMainWindow._on_media_stopped(dummy, "exit=1: GPU lost")
     dummy.http_srv.close_all_ts_clients.assert_called_once()
     dummy.http_srv.close_all_wifi_ts_clients.assert_called_once()
     dummy.http_srv.close_all_pcm_clients.assert_called_once()
     dummy.ctrl_sender.send.assert_called_once_with("STOP_CAST", ["ALL"], repeat=3)
-    dummy.recorder.stop.assert_called_once_with(discard=False)
+    dummy.recorder.stop.assert_called_once_with(discard=False, finalize=True)
 
     # A1b. Short recording (<= 15s) MUST pass discard=True and delete the file on disk!
     with tempfile.TemporaryDirectory(prefix="cc_short_rec_") as tmp:
@@ -181,6 +187,7 @@ def test_5_crash_cleanup_and_student_unlock():
     dummy2._active_cast_targets = ["ALL"]
     dummy2._active_rec_mon_idx = 0
     dummy2._auto_started_rec = True
+    dummy2._rec_paused = False
     dummy2.cfg = {"keep_record_on_cast_stop": True}
     dummy2.media = MagicMock()
     dummy2.media.is_casting = True
@@ -282,6 +289,99 @@ def test_8_installer_lookup_and_labels_and_macos_script():
     print("[PASS 8] Installer lookup, 30FPS label, submit popup clickability, smooth remote view & timer verified")
 
 
+def test_9_record_pause_resume_and_concat():
+    ff = me.find_ffmpeg()
+    with tempfile.TemporaryDirectory(prefix="cc_pause_test_") as tmp:
+        out_dir = Path(tmp)
+        eng = me.MediaEngine()
+        cfg = proto.load_config()
+        cfg["record_audio_mode"] = "none"
+        cfg["record_quality"] = "1080p_std"
+        cfg["record_fps"] = 30
+        cfg["record_max_mb"] = 0
+
+        # Segment 1 (record 1.6s -> pause)
+        p1 = eng.start(cfg, cast=False, record=True, record_dir=out_dir)
+        assert p1 is not None
+        time.sleep(1.6)
+        eng.stop(discard=False, finalize=False)
+        assert p1.exists() and p1.stat().st_size > 5_000
+
+        # Pause gap (1.0s dead air not recorded)
+        time.sleep(1.0)
+
+        # Segment 2 (resume 1.6s -> stop & lossless merge)
+        p2 = eng.start(cfg, cast=False, record=True, record_dir=out_dir)
+        assert p2 is not None and p2 != p1
+        time.sleep(1.6)
+        eng.stop(discard=False, finalize=False)
+        assert p2.exists() and p2.stat().st_size > 5_000
+
+        merged_ok = me.concat_mp4_segments([p1, p2], p1)
+        assert merged_ok, "concat_mp4_segments returned False!"
+        assert p1.exists() and not p2.exists(), "Second part should be cleaned up after lossless concat!"
+        _strict_decode_mp4(ff, p1)
+    print("[PASS 9] Recording Pause/Resume lossless concat produced 1 clean strict-decoded MP4")
+
+
+def test_10_distribute_dialog_drag_and_drop():
+    with tempfile.TemporaryDirectory(prefix="cc_dnd_test_") as tmp:
+        root = Path(tmp)
+        f1 = root / "课件.pdf"
+        f1.write_bytes(b"pdf-content")
+        sub = root / "素材文件夹"
+        sub.mkdir()
+        (sub / "a.txt").write_text("a", encoding="utf-8")
+        (sub / "b.txt").write_text("b", encoding="utf-8")
+
+        dlg = dialogs.DistributeSelectDialog("全班学生")
+        assert dlg.acceptDrops() is True and dlg.lst.acceptDrops() is True
+        added = dlg.add_dropped_paths([str(f1), str(sub)])
+        assert added == 2, f"Expected 2 added items, got {added}"
+        assert len(dlg.sources) == 2
+        assert dlg.lst.count() == 2
+        # Duplicate drop must be ignored cleanly
+        added_dup = dlg.add_dropped_paths([str(f1), str(sub)])
+        assert added_dup == 0 and len(dlg.sources) == 2
+        dlg.close()
+    print("[PASS 10] DistributeSelectDialog drag-and-drop files + folders + deduplication verified")
+
+
+def test_11_live_edge_idr_backlog_snap_and_catchup():
+    srv = http_server.TeacherHttpServer(port=0, channel=1, teacher_ip="127.0.0.1")
+    cli = http_server._TsClient()
+    # Simulate stale backlog of 16 chunks accumulated on a drifting student connection
+    for i in range(16):
+        cli.q.put_nowait(b"\x47" + bytes([i]) * 187)
+    srv._ts_clients.add(cli)
+    # Build a valid spec-compliant MPEG-TS PAT (PID 0x0000) + Video IDR (PID 0x0100, AFC=3, RAI=0x40) chunk
+    pat_pkt = bytes([0x47, 0x40, 0x00, 0x10]) + b"\x00" * 184
+    idr_pkt = bytes([0x47, 0x41, 0x00, 0x30, 0x01, 0x40]) + b"\x11" * 182
+    srv.push_ts_chunk(pat_pkt + idr_pkt)
+    # Backlog MUST have been snapped right down to the fresh PAT/PMT/IDR live edge (<= 2 chunks)!
+    assert cli.q.qsize() <= 2, f"Expected live-edge snap to <=2 chunks, still queued: {cli.q.qsize()}"
+
+    # Verify Student live_catchup.lua checks both duration AND fw-bytes + reconnects on persistent lag
+    sa_txt = (APP_DIR / "student" / "student_app.py").read_text(encoding="utf-8")
+    assert "fw-bytes" in sa_txt and "demuxer-max-bytes=256KiB" in sa_txt and "loadfile" in sa_txt
+    print("[PASS 11] Zero-drift IDR live-edge backlog snapper + mpv fw-bytes catch-up verified")
+
+
+def test_12_semantic_version_and_universal_updater():
+    assert proto.parse_version_tuple("v10.0") > proto.parse_version_tuple("v7.6")
+    assert proto.parse_version_tuple("v7.6") > proto.parse_version_tuple("v7.5.2")
+    assert proto.parse_version_tuple("v7.5.2") > proto.parse_version_tuple("v7.1")
+    assert proto.parse_version_tuple("v7.1") > proto.parse_version_tuple("v6.9")
+    assert proto.parse_version_tuple("") == (0,)
+
+    cmd = ta.TeacherMainWindow._build_legacy_update_cmd("http://192.168.0.10:12345/files/abc/StudentSetup.exe", "t1")
+    assert "--noproxy *" in cmd, f"Missing --noproxy *: {cmd}"
+    assert "$wc.Proxy=$null" in cmd, f"Missing PowerShell proxy bypass: {cmd}"
+    assert "cc_upd_t1.exe" in cmd and "--silent" in cmd
+    assert "set U=" not in cmd, "Must not use delayed-expansion %U% inside single-line cmd.exe!"
+    print("[PASS 12] Semantic version comparison + proxy-proof universal old-version updater verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -292,7 +392,11 @@ def main():
     test_6_4k_to_1080p_scaling()
     test_7_poll_freeze_after_stop()
     test_8_installer_lookup_and_labels_and_macos_script()
-    print("\n=== ALL 8 REGRESSION TESTS PASSED (10/10 FIXES VERIFIED) ===")
+    test_9_record_pause_resume_and_concat()
+    test_10_distribute_dialog_drag_and_drop()
+    test_11_live_edge_idr_backlog_snap_and_catchup()
+    test_12_semantic_version_and_universal_updater()
+    print("\n=== ALL 12 REGRESSION TESTS PASSED (v7.6 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

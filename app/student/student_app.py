@@ -5,6 +5,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -2533,7 +2534,7 @@ class StudentAgent:
             "cache-pause=no\n"
             "stream-buffer-size=16KiB\n"
             "demuxer-lavf-o=probesize=16384,analyzeduration=0,fflags=+nobuffer+discardcorrupt,flags=+low_delay,max_delay=0\n"
-            "demuxer-max-bytes=1MiB\n"
+            "demuxer-max-bytes=256KiB\n"
             "demuxer-max-back-bytes=0\n"
             "demuxer-readahead-secs=0\n"
             "audio-buffer=0.02\n"
@@ -2547,33 +2548,43 @@ class StudentAgent:
             + "osd-level=1\n"
             + "keep-open=no\n"
         )
-        # Live-edge catch-up Lua script: even with audio clock active, prevents lag from ever drifting >100ms!
+        # Anti-drift live-edge catch-up Lua script: works on non-seekable HTTP-TS streams by monitoring
+        # BOTH demuxer-cache-duration AND demuxer-cache-state.fw-bytes, preventing 59.94Hz vs 60Hz clock drift!
         catchup_lua = (
             "local last_speed = 1.0\n"
-            "mp.add_periodic_timer(0.12, function()\n"
-            "    local dur = mp.get_property_number('demuxer-cache-duration')\n"
-            "    if not dur then return end\n"
-            "    if dur > 0.45 then\n"
-            "        mp.commandv('seek', dur - 0.03, 'relative', 'exact')\n"
-            "        if last_speed ~= 1.0 then\n"
-            "            mp.set_property_number('speed', 1.0)\n"
-            "            last_speed = 1.0\n"
+            "local high_ticks = 0\n"
+            "local function set_spd(s)\n"
+            "    if last_speed ~= s then\n"
+            "        mp.set_property_number('speed', s)\n"
+            "        last_speed = s\n"
+            "    end\n"
+            "end\n"
+            "mp.add_periodic_timer(0.15, function()\n"
+            "    local dur = mp.get_property_number('demuxer-cache-duration') or 0\n"
+            "    local st = mp.get_property_native('demuxer-cache-state')\n"
+            "    local fw = (st and st['fw-bytes']) or 0\n"
+            "    -- Severe lag (>0.9s or >350KB backed up for >1.2s): instant live-edge reconnect!\n"
+            "    if dur > 0.90 or fw > 360000 then\n"
+            "        high_ticks = high_ticks + 1\n"
+            "        if high_ticks >= 8 then\n"
+            "            high_ticks = 0\n"
+            "            set_spd(1.0)\n"
+            "            local path = mp.get_property('path')\n"
+            "            if path and path ~= '' then\n"
+            "                mp.commandv('loadfile', path, 'replace')\n"
+            "            end\n"
+            "            return\n"
             "        end\n"
-            "    elseif dur > 0.18 then\n"
-            "        if last_speed ~= 1.20 then\n"
-            "            mp.set_property_number('speed', 1.20)\n"
-            "            last_speed = 1.20\n"
-            "        end\n"
-            "    elseif dur > 0.08 then\n"
-            "        if last_speed ~= 1.08 then\n"
-            "            mp.set_property_number('speed', 1.08)\n"
-            "            last_speed = 1.08\n"
-            "        end\n"
+            "        set_spd(1.35)\n"
+            "    elseif dur > 0.20 or fw > 130000 then\n"
+            "        high_ticks = 0\n"
+            "        set_spd(1.20)\n"
+            "    elseif dur > 0.08 or fw > 55000 then\n"
+            "        high_ticks = 0\n"
+            "        set_spd(1.06)\n"
             "    else\n"
-            "        if last_speed ~= 1.0 then\n"
-            "            mp.set_property_number('speed', 1.0)\n"
-            "            last_speed = 1.0\n"
-            "        end\n"
+            "        high_ticks = 0\n"
+            "        set_spd(1.0)\n"
             "    end\n"
             "end)\n"
         )
@@ -2857,7 +2868,7 @@ class StudentAgent:
             args += [
                 "--network-timeout=15",
                 "--stream-buffer-size=16KiB",
-                "--demuxer-max-bytes=1MiB",
+                "--demuxer-max-bytes=256KiB",
                 "--demuxer-lavf-o=probesize=32768,analyzeduration=20000,fflags=+nobuffer+discardcorrupt,flags=+low_delay",
             ]
             if self._mpv_safe_mode:
@@ -3431,13 +3442,32 @@ class StudentAgent:
                 return
             self.bridge.notify.emit("正在更新学生端", f"正在下载最新版本 {ver or ''}，完成后将自动重启...")
             tmp_dir = Path(os.environ.get("TEMP", str(Path.home())))
-            setup_exe = tmp_dir / "ClassCastStudentSetup_update.exe"
-            with urllib.request.urlopen(url, timeout=180) as resp, open(setup_exe, "wb") as fp:
-                while True:
-                    chunk = resp.read(1048576)
-                    if not chunk:
+            # Clean up older downloaded setup files if unlocked, and always use a unique filename
+            # so Windows PermissionError / AV lock on a previous file NEVER blocks an update!
+            for old in tmp_dir.glob("ClassCastStudentSetup_update*.exe"):
+                try:
+                    old.unlink()
+                except Exception:
+                    pass
+            safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "", ver or "latest")
+            setup_exe = tmp_dir / f"ClassCastStudentSetup_update_{safe_ver}_{int(time.time())}.exe"
+            last_err: Exception | None = None
+            for _attempt in range(2):
+                try:
+                    with urllib.request.urlopen(url, timeout=180) as resp, open(setup_exe, "wb") as fp:
+                        while True:
+                            chunk = resp.read(1048576)
+                            if not chunk:
+                                break
+                            fp.write(chunk)
+                    if setup_exe.exists() and setup_exe.stat().st_size > 1_000_000:
+                        last_err = None
                         break
-                    fp.write(chunk)
+                except Exception as e:
+                    last_err = e
+                    time.sleep(1.0)
+            if last_err is not None:
+                raise last_err
             if setup_exe.exists() and setup_exe.stat().st_size > 1_000_000:
                 cf = SUBPROCESS_FLAGS
                 subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)

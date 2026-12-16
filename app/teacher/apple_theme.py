@@ -56,6 +56,11 @@ QLabel#RecTimerPill {
     font-size: 12px;
     font-weight: 700;
 }
+QLabel#RecTimerPill[paused="true"] {
+    background-color: #FFF7E6;
+    color: #B25E00;
+    border: 1px solid #FFDCA8;
+}
 QLabel#SectionTitle {
     color: #1D1D1F;
     font-size: 14px;

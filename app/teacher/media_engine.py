@@ -883,6 +883,91 @@ def finalize_mp4_metadata(mp4_path: Path) -> bool:
             _FINALIZING_PATHS.discard(key)
 
 
+def concat_mp4_segments(parts: list[Path], out_path: Optional[Path] = None) -> bool:
+    """Losslessly (-c copy +faststart) merge multiple paused/resumed recording segments into ONE clean MP4."""
+    valid = [p for p in parts if p and p.exists() and p.stat().st_size >= 1024]
+    if not valid:
+        return False
+    target = out_path or valid[0]
+    if len(valid) == 1:
+        ok = finalize_mp4_metadata(valid[0])
+        if valid[0] != target:
+            try:
+                os.replace(valid[0], target)
+            except Exception:
+                pass
+        return ok
+
+    keys = {str(p.resolve()).lower() for p in valid}
+    keys.add(str(target.resolve()).lower())
+    # Coordinate with finalize_mp4_metadata so concurrent rotation finalizers never race on the same MP4
+    deadline = time.monotonic() + 8.0
+    while True:
+        with _FINALIZE_LOCK:
+            if not (keys & _FINALIZING_PATHS):
+                _FINALIZING_PATHS.update(keys)
+                break
+        if time.monotonic() >= deadline:
+            with _FINALIZE_LOCK:
+                _FINALIZING_PATHS.update(keys)
+            break
+        time.sleep(0.15)
+
+    list_file = target.with_name(target.stem + ".__concat_list__.txt")
+    tmp_out = target.with_name(target.stem + ".__concat__.mp4")
+    try:
+        # Ensure each part is readable cleanly before concat
+        lines = []
+        for p in valid:
+            safe_p = str(p.resolve()).replace("\\", "/").replace("'", "'\\''")
+            lines.append(f"file '{safe_p}'")
+        list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ffmpeg = find_ffmpeg()
+        cf = SUBPROCESS_FLAGS
+        cmd = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0",
+            "-i", str(list_file),
+            "-c", "copy",
+            "-movflags", "+faststart",
+            str(tmp_out),
+        ]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, creationflags=cf)
+        if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size >= 1024:
+            for _ in range(6):
+                try:
+                    os.replace(tmp_out, target)
+                    break
+                except PermissionError:
+                    time.sleep(0.25)
+            # Clean up extra part files now that they are merged into target
+            for p in valid:
+                if p.resolve() != target.resolve():
+                    for _ in range(5):
+                        try:
+                            if p.exists():
+                                p.unlink()
+                            break
+                        except PermissionError:
+                            time.sleep(0.2)
+                        except Exception:
+                            break
+            return True
+        return False
+    except Exception:
+        return False
+    finally:
+        for f in (list_file, tmp_out):
+            try:
+                if f.exists():
+                    f.unlink()
+            except Exception:
+                pass
+        with _FINALIZE_LOCK:
+            _FINALIZING_PATHS.difference_update(keys)
+
+
 def _make_pipe_path(prefix: str) -> str:
     tag = f"{prefix}_{os.getpid()}_{int(time.time()*1000)%100000}"
     if IS_WIN:
@@ -1584,7 +1669,10 @@ class MediaEngine:
                         return
                     # Immediately start the next recording segment seamlessly, while finalizing Part N's MP4 duration in background!
                     threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()
-                    new_path = self.start(cfg_copy, cast=False, record=True, record_dir=record_dir)
+                    next_cfg = dict(cfg_copy)
+                    if "_orig_record_max_mb" in next_cfg:
+                        next_cfg["record_max_mb"] = next_cfg["_orig_record_max_mb"]
+                    new_path = self.start(next_cfg, cast=False, record=True, record_dir=record_dir)
                     if new_path is not None and self.on_record_rotated:
                         self.on_record_rotated(rec_path, new_path, final_sz)
                 finally:
@@ -1818,7 +1906,7 @@ class MediaEngine:
                         detail = f"exit={code}" if not last_err else f"exit={code}: {last_err[:120]}"
                     self.on_stopped(detail)
 
-    def stop(self, discard: bool = False) -> None:
+    def stop(self, discard: bool = False, finalize: bool = True) -> None:
         self._user_stopping = True
         feeders = self._audio_feeders
         self._audio_feeders = []
@@ -1866,5 +1954,5 @@ class MediaEngine:
                         except Exception:
                             break
                 threading.Thread(target=_del_short, args=(rec_path,), daemon=True).start()
-            else:
+            elif finalize:
                 threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()

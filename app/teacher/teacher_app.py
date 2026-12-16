@@ -50,6 +50,7 @@ from common.protocol import (
     detect_lan_ip,
     load_config,
     normalize_mac,
+    parse_version_tuple,
     resolve_mac_via_arp,
     save_config,
     send_wol_magic_packet,
@@ -71,6 +72,7 @@ from teacher.http_server import TeacherHttpServer
 from teacher.media_engine import (
     MediaEngine,
     RECORD_QUALITY_PRESETS,
+    concat_mp4_segments,
     get_default_record_dir,
 )
 from teacher.remote_viewer import RemoteControlDialog
@@ -361,8 +363,14 @@ class TeacherMainWindow(QMainWindow):
         self._last_rec_stat: dict = {}
         self._auto_started_rec: bool = False
         self._rec_start_mono: float | None = None
+        self._rec_paused: bool = False
+        self._rec_paused_accum: float = 0.0
+        self._rec_paused_parts: list[Path] = []
+        self._rec_paused_bytes: int = 0
+        self._active_rec_cfg: dict | None = None
         self._rec_seg_index: int = 1
         self._active_rec_mon_idx: int = 0
+        self._pending_updates: dict[str, dict] = {}
 
         self.cards: dict[str, StudentCard] = {}
         self.selected_ips: set[str] = set()
@@ -475,10 +483,16 @@ class TeacherMainWindow(QMainWindow):
         self.rec_btn.clicked.connect(self._toggle_record)
         bar1.addWidget(self.rec_btn)
 
+        self.rec_pause_btn = QPushButton("暂停录屏")
+        self.rec_pause_btn.setVisible(False)
+        self.rec_pause_btn.setToolTip("暂停/继续当前录屏，停止时自动无损合并为一个完整 MP4 文件")
+        self.rec_pause_btn.clicked.connect(self._toggle_record_pause)
+        bar1.addWidget(self.rec_pause_btn)
+
         self.lbl_rec_badge = QLabel("")
         self.lbl_rec_badge.setObjectName("RecTimerPill")
         self.lbl_rec_badge.setVisible(False)
-        self.lbl_rec_badge.setToolTip("当前录屏累计时长与分段体积（跨 700MB 自动分段连续计时）")
+        self.lbl_rec_badge.setToolTip("当前录屏累计时长与分段体积（支持暂停/继续与 700MB 自动分段连续计时）")
         bar1.addWidget(self.lbl_rec_badge)
 
         bar1.addWidget(self._make_divider())
@@ -863,42 +877,137 @@ class TeacherMainWindow(QMainWindow):
         self._active_rec_mon_idx = int(rec_cfg["monitor_index"])
         return rec_cfg
 
+    def _get_rec_elapsed_seconds(self) -> float:
+        total = float(self._rec_paused_accum)
+        if self._rec_start_mono is not None and not self._rec_paused:
+            total += max(0.0, time.monotonic() - self._rec_start_mono)
+        return total
+
     def _get_rec_elapsed_str(self) -> str:
-        if self._rec_start_mono is not None:
-            return self._fmt_duration(time.monotonic() - self._rec_start_mono)
+        if self._rec_start_mono is not None or self._rec_paused or self._rec_paused_accum > 0:
+            return self._fmt_duration(self._get_rec_elapsed_seconds())
         rs = self._last_rec_stat
         return rs["time"] if rs and rs.get("time") else "00:00:00"
 
     def _refresh_recording_ui(self):
-        if self.recorder.is_recording:
+        rec_active = self.recorder.is_recording or self._rec_paused
+        if rec_active:
             dur_str = self._get_rec_elapsed_str()
-            cur_mb = self.recorder.current_record_bytes / (1024 * 1024)
-            lim_mb = self.recorder.current_record_max_mb
+            cur_bytes = self._rec_paused_bytes + (self.recorder.current_record_bytes if self.recorder.is_recording else 0)
+            cur_mb = cur_bytes / (1024 * 1024)
+            lim_mb = max(0, int(self.cfg.get("record_max_mb", 700)))
             seg_txt = f" · 第{self._rec_seg_index}段" if self._rec_seg_index > 1 else ""
             sz_txt = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
             self.rec_btn.setText(f"停止录屏 {dur_str}")
-            self.lbl_rec_badge.setText(f"REC {dur_str}{seg_txt}{sz_txt}")
+            self.rec_pause_btn.setVisible(True)
+            self.rec_pause_btn.setText("继续录屏" if self._rec_paused else "暂停录屏")
+            want_paused = "true" if self._rec_paused else "false"
+            if self.lbl_rec_badge.property("paused") != want_paused:
+                self.lbl_rec_badge.setProperty("paused", want_paused)
+                self.lbl_rec_badge.style().unpolish(self.lbl_rec_badge)
+                self.lbl_rec_badge.style().polish(self.lbl_rec_badge)
+            prefix = "已暂停" if self._rec_paused else "REC"
+            self.lbl_rec_badge.setText(f"{prefix} {dur_str}{seg_txt}{sz_txt}")
             self.lbl_rec_badge.setVisible(True)
             self._refresh_status_bar()
         else:
-            if self.lbl_rec_badge.isVisible():
+            if self.lbl_rec_badge.isVisible() or self.rec_pause_btn.isVisible():
                 self.lbl_rec_badge.setVisible(False)
+                self.rec_pause_btn.setVisible(False)
                 self.rec_btn.setText("开始录屏")
 
+    def _toggle_record_pause(self):
+        if not self.recorder.is_recording and not self._rec_paused:
+            return
+        if not self._rec_paused:
+            # Pause active recording: finalize current MP4 GOP cleanly without merging yet
+            cur_part = self.recorder.current_record_path
+            if self._rec_start_mono is not None:
+                self._rec_paused_accum += max(0.0, time.monotonic() - self._rec_start_mono)
+            self._rec_start_mono = None
+            self._rec_paused = True
+            self.recorder.stop(discard=False, finalize=False)
+            if cur_part is not None and cur_part.exists():
+                try:
+                    sz = cur_part.stat().st_size
+                except Exception:
+                    sz = 0
+                if sz >= 1024:
+                    self._rec_paused_parts.append(cur_part)
+                    self._rec_paused_bytes += sz
+            self._last_rec_stat = {}
+            self._update_media_buttons()
+            self._refresh_recording_ui()
+            self._refresh_status_bar()
+            self._log(f"录屏已暂停（累计有效时长 {self._get_rec_elapsed_str()}），点击「继续录屏」可无缝续录。")
+            return
+
+        # Resume recording into a new part that will be merged losslessly with previous paused parts on Stop/Rotate
+        try:
+            rec_cfg = dict(self._active_rec_cfg or self._build_record_cfg())
+            full_max_mb = max(0, int(self.cfg.get("record_max_mb", 700)))
+            rec_cfg["_orig_record_max_mb"] = full_max_mb
+            if full_max_mb > 0 and self._rec_paused_bytes > 0:
+                used_mb = int(self._rec_paused_bytes / (1024 * 1024))
+                rec_cfg["record_max_mb"] = max(50, full_max_mb - used_mb)
+            else:
+                rec_cfg["record_max_mb"] = full_max_mb
+            self._rec_paused = False
+            self.recorder.start(rec_cfg, cast=False, record=True)
+            self._rec_start_mono = time.monotonic()
+            self._update_media_buttons()
+            self._refresh_recording_ui()
+            self._refresh_status_bar()
+            self._log(f"录屏已继续（累计时长 {self._get_rec_elapsed_str()}，显示器 #{self._active_rec_mon_idx}）。")
+        except Exception as e:
+            self._rec_paused = True
+            self._update_media_buttons()
+            self._refresh_recording_ui()
+            QMessageBox.critical(self, "继续录屏失败", str(e))
+
     def _stop_recording_with_min_check(self, saved_prefix: str = "录屏已保存") -> None:
-        """Stop active recording; automatically discard file if duration <= record_min_seconds (default 15s)."""
-        rec_file = self.recorder.current_record_path
-        elapsed_sec = (time.monotonic() - self._rec_start_mono) if self._rec_start_mono is not None else 999.0
+        """Stop active or paused recording; discard if active duration <= record_min_seconds, else losslessly merge paused parts."""
+        cur_part = self.recorder.current_record_path if self.recorder.is_recording else None
+        elapsed_sec = self._get_rec_elapsed_seconds() if (self._rec_start_mono is not None or self._rec_paused or self._rec_paused_accum > 0) else 999.0
         dur_str = self._get_rec_elapsed_str()
         min_sec = max(0, int(self.cfg.get("record_min_seconds", 15)))
         should_discard = (self._rec_seg_index <= 1 and min_sec > 0 and elapsed_sec <= min_sec)
+        paused_parts = list(self._rec_paused_parts)
+        was_recording = self.recorder.is_recording
+
         self._auto_started_rec = False
         self._rec_start_mono = None
-        self.recorder.stop(discard=should_discard)
+        self._rec_paused = False
+        self._rec_paused_accum = 0.0
+        self._rec_paused_parts = []
+        self._rec_paused_bytes = 0
+        self._active_rec_cfg = None
+        self._last_rec_stat = {}
+
         if should_discard:
-            self._log(f"录屏时长仅 {elapsed_sec:.1f} 秒（不超过 {min_sec} 秒），已自动丢弃不保存。")
+            if was_recording:
+                self.recorder.stop(discard=True, finalize=False)
+            for p in paused_parts:
+                try:
+                    if p.exists():
+                        p.unlink()
+                except Exception:
+                    pass
+            self._log(f"录屏有效时长仅 {elapsed_sec:.1f} 秒（不超过 {min_sec} 秒），已自动丢弃不保存。")
+            return
+
+        if paused_parts:
+            if was_recording:
+                self.recorder.stop(discard=False, finalize=False)
+            all_parts = list(paused_parts)
+            if cur_part is not None and cur_part not in all_parts and cur_part.exists():
+                all_parts.append(cur_part)
+            final_out = all_parts[0]
+            threading.Thread(target=concat_mp4_segments, args=(all_parts, final_out), daemon=True).start()
+            self._log(f"{saved_prefix}（总时长 {dur_str}，已自动无损合并 {len(all_parts)} 个暂停分段）：{final_out}")
         else:
-            self._log(f"{saved_prefix}（总时长 {dur_str}）：{rec_file}")
+            self.recorder.stop(discard=False, finalize=True)
+            self._log(f"{saved_prefix}（总时长 {dur_str}）：{cur_part}")
 
     def _toggle_cast(self):
         if self.media.is_casting:
@@ -919,12 +1028,14 @@ class TeacherMainWindow(QMainWindow):
             self.http_srv.close_all_pcm_clients()
             self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
             keep_rec = bool(self.cfg.get("keep_record_on_cast_stop", True))
+            rec_active = self.recorder.is_recording or self._rec_paused
             # Respect "关闭投屏时不关闭录屏": only auto-stop synced recording when user disabled keep_rec!
-            if self._auto_started_rec and self.recorder.is_recording and not keep_rec:
+            if self._auto_started_rec and rec_active and not keep_rec:
                 self._stop_recording_with_min_check("同步录屏已保存")
-            elif self.recorder.is_recording:
+            elif rec_active:
                 self._auto_started_rec = False
-                self._log(f"已停止 60FPS 高清投屏（录屏保持运行中，继续录制显示器 #{self._active_rec_mon_idx}）。")
+                state_txt = "已暂停中" if self._rec_paused else f"运行中，继续录制显示器 #{self._active_rec_mon_idx}"
+                self._log(f"已停止 60FPS 高清投屏（录屏保持{state_txt}）。")
                 self._update_media_buttons()
                 self._refresh_status_bar()
                 return
@@ -941,9 +1052,14 @@ class TeacherMainWindow(QMainWindow):
             return
 
         rec_path = None
-        if self.chk_sync_rec.isChecked() and not self.recorder.is_recording:
+        if self.chk_sync_rec.isChecked() and not self.recorder.is_recording and not self._rec_paused:
             try:
                 rec_cfg = self._build_record_cfg()
+                self._rec_paused = False
+                self._rec_paused_accum = 0.0
+                self._rec_paused_parts = []
+                self._rec_paused_bytes = 0
+                self._active_rec_cfg = dict(rec_cfg)
                 rec_path = self.recorder.start(rec_cfg, cast=False, record=True)
                 self._auto_started_rec = True
                 self._rec_start_mono = time.monotonic()
@@ -976,7 +1092,7 @@ class TeacherMainWindow(QMainWindow):
         self._log(f"开始 60FPS 高清投屏 ({mode}, {'含声音' if with_audio else '静音'}{enc_tag}){extra}")
 
     def _toggle_record(self):
-        if self.recorder.is_recording:
+        if self.recorder.is_recording or self._rec_paused:
             self._stop_recording_with_min_check("录屏已保存")
             self._update_media_buttons()
             self._refresh_recording_ui()
@@ -985,6 +1101,11 @@ class TeacherMainWindow(QMainWindow):
         self._sync_cfg_from_ui()
         try:
             rec_cfg = self._build_record_cfg()
+            self._rec_paused = False
+            self._rec_paused_accum = 0.0
+            self._rec_paused_parts = []
+            self._rec_paused_bytes = 0
+            self._active_rec_cfg = dict(rec_cfg)
             rec_path = self.recorder.start(rec_cfg, cast=False, record=True)
             self._auto_started_rec = False
             self._rec_start_mono = time.monotonic()
@@ -1177,9 +1298,12 @@ class TeacherMainWindow(QMainWindow):
         self.cast_btn.style().unpolish(self.cast_btn)
         self.cast_btn.style().polish(self.cast_btn)
 
-        self.rec_btn.setProperty("active", "true" if self.recorder.is_recording else "false")
-        self.rec_btn.setText(f"停止录屏 {self._get_rec_elapsed_str()}" if self.recorder.is_recording else "开始录屏")
-        self.lbl_rec_badge.setVisible(self.recorder.is_recording)
+        rec_active = self.recorder.is_recording or self._rec_paused
+        self.rec_btn.setProperty("active", "true" if rec_active else "false")
+        self.rec_btn.setText(f"停止录屏 {self._get_rec_elapsed_str()}" if rec_active else "开始录屏")
+        self.rec_pause_btn.setVisible(rec_active)
+        self.rec_pause_btn.setText("继续录屏" if self._rec_paused else "暂停录屏")
+        self.lbl_rec_badge.setVisible(rec_active)
         self.rec_btn.style().unpolish(self.rec_btn)
         self.rec_btn.style().polish(self.rec_btn)
 
@@ -1513,6 +1637,19 @@ class TeacherMainWindow(QMainWindow):
             return cands[0]
         return None
 
+    @staticmethod
+    def _build_legacy_update_cmd(url: str, tag: str) -> str:
+        """Build a universal, proxy-proof, collision-free Windows silent updater command for ANY older student version."""
+        safe_tag = "".join(c for c in str(tag) if c.isalnum() or c == "_") or str(int(time.time()))
+        tmp_exe = f"%TEMP%\\cc_upd_{safe_tag}.exe"
+        ps_dst = f"$env:TEMP + '\\cc_upd_{safe_tag}.exe'"
+        return (
+            f'(curl.exe --noproxy * --retry 3 --connect-timeout 15 -fsSL -o "{tmp_exe}" "{url}" '
+            f'|| powershell -NoProfile -ExecutionPolicy Bypass -Command '
+            f'"$wc=New-Object Net.WebClient;$wc.Proxy=$null;$wc.DownloadFile(\'{url}\',({ps_dst}))") '
+            f'&& if exist "{tmp_exe}" "{tmp_exe}" --silent'
+        )
+
     def _push_student_update(self, targets_override: list[str] | None = None):
         targets = targets_override if isinstance(targets_override, list) else self._get_targets()
         online_ips = [ip for ip, c in self.cards.items() if c.online]
@@ -1543,8 +1680,8 @@ class TeacherMainWindow(QMainWindow):
             "一键更新学生端",
             f"确定向【{scope}】推送学生端更新吗？\n\n"
             f"安装包：{installer.name}\n"
-            f"传输方式：教师端局域网 HTTP 极速直推（有线/无线均适用）\n"
-            f"学生机将在约 15~25 秒内自动静默更新并重新上线。",
+            f"传输方式：分批直推 + 代理穿透 + 旧版本自动兼容 + 40秒未升级自动补发\n"
+            f"学生机将在约 15~35 秒内自动静默更新并重新上线。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
@@ -1555,24 +1692,106 @@ class TeacherMainWindow(QMainWindow):
         # Pure ASCII URL path (no %xx encoding that cmd.exe shell=True would corrupt!)
         url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/files/{fid}/StudentSetup.exe"
 
-        # Split targets: v6.5+ supports native zero-shell SELF_UPDATE; <=v6.4 uses fast native curl.exe HTTP bootstrap
-        new_ips = []
-        legacy_ips = []
+        # Use semantic version comparison:
+        # - >= v7.6 has native unique-filename + retry + proxy-bypass SELF_UPDATE
+        # - Any older version (< v7.6, including v5.x / v6.x / v6.9 / v7.1 / v7.5.x / unknown) uses the universal
+        #   proxy-proof RUN_CMD (curl.exe --noproxy * + PowerShell $wc.Proxy=$null + unique temp exe) so wide version gaps NEVER fail!
+        modern_ips: list[str] = []
+        legacy_ips: list[str] = []
+        now_ts = time.time()
+        batch_tag = f"{int(now_ts)}"
         for ip in target_ips:
             st_info = self.http_srv.students.get(ip, {})
             ver = str(st_info.get("ver") or "")
-            if ver >= "v6.5":
-                new_ips.append(ip)
+            is_adm = bool(st_info.get("is_admin", True))
+            card = self.cards.get(ip)
+            disp_name = card.student_name if card else ip
+            self._pending_updates[ip] = {
+                "target_ver": APP_VERSION,
+                "url": url,
+                "retried": False,
+                "sent_ts": now_ts,
+                "name": disp_name,
+                "is_admin": is_adm,
+                "from_ver": ver or "未知旧版",
+            }
+            if parse_version_tuple(ver) >= (7, 6):
+                modern_ips.append(ip)
             else:
                 legacy_ips.append(ip)
 
-        if new_ips:
-            self.ctrl_sender.send("SELF_UPDATE", new_ips, repeat=3, url=url, version=APP_VERSION)
-        if legacy_ips:
-            curl_cmd = f'curl.exe -fsSL -o "%TEMP%\\cc_stu_upd.exe" "{url}" && "%TEMP%\\cc_stu_upd.exe" --silent'
-            self.ctrl_sender.send("RUN_CMD", legacy_ips, repeat=3, cmdline=curl_cmd)
+        # Stagger sends in batches of 6 every 2.0s so 20+ students don't saturate LAN downloading 150MB simultaneously
+        batch_size = 6
+        delay_ms = 0
 
-        self._log(f"已向 {scope} 推送学生端更新 ({installer.name})，约 15~25 秒后自动重连上线。")
+        def _dispatch_batches(ips: list[str], is_modern: bool):
+            nonlocal delay_ms
+            for idx in range(0, len(ips), batch_size):
+                chunk = ips[idx : idx + batch_size]
+                if is_modern:
+                    def _send_m(c=chunk):
+                        self.ctrl_sender.send("SELF_UPDATE", c, repeat=3, url=url, version=APP_VERSION)
+                    if delay_ms == 0:
+                        _send_m()
+                    else:
+                        QTimer.singleShot(delay_ms, _send_m)
+                else:
+                    cmd_str = self._build_legacy_update_cmd(url, f"{batch_tag}_{idx}")
+                    def _send_l(c=chunk, cs=cmd_str):
+                        self.ctrl_sender.send("RUN_CMD", c, repeat=3, cmdline=cs)
+                    if delay_ms == 0:
+                        _send_l()
+                    else:
+                        QTimer.singleShot(delay_ms, _send_l)
+                delay_ms += 2000
+
+        _dispatch_batches(modern_ips, True)
+        _dispatch_batches(legacy_ips, False)
+
+        # Schedule automatic straggler check + retry 42s after the last batch is dispatched
+        QTimer.singleShot(delay_ms + 42000, self._check_student_update_stragglers)
+
+        compat_tip = f"（含 {len(legacy_ips)} 台跨版本旧端，已启用通用穿透通道）" if legacy_ips else ""
+        self._log(f"已向 {scope} 分批推送学生端更新 ({installer.name}){compat_tip}，约 15~40 秒内陆续重连上线。")
+
+    def _check_student_update_stragglers(self):
+        """Auto-retry any student still stuck on an older version ~42s after update dispatch."""
+        if not self._pending_updates:
+            return
+        now_ts = time.time()
+        retry_ips: list[str] = []
+        retry_url = ""
+        non_admin_notes: list[str] = []
+        for ip, rec in list(self._pending_updates.items()):
+            if now_ts - rec.get("sent_ts", 0.0) < 35.0:
+                continue
+            st_info = self.http_srv.students.get(ip)
+            if st_info:
+                cur_ver = str(st_info.get("ver") or "")
+                if parse_version_tuple(cur_ver) >= parse_version_tuple(rec["target_ver"]):
+                    self._pending_updates.pop(ip, None)
+                    continue
+                if not rec.get("retried"):
+                    rec["retried"] = True
+                    rec["sent_ts"] = now_ts
+                    retry_ips.append(ip)
+                    retry_url = rec["url"]
+                    if not bool(st_info.get("is_admin", True)):
+                        non_admin_notes.append(f"{rec['name']}({ip})")
+                else:
+                    self._pending_updates.pop(ip, None)
+                    self._log(f"[更新提示] {rec['name']} ({ip}, 当前 {cur_ver or '旧版'}) 两次自动更新均未完成，建议右键远程控制查看或手动安装。")
+            else:
+                # Offline > 120s since push -> clear stale tracker
+                if now_ts - rec.get("sent_ts", 0.0) > 120.0:
+                    self._pending_updates.pop(ip, None)
+
+        if retry_ips and retry_url:
+            retry_cmd = self._build_legacy_update_cmd(retry_url, f"retry_{int(now_ts)}")
+            self.ctrl_sender.send("RUN_CMD", retry_ips, repeat=3, cmdline=retry_cmd)
+            extra = f"（其中 {', '.join(non_admin_notes)} 为标准用户权限，已切换用户目录静默升级）" if non_admin_notes else ""
+            self._log(f"[更新补发] 检测到 {len(retry_ips)} 台学生机尚未升级到位，已自动启用通用穿透通道补发更新{extra}。")
+            QTimer.singleShot(45000, self._check_student_update_stragglers)
 
     def _wake_cards(self, keys: list[str]):
         teacher_ip = self.cfg.get("teacher_ip", "")
@@ -1838,6 +2057,14 @@ class TeacherMainWindow(QMainWindow):
             self._mac_resolved_ips.add(ip)
             threading.Thread(target=self._resolve_and_remember_mac, args=(ip, raw_name), daemon=True).start()
 
+        # Check pending remote update completion
+        upd_rec = self._pending_updates.get(ip)
+        if upd_rec is not None:
+            cur_ver = str(info.get("ver") or "")
+            if parse_version_tuple(cur_ver) >= parse_version_tuple(upd_rec["target_ver"]):
+                self._pending_updates.pop(ip, None)
+                self._log(f"[更新完成] {disp_name} ({ip}) 已从 {upd_rec.get('from_ver', '旧版')} 成功升级至 {cur_ver}！")
+
         self.cards[ip].update_info(info, display_name=disp_name)
         if need_relayout:
             self._relayout_cards()
@@ -1938,14 +2165,17 @@ class TeacherMainWindow(QMainWindow):
     def _refresh_status_bar(self):
         parts = []
         # Always put recording duration FIRST so cast bandwidth details never push it off-screen!
-        if self.recorder.is_recording:
+        if self.recorder.is_recording or self._rec_paused:
             rs = self._last_rec_stat
             dur_str = self._get_rec_elapsed_str()
-            cur_mb = self.recorder.current_record_bytes / (1024 * 1024)
-            lim_mb = self.recorder.current_record_max_mb
+            cur_bytes = self._rec_paused_bytes + (self.recorder.current_record_bytes if self.recorder.is_recording else 0)
+            cur_mb = cur_bytes / (1024 * 1024)
+            lim_mb = max(0, int(self.cfg.get("record_max_mb", 700)))
             sz_part = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
             seg_part = f" · 第{self._rec_seg_index}段" if self._rec_seg_index > 1 else ""
-            if rs:
+            if self._rec_paused:
+                parts.append(f"[录屏已暂停] 累计时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx}{sz_part}")
+            elif rs:
                 parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx} · {rs['fps']} FPS · {rs['bitrate']}{sz_part}")
             else:
                 parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx}{sz_part}")
@@ -1965,9 +2195,20 @@ class TeacherMainWindow(QMainWindow):
             self.status_lbl.setText(f"就绪  |  本机 {self.cfg['teacher_ip']}  |  频道 {self.channel}")
 
     def _on_rec_rotated(self, old_path_str: str, new_path_str: str, final_bytes: int):
-        old_name = Path(old_path_str).name
+        old_p = Path(old_path_str)
+        old_name = old_p.name
         new_name = Path(new_path_str).name
-        mb = final_bytes / (1024 * 1024)
+        total_b = final_bytes + self._rec_paused_bytes
+        if self._rec_paused_parts:
+            all_parts = list(self._rec_paused_parts)
+            if old_p not in all_parts:
+                all_parts.append(old_p)
+            merged_out = all_parts[0]
+            old_name = merged_out.name
+            self._rec_paused_parts = []
+            self._rec_paused_bytes = 0
+            threading.Thread(target=concat_mp4_segments, args=(all_parts, merged_out), daemon=True).start()
+        mb = total_b / (1024 * 1024)
         lim = int(self.cfg.get("record_max_mb", 700))
         self._rec_seg_index += 1
         self._last_rec_stat = {}
@@ -2001,7 +2242,7 @@ class TeacherMainWindow(QMainWindow):
             self.http_srv.close_all_pcm_clients()
             self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=3)
             keep_rec = bool(self.cfg.get("keep_record_on_cast_stop", True))
-            if self._auto_started_rec and self.recorder.is_recording and not keep_rec:
+            if self._auto_started_rec and (self.recorder.is_recording or self._rec_paused) and not keep_rec:
                 self._stop_recording_with_min_check("同步录屏已随异常退出保存")
         self._update_media_buttons()
         self._refresh_status_bar()
@@ -2014,6 +2255,12 @@ class TeacherMainWindow(QMainWindow):
 
     def _on_rec_stopped(self, msg: str):
         self._last_rec_stat = {}
+        if self._rec_paused:
+            # Expected ffmpeg exit when entering paused state; preserve paused parts & accumulated duration
+            self._update_media_buttons()
+            self._refresh_recording_ui()
+            self._refresh_status_bar()
+            return
         self._auto_started_rec = False
         self._rec_start_mono = None
         self._update_media_buttons()
@@ -2047,7 +2294,10 @@ class TeacherMainWindow(QMainWindow):
         self._quitting = True
         self._active_cast_targets = None
         self.media.stop()
-        self.recorder.stop()
+        if self.recorder.is_recording or self._rec_paused:
+            self._stop_recording_with_min_check("退出前录屏已保存")
+        else:
+            self.recorder.stop()
         self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=2)
         self.ctrl_sender.close()
         self.http_srv.stop()
@@ -2055,7 +2305,7 @@ class TeacherMainWindow(QMainWindow):
         QApplication.quit()
 
     def closeEvent(self, event):
-        if not self._quitting and (self.recorder.is_recording or self.media.is_casting):
+        if not self._quitting and (self.recorder.is_recording or self._rec_paused or self.media.is_casting):
             box = QMessageBox(self)
             box.setWindowTitle("正在投屏或录屏中")
             box.setText("当前正在投屏或录屏中，关闭窗口要如何处理？")

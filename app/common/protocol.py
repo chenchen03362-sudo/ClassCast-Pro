@@ -11,7 +11,13 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.5.2"
+APP_VERSION = "v7.6"
+
+
+def parse_version_tuple(ver: str) -> tuple[int, ...]:
+    """Parse version string like 'v7.5.2' or 'v10.0' into a comparable int tuple."""
+    nums = [int(x) for x in re.findall(r"\d+", str(ver or ""))]
+    return tuple(nums) if nums else (0,)
 
 
 def channel_to_multicast_ip(channel: int) -> str:

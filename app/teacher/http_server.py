@@ -365,6 +365,20 @@ class TeacherHttpServer:
                         c.q.put_nowait(tables)
                     except queue.Full:
                         pass
+            elif is_idr and c.q.qsize() >= 14:
+                # Zero-drift live-edge snapper: at every 0.5s IDR keyframe boundary, if a client has
+                # accumulated >~200KB (~150-200ms) of unsent backlog, cleanly flush stale GOP and snap
+                # right onto this fresh IDR so latency can NEVER drift over long classes!
+                try:
+                    while True:
+                        c.q.get_nowait()
+                except queue.Empty:
+                    pass
+                if tables:
+                    try:
+                        c.q.put_nowait(tables)
+                    except queue.Full:
+                        pass
             try:
                 c.q.put_nowait(chunk)
                 self._tx_bytes_wired += clen
@@ -427,6 +441,18 @@ class TeacherHttpServer:
                 if not is_idr:
                     continue
                 c.await_idr = False
+                if tables:
+                    try:
+                        c.q.put_nowait(tables)
+                    except queue.Full:
+                        pass
+            elif is_idr and c.q.qsize() >= 16:
+                # Zero-drift live-edge snapper for Wi-Fi laptops: flush stale backlog at IDR boundary!
+                try:
+                    while True:
+                        c.q.get_nowait()
+                except queue.Empty:
+                    pass
                 if tables:
                     try:
                         c.q.put_nowait(tables)
@@ -746,8 +772,8 @@ class TeacherHttpServer:
                 if parsed.path == "/live_wifi.ts":
                     try:
                         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        # Larger send buffer & queue (~2.0s jitter tolerance at 1.8Mbps) for campus Wi-Fi laptops!
-                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262144)
+                        # Compact 64KB kernel send buffer (~280ms @ 1.8Mbps): prevents multi-second TCP drift on Wi-Fi!
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
                     except Exception:
                         pass
                     self.send_response(200)
@@ -800,8 +826,8 @@ class TeacherHttpServer:
                 if parsed.path == "/live.ts":
                     try:
                         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        # 512KB kernel send buffer absorbs full 450KB 24Mbps IDR bursts without stalling Python!
-                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 524288)
+                        # 192KB kernel send buffer: absorbs IDR spikes cleanly without hiding >200ms of TCP lag!
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 196608)
                     except Exception:
                         pass
                     self.send_response(200)

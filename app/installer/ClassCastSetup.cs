@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ClassCast Classroom Systems")]
 [assembly: AssemblyProduct("ClassCast Pro 高清多媒体电子教室系统")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 ClassCast Classroom Systems")]
-[assembly: AssemblyVersion("7.5.2.0")]
-[assembly: AssemblyFileVersion("7.5.2.0")]
+[assembly: AssemblyVersion("7.6.0.0")]
+[assembly: AssemblyFileVersion("7.6.0.0")]
 
 namespace ClassCastSetup
 {
@@ -33,7 +33,7 @@ namespace ClassCastSetup
 
 #if ROLE_TEACHER
         public const bool IsTeacher = true;
-        public const string RoleTitle = "ClassCast Pro 教师端 v7.5.2";
+        public const string RoleTitle = "ClassCast Pro 教师端 v7.6";
         public const string SubFolder = "Teacher";
         public const string ExeName = "ClassCast教师端.exe";
         public const string TaskName = "ClassCastProTeacher";
@@ -41,7 +41,7 @@ namespace ClassCastSetup
         public const string ShortcutName = "ClassCast Pro 教师端";
 #else
         public const bool IsTeacher = false;
-        public const string RoleTitle = "ClassCast Pro 学生端 v7.5.2";
+        public const string RoleTitle = "ClassCast Pro 学生端 v7.6";
         public const string SubFolder = "Student";
         public const string ExeName = "ClassCast学生端.exe";
         public const string TaskName = "ClassCastProStudent";
@@ -75,35 +75,54 @@ namespace ClassCastSetup
 
         public static void StopRunningProcesses(string targetDir)
         {
-            string matchName = IsTeacher ? "ClassCast教师端" : "ClassCast学生端";
-            foreach (Process p in Process.GetProcesses())
+            string[] matchNames = IsTeacher
+                ? new[] { "ClassCast教师端", "ClassCastTeacher", "teacher_app" }
+                : new[] { "ClassCast学生端", "ClassCastStudent", "student_app" };
+            int myPid = Process.GetCurrentProcess().Id;
+            for (int pass = 0; pass < 3; pass++)
             {
-                try
+                bool killedAny = false;
+                foreach (Process p in Process.GetProcesses())
                 {
-                    string pn = p.ProcessName ?? "";
-                    bool kill = pn.IndexOf(matchName, StringComparison.OrdinalIgnoreCase) >= 0;
-                    if (!kill && (pn.Equals("mpv", StringComparison.OrdinalIgnoreCase) || pn.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase)))
+                    try
                     {
-                        try
+                        if (p.Id == myPid) continue;
+                        string pn = p.ProcessName ?? "";
+                        bool kill = false;
+                        foreach (string mn in matchNames)
                         {
-                            string path = p.MainModule.FileName ?? "";
-                            if (path.IndexOf("ClassCast", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                (!string.IsNullOrEmpty(targetDir) && path.StartsWith(targetDir, StringComparison.OrdinalIgnoreCase)))
+                            if (pn.IndexOf(mn, StringComparison.OrdinalIgnoreCase) >= 0)
                             {
                                 kill = true;
+                                break;
                             }
                         }
-                        catch { }
+                        if (!kill && (pn.Equals("mpv", StringComparison.OrdinalIgnoreCase) || pn.Equals("ffmpeg", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            try
+                            {
+                                string path = p.MainModule.FileName ?? "";
+                                if (path.IndexOf("ClassCast", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    (!string.IsNullOrEmpty(targetDir) && path.StartsWith(targetDir, StringComparison.OrdinalIgnoreCase)))
+                                {
+                                    kill = true;
+                                }
+                            }
+                            catch { }
+                        }
+                        if (kill)
+                        {
+                            killedAny = true;
+                            p.Kill();
+                            p.WaitForExit(2000);
+                        }
                     }
-                    if (kill && p.Id != Process.GetCurrentProcess().Id)
-                    {
-                        p.Kill();
-                        p.WaitForExit(1500);
-                    }
+                    catch { }
                 }
-                catch { }
+                if (!killedAny) break;
+                Thread.Sleep(600);
             }
-            Thread.Sleep(700);
+            Thread.Sleep(500);
         }
 
         public static void RunHidden(string fileName, string args, int timeoutMs = 15000)
@@ -246,7 +265,7 @@ namespace ClassCastSetup
                     if (uk != null)
                     {
                         uk.SetValue("DisplayName", RoleTitle);
-                        uk.SetValue("DisplayVersion", "7.5.2.0");
+                        uk.SetValue("DisplayVersion", "7.6.0.0");
                         uk.SetValue("Publisher", "ClassCast Classroom Systems");
                         uk.SetValue("DisplayIcon", mainExe);
                         uk.SetValue("InstallLocation", installDir);
@@ -311,7 +330,24 @@ namespace ClassCastSetup
                             continue;
                         }
                         Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
-                        entry.ExtractToFile(fullPath, true);
+                        for (int attempt = 0; attempt < 6; attempt++)
+                        {
+                            try
+                            {
+                                entry.ExtractToFile(fullPath, true);
+                                break;
+                            }
+                            catch (IOException)
+                            {
+                                if (attempt >= 5) throw;
+                                Thread.Sleep(350);
+                            }
+                            catch (UnauthorizedAccessException)
+                            {
+                                if (attempt >= 5) throw;
+                                Thread.Sleep(350);
+                            }
+                        }
                         installedFiles.Add(entry.FullName.Replace('/', '\\'));
                         if (onProgress != null && (idx % 10 == 0 || idx == total))
                         {
@@ -719,8 +755,14 @@ namespace ClassCastSetup
                     }
                     return 0;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    try
+                    {
+                        string logPath = Path.Combine(Path.GetTempPath(), "ClassCastSetup_error.log");
+                        File.AppendAllText(logPath, DateTime.Now.ToString("s") + " " + ex.ToString() + "\r\n", Encoding.UTF8);
+                    }
+                    catch { }
                     return 1;
                 }
             }

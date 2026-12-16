@@ -1139,8 +1139,52 @@ def format_bytes(n: int) -> str:
     return f"{n} B"
 
 
+class _DropListWidget(QListWidget):
+    """QListWidget with drag-and-drop file/folder support and Apple highlight feedback."""
+
+    def __init__(self, on_paths_dropped, parent=None):
+        super().__init__(parent)
+        self._on_paths_dropped = on_paths_dropped
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+        self._default_style = (
+            "QListWidget { background: #FBFBFD; border: 2px dashed #D2D2D7; border-radius: 10px; padding: 6px; }"
+        )
+        self._hover_style = (
+            "QListWidget { background: #EAF3FF; border: 2px dashed #007AFF; border-radius: 10px; padding: 6px; }"
+        )
+        self.setStyleSheet(self._default_style)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            self.setStyleSheet(self._hover_style)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.setStyleSheet(self._default_style)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.setStyleSheet(self._default_style)
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            if paths and self._on_paths_dropped:
+                self._on_paths_dropped(paths)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+
 class DistributeSelectDialog(QDialog):
-    """Select single/multiple files (including multi-GB large files) and/or entire folders to distribute."""
+    """Select or drag-and-drop single/multiple files (including multi-GB large files) and/or entire folders to distribute."""
 
     def __init__(self, scope_text: str, parent=None):
         super().__init__(parent)
@@ -1151,16 +1195,21 @@ class DistributeSelectDialog(QDialog):
         self.total_bytes: int = 0
 
         self.setWindowTitle(f"分发文件 / 文件夹 - {scope_text}")
-        self.resize(580, 420)
+        self.resize(600, 440)
+        self.setAcceptDrops(True)
         self.setStyleSheet(DARK_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        root.addWidget(QLabel(f"发送对象：<b>{scope_text}</b>（支持大文件与整个文件夹，流式高速传输并实时显示双方进度）"))
+        root.addWidget(
+            QLabel(
+                f"发送对象：<b>{scope_text}</b>（可直接拖拽文件或整个文件夹到下方列表，支持多 GB 大文件流式高速分发）"
+            )
+        )
 
-        self.lst = QListWidget()
+        self.lst = _DropListWidget(self.add_dropped_paths, self)
         root.addWidget(self.lst, 1)
 
         row_add = QHBoxLayout()
@@ -1178,7 +1227,7 @@ class DistributeSelectDialog(QDialog):
         row_add.addWidget(btn_clr)
         root.addLayout(row_add)
 
-        self.lbl_summary = QLabel("已选：0 项")
+        self.lbl_summary = QLabel("已选：0 项（可将文件或文件夹直接拖入上方区域）")
         self.lbl_summary.setStyleSheet("color: #007AFF; font-weight: 600;")
         root.addWidget(self.lbl_summary)
 
@@ -1192,6 +1241,45 @@ class DistributeSelectDialog(QDialog):
         btns.addWidget(b_cancel)
         btns.addWidget(b_go)
         root.addLayout(btns)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            self.lst.setStyleSheet(self.lst._hover_style)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.lst.setStyleSheet(self.lst._default_style)
+        super().dragLeaveEvent(event)
+
+    def dropEvent(self, event):
+        self.lst.setStyleSheet(self.lst._default_style)
+        if event.mimeData().hasUrls():
+            paths = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+            self.add_dropped_paths(paths)
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def add_dropped_paths(self, raw_paths: list[str]) -> int:
+        added = 0
+        for raw in raw_paths:
+            if not raw:
+                continue
+            p = Path(raw)
+            if p.exists() and p not in self.sources:
+                self.sources.append(p)
+                added += 1
+        if added:
+            self._refresh_list()
+        return added
 
     def _add_files(self):
         fs, _ = QFileDialog.getOpenFileNames(self, "选择要分发的文件（支持多选与大文件）")
