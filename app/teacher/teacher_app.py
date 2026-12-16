@@ -20,7 +20,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 from PySide6.QtCore import QMimeData, QPoint, Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QAction, QColor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QColor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -104,13 +104,39 @@ class _UiSignals(QObject):
 
 
 STUDENT_CARD_MIME = "application/x-classcast-student-key"
+STUDENT_CARD_OFFSET_MIME = "application/x-classcast-student-offset"
 
 
 class _StudentGridCanvas(QWidget):
-    """Student grid host widget: left-clicking empty background clears all selections; right-clicking offers grid actions."""
+    """Student canvas host widget:
+    - Left-clicking empty background clears all selections; right-clicking offers layout & grid actions.
+    - In free layout mode, accepts card drops anywhere on empty canvas to place students at arbitrary (x, y) positions.
+    """
 
     blank_clicked = Signal()
     blank_right_clicked = Signal(object)
+    card_dropped_on_canvas = Signal(str, int, int)  # src_key, target_x, target_y
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.free_layout_mode: bool = False
+        self.setAcceptDrops(True)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.free_layout_mode:
+            return
+        # Subtle Apple-minimalist dot-matrix backdrop signaling free-position classroom canvas
+        p = QPainter(self)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 18))
+        step = 28
+        rect = event.rect()
+        x0 = (rect.left() // step) * step
+        y0 = (rect.top() // step) * step
+        for x in range(max(14, x0), rect.right() + 1, step):
+            for y in range(max(14, y0), rect.bottom() + 1, step):
+                p.drawEllipse(x, y, 2, 2)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -118,6 +144,36 @@ class _StudentGridCanvas(QWidget):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def dragEnterEvent(self, event):
+        if self.free_layout_mode and event.mimeData().hasFormat(STUDENT_CARD_MIME):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self.free_layout_mode and event.mimeData().hasFormat(STUDENT_CARD_MIME):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event):
+        if self.free_layout_mode and event.mimeData().hasFormat(STUDENT_CARD_MIME):
+            src_key = bytes(event.mimeData().data(STUDENT_CARD_MIME)).decode("utf-8", errors="ignore")
+            ox, oy = 121, 95
+            if event.mimeData().hasFormat(STUDENT_CARD_OFFSET_MIME):
+                raw_off = bytes(event.mimeData().data(STUDENT_CARD_OFFSET_MIME)).decode("utf-8", errors="ignore")
+                try:
+                    parts = raw_off.split(",")
+                    ox, oy = int(parts[0]), int(parts[1])
+                except Exception:
+                    pass
+            pos = event.position().toPoint()
+            if src_key:
+                self.card_dropped_on_canvas.emit(src_key, pos.x() - ox, pos.y() - oy)
+                event.acceptProposedAction()
+                return
+        event.ignore()
 
     def contextMenuEvent(self, event):
         self.blank_right_clicked.emit(event.globalPos())
@@ -432,19 +488,22 @@ class StudentCard(QFrame):
         if (event.buttons() & Qt.LeftButton) and self._drag_start_pos is not None:
             dist = (event.position().toPoint() - self._drag_start_pos).manhattanLength()
             if dist >= max(8, QApplication.startDragDistance()):
+                grab_pt = QPoint(self._drag_start_pos)
                 self._drag_start_pos = None
                 drag = QDrag(self)
                 mime = QMimeData()
                 mime.setData(STUDENT_CARD_MIME, self.ip.encode("utf-8"))
+                mime.setData(STUDENT_CARD_OFFSET_MIME, f"{grab_pt.x()},{grab_pt.y()}".encode("utf-8"))
                 drag.setMimeData(mime)
+                scale = 0.90
                 pm = self.grab().scaled(
-                    int(self.width() * 0.82),
-                    int(self.height() * 0.82),
+                    int(self.width() * scale),
+                    int(self.height() * scale),
                     Qt.KeepAspectRatio,
                     Qt.SmoothTransformation,
                 )
                 drag.setPixmap(pm)
-                drag.setHotSpot(QPoint(pm.width() // 2, pm.height() // 2))
+                drag.setHotSpot(QPoint(int(grab_pt.x() * scale), int(grab_pt.y() * scale)))
                 drag.exec(Qt.MoveAction)
                 return
         super().mouseMoveEvent(event)
@@ -530,6 +589,10 @@ class TeacherMainWindow(QMainWindow):
             self.cfg["known_students"] = {}
         if not isinstance(self.cfg.get("student_order"), list):
             self.cfg["student_order"] = []
+        if str(self.cfg.get("student_layout_mode") or "grid") not in ("grid", "free"):
+            self.cfg["student_layout_mode"] = "grid"
+        if not isinstance(self.cfg.get("student_free_positions"), dict):
+            self.cfg["student_free_positions"] = {}
         if not isinstance(self.cfg.get("active_grouping"), dict):
             self.cfg["active_grouping"] = {"active": False}
         # Remove Teacher PC's own IP from known_students if it was ever recorded accidentally
@@ -842,6 +905,12 @@ class TeacherMainWindow(QMainWindow):
         btn_sel_none.clicked.connect(self._select_none)
         bar2.addWidget(btn_sel_none)
 
+        self.btn_layout_mode = QPushButton("自定义布局")
+        self.btn_layout_mode.setObjectName("GhostBtn")
+        self.btn_layout_mode.clicked.connect(self._toggle_layout_mode)
+        bar2.addWidget(self.btn_layout_mode)
+        self._refresh_layout_mode_btn()
+
         bar2.addWidget(self._make_divider())
 
         btn_open_rec = QPushButton("录屏目录")
@@ -868,6 +937,7 @@ class TeacherMainWindow(QMainWindow):
         self.grid_host.setObjectName("GridHost")
         self.grid_host.blank_clicked.connect(self._select_none)
         self.grid_host.blank_right_clicked.connect(self._on_blank_context_menu)
+        self.grid_host.card_dropped_on_canvas.connect(self._on_card_dropped_on_canvas)
         self.grid_layout = QGridLayout(self.grid_host)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         self.grid_layout.setSpacing(16)
@@ -3153,20 +3223,83 @@ class TeacherMainWindow(QMainWindow):
             return
         self._select_all()
 
+    def _is_free_layout(self) -> bool:
+        return str(self.cfg.get("student_layout_mode") or "grid") == "free"
+
+    def _refresh_layout_mode_btn(self):
+        btn = getattr(self, "btn_layout_mode", None)
+        if btn is None:
+            return
+        if self._is_free_layout():
+            btn.setText("自定义布局: 开")
+            btn.setToolTip("当前为自定义位置模式（不遵循网格，可自由拖放到画布任意位置；拖到他人卡片上直接互换位置）；点击切换回网格排列")
+            btn.setStyleSheet(
+                "QPushButton { background: #EAF3FF; color: #007AFF; border: 1px solid #007AFF; border-radius: 7px; padding: 4px 10px; font-weight: 600; }"
+                "QPushButton:hover { background: #D9EBFF; }"
+            )
+        else:
+            btn.setText("自定义布局")
+            btn.setToolTip("当前为网格排列（拖拽到他人卡片上直接互换位置）；点击切换为自定义位置模式（不遵循网格）")
+            btn.setStyleSheet("")
+
+    def _toggle_layout_mode(self):
+        self._set_layout_mode("grid" if self._is_free_layout() else "free")
+
+    def _set_layout_mode(self, mode: str):
+        clean = "free" if mode == "free" else "grid"
+        if clean == "free":
+            # Seed any cards without saved free positions from their current visual coordinates so nothing jumps!
+            free_pos = self.cfg.setdefault("student_free_positions", {})
+            cols = max(2, (self.scroll.viewport().width() - 36) // 258) if hasattr(self, "scroll") else 4
+            for idx, k in enumerate(self._sorted_card_keys()):
+                c = self.cards[k]
+                oid = self._card_order_id(c)
+                if oid not in free_pos:
+                    cx, cy = c.x(), c.y()
+                    if cx >= 10 and cy >= 10 and c.isVisible():
+                        free_pos[oid] = [int(cx), int(cy)]
+                    else:
+                        free_pos[oid] = [20 + (idx % cols) * 258, 18 + (idx // cols) * 206]
+        self.cfg["student_layout_mode"] = clean
+        save_config(self.cfg)
+        self._refresh_layout_mode_btn()
+        self._relayout_cards()
+        if clean == "free":
+            self._log("已切换为【自定义布局】模式：可自由拖拽到任意位置，拖到他人卡片上可直接互换位置（重启后保持不变）。")
+        else:
+            self._log("已切换为【网格排列】模式：拖拽到他人卡片上可直接互换位置。")
+
+    def _align_free_positions_to_grid(self):
+        free_pos = self.cfg.setdefault("student_free_positions", {})
+        cols = max(2, (self.scroll.viewport().width() - 36) // 258) if hasattr(self, "scroll") else 4
+        for idx, k in enumerate(self._sorted_card_keys()):
+            oid = self._card_order_id(self.cards[k])
+            free_pos[oid] = [20 + (idx % cols) * 258, 18 + (idx // cols) * 206]
+        save_config(self.cfg)
+        self._relayout_cards()
+        self._log("已将自定义布局中的学生卡片按当前窗口宽度整齐对齐。")
+
     def _on_blank_context_menu(self, global_pos):
         menu = QMenu(self)
         menu.setStyleSheet(APPLE_MENU_STYLE)
         act_all = menu.addAction("全选学生机 (Ctrl+A)")
         act_none = menu.addAction("取消所有选择")
+        menu.addSeparator()
+        is_free = self._is_free_layout()
+        act_toggle_mode = menu.addAction("切换为网格排列" if is_free else "切换为自定义布局（不遵循网格）")
+        act_align = menu.addAction("按网格整齐对齐当前卡片位置") if is_free else None
         act_reset = None
         if self.cfg.get("student_order"):
-            menu.addSeparator()
             act_reset = menu.addAction("恢复默认机位排序")
         chosen = menu.exec(global_pos)
         if chosen == act_all:
             self._select_all()
         elif chosen == act_none:
             self._select_none()
+        elif chosen == act_toggle_mode:
+            self._toggle_layout_mode()
+        elif act_align is not None and chosen == act_align:
+            self._align_free_positions_to_grid()
         elif act_reset is not None and chosen == act_reset:
             self._reset_student_order()
 
@@ -3245,26 +3378,61 @@ class TeacherMainWindow(QMainWindow):
         return sorted(self.cards.keys(), key=_sort_key)
 
     def _on_card_reordered(self, src_key: str, dst_key: str):
+        """Directly SWAP two student cards' positions (NOT shift/insert) in BOTH Grid mode and Free-Layout mode!"""
         if src_key == dst_key or src_key not in self.cards or dst_key not in self.cards:
             return
-        # Snapshot current visual order of visible cards
-        vis_keys = self._sorted_card_keys()
-        vis_oids = [self._card_order_id(self.cards[k]) for k in vis_keys]
         src_oid = self._card_order_id(self.cards[src_key])
         dst_oid = self._card_order_id(self.cards[dst_key])
+
+        if TeacherMainWindow._is_free_layout(self):
+            free_pos = self.cfg.setdefault("student_free_positions", {})
+            c_src = self.cards[src_key]
+            c_dst = self.cards[dst_key]
+            p_src = list(free_pos.get(src_oid) or [max(16, c_src.x()), max(16, c_src.y())])
+            p_dst = list(free_pos.get(dst_oid) or [max(16, c_dst.x()), max(16, c_dst.y())])
+            # Direct exact coordinate swap
+            free_pos[src_oid] = [int(p_dst[0]), int(p_dst[1])]
+            free_pos[dst_oid] = [int(p_src[0]), int(p_src[1])]
+            save_config(self.cfg)
+            self._relayout_cards()
+            self._log(
+                f"已直接互换自定义位置：{c_src.student_name} <-> {c_dst.student_name}（重启后保持不变）"
+            )
+            return
+
+        # Grid mode: direct index swap (other cards stay strictly in place!)
+        vis_keys = self._sorted_card_keys()
+        vis_oids = [self._card_order_id(self.cards[k]) for k in vis_keys]
         if src_oid not in vis_oids or dst_oid not in vis_oids:
             return
         src_idx = vis_oids.index(src_oid)
         dst_idx = vis_oids.index(dst_oid)
-        vis_oids.pop(src_idx)
-        vis_oids.insert(dst_idx, src_oid)
+        vis_oids[src_idx], vis_oids[dst_idx] = vis_oids[dst_idx], vis_oids[src_idx]
 
         # Keep any previously saved IDs that are not currently visible appended at the end
         old_saved = [x for x in (self.cfg.get("student_order") or []) if x not in vis_oids]
         self.cfg["student_order"] = vis_oids + old_saved
         save_config(self.cfg)
         self._relayout_cards()
-        self._log(f"已调整机位排序：{self.cards[src_key].student_name} 移动至 {self.cards[dst_key].student_name} 位置（重启后保持不变）")
+        self._log(
+            f"已直接互换机位位置：{self.cards[src_key].student_name} <-> {self.cards[dst_key].student_name}（重启后保持不变）"
+        )
+
+    def _on_card_dropped_on_canvas(self, src_key: str, x: int, y: int):
+        """Free-layout mode: place dragged card at arbitrary (x, y) coordinate on canvas (not bound to grid)."""
+        if not TeacherMainWindow._is_free_layout(self) or src_key not in self.cards:
+            return
+        card = self.cards[src_key]
+        oid = self._card_order_id(card)
+        nx = max(16, int(x))
+        ny = max(16, int(y))
+        free_pos = self.cfg.setdefault("student_free_positions", {})
+        free_pos[oid] = [nx, ny]
+        save_config(self.cfg)
+        card.move(nx, ny)
+        card.raise_()
+        self._update_free_canvas_bounds()
+        self._log(f"已自定义机位位置：{card.student_name} -> ({nx}, {ny})")
 
     def _reset_student_order(self):
         self.cfg["student_order"] = []
@@ -3593,12 +3761,68 @@ class TeacherMainWindow(QMainWindow):
                     unlock_password=self.cfg.get("unlock_password", "admin"),
                 )
 
+    def _find_free_slot(self, occupied: list[tuple[int, int]], cols: int) -> tuple[int, int]:
+        """Find first non-overlapping default slot (x, y) for a newly online student in free-layout mode."""
+        for slot in range(max(len(occupied) + 4, 24)):
+            cx = 20 + (slot % cols) * 258
+            cy = 18 + (slot // cols) * 206
+            clash = any(abs(cx - ox) < 220 and abs(cy - oy) < 170 for ox, oy in occupied)
+            if not clash:
+                return cx, cy
+        return 20, 18 + (len(occupied) // max(1, cols) + 1) * 206
+
+    def _update_free_canvas_bounds(self):
+        if not hasattr(self, "grid_host") or not hasattr(self, "scroll"):
+            return
+        max_r = max(600, self.scroll.viewport().width())
+        max_b = max(460, self.scroll.viewport().height())
+        for c in self.cards.values():
+            max_r = max(max_r, c.x() + c.width() + 180)
+            max_b = max(max_b, c.y() + c.height() + 180)
+        self.grid_host.setMinimumSize(max_r, max_b)
+
     def _relayout_cards(self):
         while self.grid_layout.count():
             self.grid_layout.takeAt(0)
         cols = max(2, (self.scroll.viewport().width() - 36) // 258)
+        if self._is_free_layout():
+            self.grid_host.free_layout_mode = True
+            self.grid_layout.setEnabled(False)
+            free_pos = self.cfg.setdefault("student_free_positions", {})
+            occupied: list[tuple[int, int]] = []
+            for k, c in self.cards.items():
+                oid = self._card_order_id(c)
+                if oid in free_pos and isinstance(free_pos[oid], (list, tuple)) and len(free_pos[oid]) == 2:
+                    occupied.append((int(free_pos[oid][0]), int(free_pos[oid][1])))
+            dirty = False
+            for ip in self._sorted_card_keys():
+                card = self.cards[ip]
+                oid = self._card_order_id(card)
+                pos = free_pos.get(oid)
+                if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                    nx, ny = max(16, int(pos[0])), max(16, int(pos[1]))
+                else:
+                    nx, ny = self._find_free_slot(occupied, cols)
+                    free_pos[oid] = [nx, ny]
+                    occupied.append((nx, ny))
+                    dirty = True
+                if card.parent() is not self.grid_host:
+                    card.setParent(self.grid_host)
+                card.move(nx, ny)
+                card.show()
+            if dirty:
+                save_config(self.cfg)
+            self._update_free_canvas_bounds()
+            self.grid_host.update()
+            return
+
+        self.grid_host.free_layout_mode = False
+        self.grid_host.setMinimumSize(0, 0)
+        self.grid_layout.setEnabled(True)
         for idx, ip in enumerate(self._sorted_card_keys()):
             self.grid_layout.addWidget(self.cards[ip], idx // cols, idx % cols)
+            self.cards[ip].show()
+        self.grid_host.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -3620,6 +3844,15 @@ class TeacherMainWindow(QMainWindow):
                         order.remove(alt)
                     else:
                         order[order.index(alt)] = mac_oid
+                    order_changed = True
+        free_pos = self.cfg.get("student_free_positions")
+        if isinstance(free_pos, dict) and free_pos:
+            for alt in (f"NAME:{raw_name}", f"IP:{ip}"):
+                if alt in free_pos:
+                    if mac_oid not in free_pos:
+                        free_pos[mac_oid] = free_pos.pop(alt)
+                    else:
+                        free_pos.pop(alt, None)
                     order_changed = True
         for alt in (f"NAME:{raw_name}", f"IP:{ip}"):
             self.chat_store.migrate_peer(alt, mac_oid)

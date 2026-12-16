@@ -427,7 +427,8 @@ def test_13_grid_selection_modes_and_custom_order_persistence():
         # 5. Drag-reorder custom sort & persistence across restart
         with patch.object(ta, "save_config", side_effect=lambda c: proto.save_config(c, cfg_file)):
             ta.TeacherMainWindow._on_card_reordered(dummy, "10.0.0.3", "10.0.0.1")
-        assert ta.TeacherMainWindow._sorted_card_keys(dummy) == ["10.0.0.3", "10.0.0.1", "10.0.0.2"]
+        # Direct SWAP (not insert!): dragging 10.0.0.3 onto 10.0.0.1 swaps them directly, keeping 10.0.0.2 in place!
+        assert ta.TeacherMainWindow._sorted_card_keys(dummy) == ["10.0.0.3", "10.0.0.2", "10.0.0.1"]
 
         # Simulate restart by reloading saved config into fresh window state
         reloaded_cfg = proto.load_config(cfg_file)
@@ -435,7 +436,7 @@ def test_13_grid_selection_modes_and_custom_order_persistence():
         dummy2.cfg = reloaded_cfg
         dummy2.cards = dummy.cards
         dummy2._card_order_id = ta.TeacherMainWindow._card_order_id
-        assert ta.TeacherMainWindow._sorted_card_keys(dummy2) == ["10.0.0.3", "10.0.0.1", "10.0.0.2"]
+        assert ta.TeacherMainWindow._sorted_card_keys(dummy2) == ["10.0.0.3", "10.0.0.2", "10.0.0.1"]
         for c in dummy.cards.values():
             c.close()
     print("[PASS 13] Grid single-select, Ctrl multi-select, Ctrl+A, blank-click deselect & persistent drag-reorder verified")
@@ -1138,6 +1139,84 @@ def test_21_dual_remarks_teacher_both_and_student_isolation():
     print("[PASS 21] Dual remarks (Teacher sees BOTH remarks; Students ONLY see student self-remarks) verified")
 
 
+def test_22_free_layout_mode_and_direct_swap_both_modes():
+    """Verify Teacher custom free-position canvas (non-grid) + direct SWAP in BOTH Grid and Free modes + persistence."""
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtWidgets import QGridLayout, QScrollArea
+    import teacher.teacher_app as ta
+
+    with tempfile.TemporaryDirectory(prefix="cc_free_layout_") as tmp:
+        cfg_file = Path(tmp) / "cfg.json"
+        scroll = QScrollArea()
+        scroll.resize(900, 600)
+        canvas = ta._StudentGridCanvas()
+        grid_lay = QGridLayout(canvas)
+        scroll.setWidget(canvas)
+
+        dummy = MagicMock(spec=ta.TeacherMainWindow)
+        dummy.cfg = proto.load_config(cfg_file)
+        dummy.cfg["student_layout_mode"] = "grid"
+        dummy.cfg["student_order"] = []
+        dummy.cfg["student_free_positions"] = {}
+        dummy.scroll = scroll
+        dummy.grid_host = canvas
+        dummy.grid_layout = grid_lay
+        dummy.btn_layout_mode = None
+        dummy.cards = {
+            "10.0.0.1": ta.StudentCard("10.0.0.1", "A", online=True, mac="AA:BB:CC:11:11:01"),
+            "10.0.0.2": ta.StudentCard("10.0.0.2", "B", online=True, mac="AA:BB:CC:11:11:02"),
+            "10.0.0.3": ta.StudentCard("10.0.0.3", "C", online=True, mac="AA:BB:CC:11:11:03"),
+            "10.0.0.4": ta.StudentCard("10.0.0.4", "D", online=True, mac="AA:BB:CC:11:11:04"),
+        }
+        dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._is_free_layout = lambda: ta.TeacherMainWindow._is_free_layout(dummy)
+        dummy._sorted_card_keys = lambda: ta.TeacherMainWindow._sorted_card_keys(dummy)
+        dummy._find_free_slot = lambda occ, cols: ta.TeacherMainWindow._find_free_slot(dummy, occ, cols)
+        dummy._update_free_canvas_bounds = lambda: ta.TeacherMainWindow._update_free_canvas_bounds(dummy)
+        dummy._relayout_cards = lambda: ta.TeacherMainWindow._relayout_cards(dummy)
+        dummy._refresh_layout_mode_btn = lambda: None
+
+        with patch.object(ta, "save_config", side_effect=lambda c: proto.save_config(c, cfg_file)):
+            # 1. Grid mode: direct SWAP between 10.0.0.1 and 10.0.0.4 -> 2 and 3 MUST NOT shift!
+            ta.TeacherMainWindow._on_card_reordered(dummy, "10.0.0.1", "10.0.0.4")
+            assert dummy._sorted_card_keys() == ["10.0.0.4", "10.0.0.2", "10.0.0.3", "10.0.0.1"]
+
+            # 2. Switch to FREE layout mode (non-grid) -> seeds initial positions & enables free canvas
+            ta.TeacherMainWindow._set_layout_mode(dummy, "free")
+            assert dummy.cfg["student_layout_mode"] == "free"
+            assert canvas.free_layout_mode is True
+            assert not grid_lay.isEnabled()
+
+            # 3. Drop card 10.0.0.2 at arbitrary non-grid position (437, 319) & card 10.0.0.3 at (781, 145)
+            ta.TeacherMainWindow._on_card_dropped_on_canvas(dummy, "10.0.0.2", 437, 319)
+            ta.TeacherMainWindow._on_card_dropped_on_canvas(dummy, "10.0.0.3", 781, 145)
+            assert dummy.cards["10.0.0.2"].pos().x() == 437 and dummy.cards["10.0.0.2"].pos().y() == 319
+            assert dummy.cards["10.0.0.3"].pos().x() == 781 and dummy.cards["10.0.0.3"].pos().y() == 145
+
+            # 4. Free mode: drag 10.0.0.2 onto 10.0.0.3 -> DIRECT SWAP of exact (x, y) coordinates!
+            p1_before = (dummy.cards["10.0.0.1"].x(), dummy.cards["10.0.0.1"].y())
+            ta.TeacherMainWindow._on_card_reordered(dummy, "10.0.0.2", "10.0.0.3")
+            assert (dummy.cards["10.0.0.2"].x(), dummy.cards["10.0.0.2"].y()) == (781, 145)
+            assert (dummy.cards["10.0.0.3"].x(), dummy.cards["10.0.0.3"].y()) == (437, 319)
+            assert (dummy.cards["10.0.0.1"].x(), dummy.cards["10.0.0.1"].y()) == p1_before
+
+            # 5. Restart persistence check: reloaded config preserves free mode & exact swapped coordinates!
+            reloaded = proto.load_config(cfg_file)
+            assert reloaded["student_layout_mode"] == "free"
+            assert reloaded["student_free_positions"]["MAC:AA:BB:CC:11:11:02"] == [781, 145]
+            assert reloaded["student_free_positions"]["MAC:AA:BB:CC:11:11:03"] == [437, 319]
+
+            # 6. Switch back to grid mode cleanly re-enables QGridLayout
+            ta.TeacherMainWindow._set_layout_mode(dummy, "grid")
+            assert canvas.free_layout_mode is False
+            assert grid_lay.isEnabled()
+
+        for c in dummy.cards.values():
+            c.close()
+        scroll.close()
+    print("[PASS 22] Teacher free-position canvas (non-grid) + direct SWAP in BOTH Grid & Free modes verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1161,7 +1240,8 @@ def main():
     test_19_popup_translucent_homework_close_and_dock_zero_drift()
     test_20_free_teaming_class_visibility_and_teammate_chat()
     test_21_dual_remarks_teacher_both_and_student_isolation()
-    print("\n=== ALL 21 REGRESSION TESTS PASSED (v7.12 FULLY VERIFIED) ===")
+    test_22_free_layout_mode_and_direct_swap_both_modes()
+    print("\n=== ALL 22 REGRESSION TESTS PASSED (v7.13 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
