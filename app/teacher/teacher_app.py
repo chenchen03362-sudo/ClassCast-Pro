@@ -1,11 +1,13 @@
 import ctypes
 import os
+import random
 import socket
 import sys
 import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -49,6 +51,7 @@ from common.chat_store import ChatHistoryStore
 from common.platform_utils import IS_MAC, IS_WIN, acquire_single_instance, open_path_in_os
 from common.protocol import (
     APP_VERSION,
+    GROUP_PALETTE,
     MulticastControlSender,
     channel_to_multicast_ip,
     detect_lan_ip,
@@ -65,6 +68,7 @@ from teacher.dialogs import (
     DistributeSelectDialog,
     FileTransferProgressDialog,
     FloatingStudentMsgPopup,
+    GroupingDialog,
     OpenTargetDialog,
     PollDialog,
     PowerControlDialog,
@@ -90,6 +94,7 @@ class _UiSignals(QObject):
     poll_vote_received = Signal(dict)
     transfer_progress_received = Signal(dict)
     student_chat_received = Signal(dict)
+    group_draw_received = Signal(dict)
     media_stats = Signal(dict)
     media_stopped = Signal(str)
     rec_stats = Signal(dict)
@@ -135,6 +140,8 @@ class StudentCard(QFrame):
         self.hand_raised = False
         self.hand_msg = ""
         self.unread_chat_count = 0
+        self.group_name = ""
+        self.group_color = ""
         self._drag_start_pos: QPoint | None = None
         self._drop_hover = False
         self.setFixedSize(242, 190)
@@ -173,6 +180,10 @@ class StudentCard(QFrame):
         self.title_lbl.setStyleSheet("font-weight: 600; color: #1D1D1F; font-size: 13px; background: transparent;")
         title_row.addWidget(self.title_lbl, 1)
 
+        self.group_lbl = QLabel("")
+        self.group_lbl.setVisible(False)
+        title_row.addWidget(self.group_lbl)
+
         self.badge_lbl = QLabel("")
         self.badge_lbl.setVisible(False)
         title_row.addWidget(self.badge_lbl)
@@ -190,6 +201,19 @@ class StudentCard(QFrame):
     def set_selected(self, sel: bool):
         self.selected = sel
         self._refresh_style()
+
+    def set_group_badge(self, group_name: str, color_hex: str = "#007AFF"):
+        self.group_name = str(group_name or "").strip()
+        self.group_color = str(color_hex or "#007AFF")
+        if self.group_name:
+            self.group_lbl.setText(self.group_name)
+            self.group_lbl.setStyleSheet(
+                f"background: {self.group_color}; color: #FFFFFF; border-radius: 6px; "
+                f"padding: 1px 6px; font-size: 10px; font-weight: 700;"
+            )
+            self.group_lbl.setVisible(True)
+        else:
+            self.group_lbl.setVisible(False)
 
     def set_unread_chat_count(self, count: int):
         self.unread_chat_count = max(0, int(count))
@@ -460,6 +484,8 @@ class TeacherMainWindow(QMainWindow):
             self.cfg["known_students"] = {}
         if not isinstance(self.cfg.get("student_order"), list):
             self.cfg["student_order"] = []
+        if not isinstance(self.cfg.get("active_grouping"), dict):
+            self.cfg["active_grouping"] = {"active": False}
         # Remove Teacher PC's own IP from known_students if it was ever recorded accidentally
         my_tip = self.cfg.get("teacher_ip", "")
         if my_tip:
@@ -480,6 +506,7 @@ class TeacherMainWindow(QMainWindow):
         self.sig.poll_vote_received.connect(self._on_poll_vote)
         self.sig.transfer_progress_received.connect(self._on_transfer_progress)
         self.sig.student_chat_received.connect(self._on_student_chat_received)
+        self.sig.group_draw_received.connect(self._on_group_draw_received)
         self.sig.media_stats.connect(self._on_media_stats)
         self.sig.media_stopped.connect(self._on_media_stopped)
         self.sig.rec_stats.connect(self._on_rec_stats)
@@ -504,6 +531,9 @@ class TeacherMainWindow(QMainWindow):
         self._raised_hands: set[str] = set()
         self._open_remote_dialogs: dict[str, RemoteControlDialog] = {}
         self._poll_dlg: PollDialog | None = None
+        self._group_dlg: GroupingDialog | None = None
+        self._group_lock = threading.Lock()
+        self._group_synced_ips: set[str] = set()
         self._transfer_dlgs: dict[str, FileTransferProgressDialog] = {}
         self.chat_store = ChatHistoryStore("teacher_chat_history.json")
         self._chat_dlgs: dict[str, TeacherChatDialog] = {}  # peer_key -> dialog
@@ -526,6 +556,8 @@ class TeacherMainWindow(QMainWindow):
             on_poll_vote=lambda v: self.sig.poll_vote_received.emit(v),
             on_transfer_progress=lambda p: self.sig.transfer_progress_received.emit(p),
             on_student_chat=lambda m: self.sig.student_chat_received.emit(m),
+            on_group_draw=self._handle_http_group_draw,
+            get_group_session_id=self._get_active_group_session_id,
             upload_dir=self.homework_dir,
             channel=self.channel,
             teacher_ip=self.cfg["teacher_ip"],
@@ -558,6 +590,7 @@ class TeacherMainWindow(QMainWindow):
         self._build_ui()
         self._build_tray()
         self._load_offline_cards_from_known()
+        self._refresh_group_ui()
 
         # Periodically prune offline students (>15s no heartbeat) & announce teacher presence
         self._timer = QTimer(self)
@@ -654,9 +687,14 @@ class TeacherMainWindow(QMainWindow):
         bar1.addWidget(self._make_divider())
 
         self.poll_btn = QPushButton("课堂投票")
-        self.poll_btn.setToolTip("向学生发起自定义单选/多选投票并实时查看统计")
+        self.poll_btn.setToolTip("向学生发起自定义单选/多选投票（支持默认与自定义预设）并实时查看统计")
         self.poll_btn.clicked.connect(self._open_poll_dialog)
         bar1.addWidget(self.poll_btn)
+
+        self.group_btn = QPushButton("随机分组")
+        self.group_btn.setToolTip("课堂临时作业随机分组（支持老师一键动画分组、学生转盘抽组，重启保持，随时解除）")
+        self.group_btn.clicked.connect(self._open_grouping_dialog)
+        bar1.addWidget(self.group_btn)
 
         self.msg_btn = QPushButton("发消息")
         self.msg_btn.setToolTip("向选中（或全班）学生发送置顶弹窗通知消息")
@@ -1389,12 +1427,307 @@ class TeacherMainWindow(QMainWindow):
             self.ctrl_sender.send("CLOSE_POLL", ["ALL"], repeat=2, poll_id=poll_id)
             self._log("已结束当前课堂投票。")
 
-        self._poll_dlg = PollDialog(_launch, _close, max(1, len(self.cards)), self._resolve_student_name, self)
+        self._poll_dlg = PollDialog(
+            _launch,
+            _close,
+            max(1, len(self.cards)),
+            self._resolve_student_name,
+            self,
+            cfg=self.cfg,
+        )
         self._poll_dlg.show()
 
     def _on_poll_vote(self, vote: dict):
         if self._poll_dlg is not None:
             self._poll_dlg.record_vote(vote)
+
+    # ---- Temporary Homework Random Grouping (Auto-Shuffle + Student Wheel Draw, Persisted Across Restarts) ----
+    def _get_active_group_session_id(self) -> str:
+        with self._group_lock:
+            st = self.cfg.get("active_grouping") or {}
+            return str(st.get("session_id") or "") if st.get("active") else ""
+
+    def _get_group_participants(self) -> list[tuple[str, str, str]]:
+        """Return list of (stable_oid, ip, display_name) for currently online students (or selected online students)."""
+        online_sel = [k for k in self.selected_ips if k in self.cards and self.cards[k].online]
+        keys = online_sel if online_sel else [k for k, c in self.cards.items() if c.online]
+        out: list[tuple[str, str, str]] = []
+        for k in keys:
+            c = self.cards[k]
+            out.append((self._card_order_id(c), c.ip, c.student_name))
+        return out
+
+    def _group_members_names(self, st: dict, group_idx: int) -> list[str]:
+        assignments = st.get("assignments") or {}
+        meta = st.get("student_meta") or {}
+        online_map = {self._card_order_id(c): c.student_name for c in self.cards.values()}
+        mems = []
+        for oid, gi in assignments.items():
+            if int(gi) == int(group_idx):
+                mems.append(online_map.get(oid) or str((meta.get(oid) or {}).get("name") or oid))
+        return mems
+
+    def _refresh_group_ui(self):
+        with self._group_lock:
+            st = dict(self.cfg.get("active_grouping") or {})
+        active = bool(st.get("active"))
+        gnames = list(st.get("group_names") or [])
+        assignments = dict(st.get("assignments") or {})
+        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+
+        if active:
+            self.group_btn.setText(f"分组中 ({gcount}组)")
+            self.group_btn.setStyleSheet(
+                "QPushButton { background: #EAF3FF; color: #007AFF; border: 1px solid #007AFF; font-weight: 600; }"
+                "QPushButton:hover { background: #D9EBFF; }"
+            )
+        else:
+            self.group_btn.setText("随机分组")
+            self.group_btn.setStyleSheet("")
+
+        for card in self.cards.values():
+            if not active:
+                card.set_group_badge("", "")
+                continue
+            oid = self._card_order_id(card)
+            if oid in assignments:
+                gi = int(assignments[oid])
+                gn = gnames[gi] if 0 <= gi < len(gnames) else f"第 {gi + 1} 组"
+                col = GROUP_PALETTE[gi % len(GROUP_PALETTE)]
+                card.set_group_badge(gn, col)
+            else:
+                card.set_group_badge("", "")
+
+    def _open_grouping_dialog(self):
+        if self._group_dlg is not None and self._group_dlg.isVisible():
+            self._group_dlg.refresh_from_state()
+            self._group_dlg.raise_()
+            self._group_dlg.activateWindow()
+            return
+        dlg = GroupingDialog(
+            get_state=lambda: dict(self.cfg.get("active_grouping") or {}),
+            get_participants=self._get_group_participants,
+            on_auto_group=self._perform_auto_grouping,
+            on_start_student_draw=self._start_student_draw_grouping,
+            on_fill_remaining=self._fill_remaining_group_students,
+            on_disband=self._disband_grouping,
+            parent=self,
+        )
+        self._group_dlg = dlg
+        dlg.show()
+
+    def _perform_auto_grouping(self, group_count: int, group_names: list[str]) -> dict:
+        parts = self._get_group_participants()
+        if not parts:
+            return {}
+        n = max(2, min(12, int(group_count)))
+        names = [group_names[i] if i < len(group_names) else f"第 {i + 1} 组" for i in range(n)]
+        colors = [GROUP_PALETTE[i % len(GROUP_PALETTE)] for i in range(n)]
+        shuffled = list(parts)
+        random.SystemRandom().shuffle(shuffled)
+
+        assignments: dict[str, int] = {}
+        meta: dict[str, dict] = {}
+        for idx, (oid, ip, disp) in enumerate(shuffled):
+            gi = idx % n
+            assignments[oid] = gi
+            meta[oid] = {"ip": ip, "name": disp}
+
+        sid = uuid.uuid4().hex[:10]
+        state = {
+            "active": True,
+            "session_id": sid,
+            "mode": "teacher_auto",
+            "group_count": n,
+            "group_names": names,
+            "assignments": assignments,
+            "student_meta": meta,
+            "created_ts": time.time(),
+        }
+        with self._group_lock:
+            self.cfg["active_grouping"] = state
+            save_config(self.cfg)
+            self._group_synced_ips = {ip for _oid, ip, _d in shuffled}
+
+        self._refresh_group_ui()
+        # Push reveal animation with group assignment & teammate list to every assigned student!
+        for oid, ip, _disp in shuffled:
+            gi = assignments[oid]
+            self.ctrl_sender.send(
+                "GROUP_ASSIGNED",
+                [ip],
+                repeat=3,
+                session_id=sid,
+                group_index=gi,
+                group_name=names[gi],
+                group_color=colors[gi],
+                group_names=names,
+                group_colors=colors,
+                members=self._group_members_names(state, gi),
+                animate=True,
+            )
+        self._log(f"[随机分组] 已一键自动分成 {n} 组（共 {len(shuffled)} 名学生，状态已保存）")
+        return state
+
+    def _start_student_draw_grouping(self, group_count: int, group_names: list[str]) -> dict:
+        parts = self._get_group_participants()
+        if not parts:
+            return {}
+        n = max(2, min(12, int(group_count)))
+        names = [group_names[i] if i < len(group_names) else f"第 {i + 1} 组" for i in range(n)]
+        colors = [GROUP_PALETTE[i % len(GROUP_PALETTE)] for i in range(n)]
+        sid = uuid.uuid4().hex[:10]
+        state = {
+            "active": True,
+            "session_id": sid,
+            "mode": "student_draw",
+            "group_count": n,
+            "group_names": names,
+            "assignments": {},
+            "student_meta": {oid: {"ip": ip, "name": disp} for oid, ip, disp in parts},
+            "created_ts": time.time(),
+        }
+        with self._group_lock:
+            self.cfg["active_grouping"] = state
+            save_config(self.cfg)
+            self._group_synced_ips = {ip for _oid, ip, _d in parts}
+
+        self._refresh_group_ui()
+        draw_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/group_draw"
+        target_ips = [ip for _oid, ip, _d in parts]
+        self.ctrl_sender.send(
+            "GROUP_DRAW_OPEN",
+            target_ips,
+            repeat=3,
+            session_id=sid,
+            group_names=names,
+            group_colors=colors,
+            draw_url=draw_url,
+        )
+        self._log(f"[随机分组] 已向 {len(target_ips)} 台学生机发起转盘抽组（共 {n} 组，等待学生点击抽签）")
+        return state
+
+    def _fill_remaining_group_students(self) -> dict:
+        parts = self._get_group_participants()
+        newly_assigned: list[tuple[str, str, int]] = []
+        with self._group_lock:
+            st = self.cfg.get("active_grouping") or {}
+            if not st.get("active"):
+                return {}
+            n = max(2, int(st.get("group_count", 4)))
+            names = list(st.get("group_names") or [f"第 {i + 1} 组" for i in range(n)])
+            colors = [GROUP_PALETTE[i % len(GROUP_PALETTE)] for i in range(n)]
+            assignments = st.setdefault("assignments", {})
+            meta = st.setdefault("student_meta", {})
+            rng = random.SystemRandom()
+            undrawn = [(oid, ip, disp) for oid, ip, disp in parts if oid not in assignments]
+            rng.shuffle(undrawn)
+            for oid, ip, disp in undrawn:
+                counts = [sum(1 for g in assignments.values() if int(g) == i) for i in range(n)]
+                min_c = min(counts)
+                eligible = [i for i in range(n) if counts[i] == min_c]
+                gi = rng.choice(eligible)
+                assignments[oid] = gi
+                meta[oid] = {"ip": ip, "name": disp}
+                newly_assigned.append((oid, ip, gi))
+            if newly_assigned:
+                save_config(self.cfg)
+            sid = str(st.get("session_id") or "")
+            st_copy = dict(st)
+
+        self._refresh_group_ui()
+        for _oid, ip, gi in newly_assigned:
+            self.ctrl_sender.send(
+                "GROUP_ASSIGNED",
+                [ip],
+                repeat=3,
+                session_id=sid,
+                group_index=gi,
+                group_name=names[gi],
+                group_color=colors[gi],
+                group_names=names,
+                group_colors=colors,
+                members=self._group_members_names(st_copy, gi),
+                animate=True,
+            )
+        if newly_assigned:
+            self._log(f"[随机分组] 已为 {len(newly_assigned)} 名未抽签学生自动补分进组。")
+        return st_copy
+
+    def _disband_grouping(self):
+        with self._group_lock:
+            self.cfg["active_grouping"] = {"active": False}
+            save_config(self.cfg)
+            self._group_synced_ips.clear()
+        self._refresh_group_ui()
+        self.ctrl_sender.send("GROUP_DISBAND", ["ALL"], repeat=3)
+        self._log("[随机分组] 已解除临时分组，全班学生端已同步恢复自由状态。")
+
+    def _handle_http_group_draw(self, req: dict) -> dict:
+        """Thread-safe balanced random group assignment endpoint for Student wheel draw."""
+        ip = str(req.get("ip") or "").strip()
+        raw_name = str(req.get("name") or ip).strip()
+        mac = normalize_mac(str(req.get("mac") or ""))
+        req_sid = str(req.get("session_id") or "")
+        oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
+        disp_name = self._resolve_student_name(ip, raw_name)
+
+        with self._group_lock:
+            st = self.cfg.get("active_grouping") or {}
+            if not st.get("active"):
+                return {"ok": False, "error": "老师尚未开启分组或分组已解除"}
+            sid = str(st.get("session_id") or "")
+            if req_sid and req_sid != sid:
+                return {"ok": False, "error": "该分组场次已更新，请等待新窗口"}
+            n = max(2, int(st.get("group_count", 4)))
+            names = list(st.get("group_names") or [f"第 {i + 1} 组" for i in range(n)])
+            colors = [GROUP_PALETTE[i % len(GROUP_PALETTE)] for i in range(n)]
+            assignments = st.setdefault("assignments", {})
+            meta = st.setdefault("student_meta", {})
+
+            is_new = False
+            if oid in assignments:
+                gi = int(assignments[oid])
+            else:
+                # Balanced uniform random selection among least-filled groups
+                counts = [sum(1 for g in assignments.values() if int(g) == i) for i in range(n)]
+                min_c = min(counts)
+                eligible = [i for i in range(n) if counts[i] == min_c]
+                gi = random.SystemRandom().choice(eligible)
+                assignments[oid] = gi
+                meta[oid] = {"ip": ip, "name": disp_name}
+                save_config(self.cfg)
+                is_new = True
+
+            members = self._group_members_names(st, gi)
+            res = {
+                "ok": True,
+                "session_id": sid,
+                "group_index": gi,
+                "group_name": names[gi],
+                "group_color": colors[gi],
+                "group_names": names,
+                "group_colors": colors,
+                "members": members,
+                "student_name": disp_name,
+                "ip": ip,
+                "oid": oid,
+                "is_new": is_new,
+            }
+        self.sig.group_draw_received.emit(res)
+        return res
+
+    def _on_group_draw_received(self, res: dict):
+        self._refresh_group_ui()
+        if res.get("is_new"):
+            self._log(f"[学生抽组] {res.get('student_name')} ({res.get('ip')}) 抽中了【{res.get('group_name')}】")
+        if self._group_dlg is not None and self._group_dlg.isVisible():
+            self._group_dlg.on_live_student_drawn(
+                str(res.get("student_name") or ""),
+                int(res.get("group_index", 0)),
+                str(res.get("group_name") or ""),
+                str(res.get("group_color") or "#007AFF"),
+            )
 
     def _open_send_message(self, targets_override: list[str] | None = None):
         targets = targets_override if isinstance(targets_override, list) else self._get_targets()
@@ -2464,6 +2797,48 @@ class TeacherMainWindow(QMainWindow):
                 self._log(f"[更新完成] {disp_name} ({ip}) 已从 {upd_rec.get('from_ver', '旧版')} 成功升级至 {cur_ver}！")
 
         self.cards[ip].update_info(info, display_name=disp_name)
+
+        # Keep temporary grouping badge & student state synced across reconnects / restarts
+        with self._group_lock:
+            grp_st = dict(self.cfg.get("active_grouping") or {})
+        if grp_st.get("active"):
+            oid = self._card_order_id(self.cards[ip])
+            gnames = list(grp_st.get("group_names") or [])
+            gcount = max(2, int(grp_st.get("group_count", len(gnames) or 4)))
+            colors = [GROUP_PALETTE[i % len(GROUP_PALETTE)] for i in range(gcount)]
+            assignments = grp_st.get("assignments") or {}
+            sid = str(grp_st.get("session_id") or "")
+            if oid in assignments:
+                gi = int(assignments[oid])
+                gn = gnames[gi] if 0 <= gi < len(gnames) else f"第 {gi + 1} 组"
+                col = colors[gi % len(colors)]
+                self.cards[ip].set_group_badge(gn, col)
+                if ip not in self._group_synced_ips:
+                    self._group_synced_ips.add(ip)
+                    self.ctrl_sender.send(
+                        "GROUP_SYNC",
+                        [ip],
+                        repeat=2,
+                        session_id=sid,
+                        group_index=gi,
+                        group_name=gn,
+                        group_color=col,
+                        members=self._group_members_names(grp_st, gi),
+                    )
+            elif grp_st.get("mode") == "student_draw" and ip not in self._group_synced_ips:
+                self._group_synced_ips.add(ip)
+                self.ctrl_sender.send(
+                    "GROUP_DRAW_OPEN",
+                    [ip],
+                    repeat=2,
+                    session_id=sid,
+                    group_names=gnames,
+                    group_colors=colors,
+                    draw_url=f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/group_draw",
+                )
+        else:
+            self.cards[ip].set_group_badge("", "")
+
         if need_relayout:
             self._relayout_cards()
         self._refresh_online_label()
@@ -2538,6 +2913,19 @@ class TeacherMainWindow(QMainWindow):
                     order_changed = True
         for alt in (f"NAME:{raw_name}", f"IP:{ip}"):
             self.chat_store.migrate_peer(alt, mac_oid)
+        # Upgrade any active grouping key from NAME/IP to stable MAC key so restarts preserve group assignment!
+        with self._group_lock:
+            grp_st = self.cfg.get("active_grouping")
+            if isinstance(grp_st, dict) and grp_st.get("active"):
+                asgn = grp_st.get("assignments") or {}
+                meta = grp_st.get("student_meta") or {}
+                for alt in (f"NAME:{raw_name}", f"IP:{ip}"):
+                    if alt in asgn and mac_oid not in asgn:
+                        asgn[mac_oid] = asgn.pop(alt)
+                        order_changed = True
+                    if alt in meta and mac_oid not in meta:
+                        meta[mac_oid] = meta.pop(alt)
+                        order_changed = True
         known = self.cfg.setdefault("known_students", {})
         prev = known.get(mac)
         if order_changed or not prev or prev.get("ip") != ip or prev.get("name") != raw_name:

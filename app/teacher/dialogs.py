@@ -1,12 +1,15 @@
+import copy
+import math
 import os
+import random
 import sys
 import time
 import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -15,6 +18,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGridLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -36,6 +40,8 @@ from PySide6.QtWidgets import (
 from common.platform_utils import IS_MAC, open_path_in_os
 from common.protocol import (
     APP_VERSION,
+    DEFAULT_POLL_PRESETS,
+    GROUP_PALETTE,
     channel_to_multicast_ip,
     get_app_root,
     normalize_mac,
@@ -579,27 +585,71 @@ class UnifiedSettingsDialog(QDialog):
 
 
 class PollDialog(QDialog):
-    """Custom classroom poll creator + real-time live voting results."""
+    """Custom classroom poll creator with editable persistent presets + real-time live voting results."""
 
-    def __init__(self, on_launch_poll, on_close_poll, total_students: int, alias_resolver, parent=None):
+    def __init__(self, on_launch_poll, on_close_poll, total_students: int, alias_resolver, parent=None, cfg: dict | None = None):
         super().__init__(parent)
         self.on_launch_poll = on_launch_poll
         self.on_close_poll = on_close_poll
         self.total_students = max(1, total_students)
         self.alias_resolver = alias_resolver
+        self.cfg: dict = cfg if isinstance(cfg, dict) else {}
         self.active_poll_id: str | None = None
         self.options_list: list[str] = []
         self.votes: dict[str, tuple[str, list[int]]] = {}  # ip -> (display_name, [choice_indices])
         self.option_edits: list[QLineEdit] = []
         self.result_bars: list[tuple[QProgressBar, QLabel]] = []
+        self._init_presets()
 
         self.setWindowTitle("课堂自定义投票")
-        self.resize(580, 560)
+        self.resize(620, 620)
         self.setStyleSheet(DARK_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
+
+        # Editable Preset Selector Bar
+        preset_card = QFrame()
+        preset_card.setObjectName("Card")
+        play = QVBoxLayout(preset_card)
+        play.setContentsMargins(12, 10, 12, 10)
+        play.setSpacing(8)
+
+        prow1 = QHBoxLayout()
+        prow1.setSpacing(8)
+        prow1.addWidget(QLabel("<b>常用预设：</b>"))
+        self.cmb_preset = QComboBox()
+        self.cmb_preset.currentIndexChanged.connect(self._on_preset_selected)
+        prow1.addWidget(self.cmb_preset, 1)
+
+        self.btn_set_def = QPushButton("设为默认")
+        self.btn_set_def.setToolTip("将当前选中的预设设为打开课堂投票时的默认预填项")
+        self.btn_set_def.clicked.connect(self._on_set_default_preset)
+        prow1.addWidget(self.btn_set_def)
+        play.addLayout(prow1)
+
+        prow2 = QHBoxLayout()
+        prow2.setSpacing(6)
+        self.btn_upd_preset = QPushButton("保存修改到当前预设")
+        self.btn_upd_preset.setToolTip("将下方修改后的题目、单多选与选项覆盖保存到当前选中的预设")
+        self.btn_upd_preset.clicked.connect(self._on_update_preset_clicked)
+        prow2.addWidget(self.btn_upd_preset)
+
+        self.btn_new_preset = QPushButton("另存为新预设...")
+        self.btn_new_preset.clicked.connect(self._on_save_new_preset_clicked)
+        prow2.addWidget(self.btn_new_preset)
+
+        self.btn_del_preset = QPushButton("删除预设")
+        self.btn_del_preset.clicked.connect(self._on_delete_preset_clicked)
+        prow2.addWidget(self.btn_del_preset)
+
+        self.btn_rst_preset = QPushButton("恢复默认预设")
+        self.btn_rst_preset.clicked.connect(self._on_reset_presets_clicked)
+        prow2.addWidget(self.btn_rst_preset)
+        prow2.addStretch()
+        play.addLayout(prow2)
+        root.addWidget(preset_card)
 
         # Composer section
         comp = QFrame()
@@ -632,9 +682,6 @@ class PollDialog(QDialog):
         self.opt_box.setSpacing(6)
         clay.addLayout(self.opt_box)
 
-        for default_txt in ["已完成，跟得上", "正在做，还需要几分钟", "遇到问题，需要老师演示"]:
-            self._add_option_row(default_txt)
-
         act_row = QHBoxLayout()
         self.btn_start = QPushButton("向学生发起投票")
         self.btn_start.setObjectName("PrimaryBtn")
@@ -664,6 +711,173 @@ class PollDialog(QDialog):
         self.res_lay.setSpacing(8)
         scroll.setWidget(self.res_host)
         root.addWidget(scroll, 1)
+
+        # Populate presets & auto-load the configured default preset
+        self._refresh_preset_combo(select_idx=self.default_preset_idx)
+        self.load_preset(self.default_preset_idx)
+
+    def _init_presets(self):
+        raw = self.cfg.get("poll_presets")
+        if isinstance(raw, list) and raw:
+            valid = []
+            for p in raw:
+                if isinstance(p, dict) and p.get("question") and isinstance(p.get("options"), list) and len(p["options"]) >= 2:
+                    valid.append({
+                        "title": str(p.get("title") or p["question"][:14]),
+                        "question": str(p["question"]),
+                        "multi": bool(p.get("multi", False)),
+                        "options": [str(o) for o in p["options"][:8]],
+                    })
+            self.presets: list[dict] = valid if valid else copy.deepcopy(DEFAULT_POLL_PRESETS)
+        else:
+            self.presets = copy.deepcopy(DEFAULT_POLL_PRESETS)
+        idx = int(self.cfg.get("default_poll_preset_idx", 0) or 0)
+        self.default_preset_idx: int = idx if 0 <= idx < len(self.presets) else 0
+
+    def _persist_presets(self):
+        self.cfg["poll_presets"] = copy.deepcopy(self.presets)
+        self.cfg["default_poll_preset_idx"] = self.default_preset_idx
+        if self.cfg:
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+
+    def _refresh_preset_combo(self, select_idx: int | None = None):
+        target_idx = self.cmb_preset.currentIndex() if select_idx is None else select_idx
+        self.cmb_preset.blockSignals(True)
+        self.cmb_preset.clear()
+        for i, p in enumerate(self.presets):
+            tag = " [默认]" if i == self.default_preset_idx else ""
+            kind = "多选" if p.get("multi") else "单选"
+            self.cmb_preset.addItem(f"{p['title']} ({kind}){tag}")
+        if 0 <= target_idx < len(self.presets):
+            self.cmb_preset.setCurrentIndex(target_idx)
+        elif self.presets:
+            self.cmb_preset.setCurrentIndex(0)
+        self.cmb_preset.blockSignals(False)
+        self.btn_del_preset.setEnabled(len(self.presets) > 1)
+
+    def _on_preset_selected(self, idx: int):
+        if 0 <= idx < len(self.presets):
+            self.load_preset(idx)
+
+    def load_preset(self, idx: int):
+        if not (0 <= idx < len(self.presets)):
+            return
+        p = self.presets[idx]
+        self.ed_q.setText(str(p.get("question", "")))
+        if p.get("multi"):
+            self.rb_multi.setChecked(True)
+        else:
+            self.rb_single.setChecked(True)
+        # Clear current option rows & rebuild exactly matching preset options
+        while self.option_edits:
+            ed = self.option_edits.pop()
+            self.opt_box.removeWidget(ed)
+            ed.deleteLater()
+        for opt in (p.get("options") or ["选项 A", "选项 B"])[:8]:
+            self._add_option_row(str(opt))
+
+    def _collect_current_form(self) -> tuple[str, bool, list[str]] | None:
+        q = self.ed_q.text().strip()
+        opts = [ed.text().strip() for ed in self.option_edits if ed.text().strip()]
+        if not q or len(opts) < 2:
+            return None
+        return q, self.rb_multi.isChecked(), opts
+
+    def update_current_preset(self) -> bool:
+        idx = self.cmb_preset.currentIndex()
+        data = self._collect_current_form()
+        if not (0 <= idx < len(self.presets)) or data is None:
+            return False
+        q, multi, opts = data
+        self.presets[idx]["question"] = q
+        self.presets[idx]["multi"] = multi
+        self.presets[idx]["options"] = opts
+        self._persist_presets()
+        self._refresh_preset_combo(select_idx=idx)
+        return True
+
+    def save_as_new_preset(self, title: str) -> bool:
+        clean_title = str(title or "").strip()
+        data = self._collect_current_form()
+        if not clean_title or data is None:
+            return False
+        q, multi, opts = data
+        self.presets.append({"title": clean_title, "question": q, "multi": multi, "options": opts})
+        new_idx = len(self.presets) - 1
+        self._persist_presets()
+        self._refresh_preset_combo(select_idx=new_idx)
+        return True
+
+    def set_default_preset(self, idx: int) -> bool:
+        if not (0 <= idx < len(self.presets)):
+            return False
+        self.default_preset_idx = idx
+        self._persist_presets()
+        self._refresh_preset_combo(select_idx=idx)
+        return True
+
+    def delete_current_preset(self) -> bool:
+        idx = self.cmb_preset.currentIndex()
+        if len(self.presets) <= 1 or not (0 <= idx < len(self.presets)):
+            return False
+        self.presets.pop(idx)
+        if self.default_preset_idx >= len(self.presets):
+            self.default_preset_idx = 0
+        elif idx < self.default_preset_idx:
+            self.default_preset_idx -= 1
+        next_idx = min(idx, len(self.presets) - 1)
+        self._persist_presets()
+        self._refresh_preset_combo(select_idx=next_idx)
+        self.load_preset(next_idx)
+        return True
+
+    def _on_update_preset_clicked(self):
+        if not self.update_current_preset():
+            QMessageBox.information(self, "提示", "请先填写完整的投票题目及至少 2 个有效选项。")
+            return
+        idx = self.cmb_preset.currentIndex()
+        QMessageBox.information(self, "预设已更新", f"已将当前修改保存到预设「{self.presets[idx]['title']}」。")
+
+    def _on_save_new_preset_clicked(self):
+        data = self._collect_current_form()
+        if data is None:
+            QMessageBox.information(self, "提示", "请先填写投票题目及至少 2 个有效选项。")
+            return
+        suggested = data[0][:14]
+        title, ok = QInputDialog.getText(self, "另存为新投票预设", "请输入新预设名称：", text=suggested)
+        if not ok or not title.strip():
+            return
+        if self.save_as_new_preset(title.strip()):
+            QMessageBox.information(self, "预设已保存", f"已新增投票预设「{title.strip()}」。")
+
+    def _on_set_default_preset(self):
+        idx = self.cmb_preset.currentIndex()
+        if self.set_default_preset(idx):
+            QMessageBox.information(self, "默认预设已更新", f"下次打开「课堂投票」时将默认加载「{self.presets[idx]['title']}」。")
+
+    def _on_delete_preset_clicked(self):
+        if len(self.presets) <= 1:
+            return
+        idx = self.cmb_preset.currentIndex()
+        name = self.presets[idx]["title"]
+        ans = QMessageBox.question(self, "删除预设", f"确定要删除投票预设「{name}」吗？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans == QMessageBox.Yes:
+            self.delete_current_preset()
+
+    def _on_reset_presets_clicked(self):
+        ans = QMessageBox.question(
+            self, "恢复默认预设", "确定恢复为系统内置的 4 套课堂投票预设吗？（自定义预设将被替换）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            self.presets = copy.deepcopy(DEFAULT_POLL_PRESETS)
+            self.default_preset_idx = 0
+            self._persist_presets()
+            self._refresh_preset_combo(select_idx=0)
+            self.load_preset(0)
 
     def _add_option_row(self, text: str):
         if len(self.option_edits) >= 8:
@@ -1814,3 +2028,489 @@ class TeacherChatDialog(QDialog):
             return
         self.ed_input.clear()
         self.reply_submitted.emit(self.peer_key, self.ip, txt)
+
+
+class ShuffleStageWidget(QFrame):
+    """Smooth custom-painted animation stage for Teacher auto-shuffle and live student-draw announcements."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(88)
+        self.setStyleSheet("ShuffleStageWidget { background: #1C1C1E; border-radius: 12px; border: 1px solid #2C2C2E; }")
+        self._mode = "idle"  # idle | shuffling | flash | done
+        self._headline = "准备就绪：请选择「一键自动分组」或「学生自抽分组」"
+        self._subline = "临时作业分组支持重启后保持状态，老师随时可一键解除"
+        self._accent = QColor("#007AFF")
+        self._chips: list[tuple[str, str, str]] = []  # [(name, group_name, color_hex)]
+        self._tick_idx = 0
+        self._total_ticks = 22
+        self._flash_frame = 0
+        self._flash_name = ""
+        self._flash_group = ""
+        self._anim_timer = QTimer(self)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+        self._on_shuffle_done = None
+        self._shuffle_roster: list[str] = []
+        self._shuffle_group_names: list[str] = []
+
+    def set_status(self, headline: str, subline: str = "", accent_hex: str = "#007AFF"):
+        self._anim_timer.stop()
+        self._mode = "idle"
+        self._headline = headline
+        self._subline = subline
+        self._accent = QColor(accent_hex)
+        self._chips = []
+        self.update()
+
+    def start_auto_shuffle(self, roster_names: list[str], group_names: list[str], on_done=None):
+        self._anim_timer.stop()
+        self._mode = "shuffling"
+        self._shuffle_roster = list(roster_names) or ["学生"]
+        self._shuffle_group_names = list(group_names) or ["第 1 组", "第 2 组"]
+        self._on_shuffle_done = on_done
+        self._tick_idx = 0
+        self._total_ticks = 20
+        self._headline = "正在高速随机打乱并均衡分配小组..."
+        self._step_shuffle_chips()
+        self._anim_timer.start(48)
+
+    def flash_student_draw(self, student_name: str, group_name: str, color_hex: str):
+        self._anim_timer.stop()
+        self._mode = "flash"
+        self._flash_frame = 0
+        self._flash_name = student_name
+        self._flash_group = group_name
+        self._accent = QColor(color_hex)
+        self._anim_timer.start(28)
+
+    def _step_shuffle_chips(self):
+        rng = random.SystemRandom()
+        sample = list(self._shuffle_roster)
+        rng.shuffle(sample)
+        chips = []
+        gn = self._shuffle_group_names
+        for i, nm in enumerate(sample[:4]):
+            gi = rng.randrange(len(gn))
+            col = GROUP_PALETTE[gi % len(GROUP_PALETTE)]
+            chips.append((nm, gn[gi], col))
+        self._chips = chips
+        self._accent = QColor(GROUP_PALETTE[self._tick_idx % len(GROUP_PALETTE)])
+        self.update()
+
+    def _on_anim_tick(self):
+        if self._mode == "shuffling":
+            self._tick_idx += 1
+            if self._tick_idx >= self._total_ticks:
+                self._anim_timer.stop()
+                self._mode = "done"
+                self._accent = QColor("#34C759")
+                self._headline = "随机分组已完成并同步全班"
+                self._subline = "所有同学已分配到位，状态已自动保存（重启不丢失）"
+                self._chips = []
+                self.update()
+                cb = self._on_shuffle_done
+                self._on_shuffle_done = None
+                if callable(cb):
+                    cb()
+                return
+            self._step_shuffle_chips()
+            # Ease-out deceleration curve (48ms -> 155ms)
+            prog = self._tick_idx / float(self._total_ticks)
+            interval = int(48 + (prog * prog) * 110)
+            self._anim_timer.setInterval(interval)
+        elif self._mode == "flash":
+            self._flash_frame += 1
+            if self._flash_frame >= 26:
+                self._anim_timer.stop()
+                self._mode = "idle"
+                self._headline = f"最新抽签结果：{self._flash_name} 已加入【{self._flash_group}】"
+                self._subline = "学生自抽分组进行中 · 其余同学点击屏幕转盘即可自动进组"
+                self.update()
+                return
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+
+        # Subtle colored accent bar on left edge
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._accent)
+        p.drawRoundedRect(QRectF(0, 0, 6, h), 3, 3)
+
+        if self._mode == "shuffling":
+            f_hdr = QFont("Microsoft YaHei UI", 10, QFont.Bold)
+            p.setFont(f_hdr)
+            p.setPen(QColor("#E5E5EA"))
+            pct = min(99, int(self._tick_idx * 100 / max(1, self._total_ticks)))
+            p.drawText(QRectF(20, 10, w - 40, 22), Qt.AlignLeft | Qt.AlignVCenter, f"{self._headline} ({pct}%)")
+
+            # Draw rolling animated student -> group pills
+            x = 20.0
+            y = 40.0
+            f_chip = QFont("Microsoft YaHei UI", 9, QFont.Bold)
+            p.setFont(f_chip)
+            for nm, gname, col_hex in self._chips:
+                short = (nm[:8] + "…") if len(nm) > 9 else nm
+                label = f"{short}  ->  {gname}"
+                cw = min(210.0, max(125.0, len(label) * 9.5 + 24.0))
+                if x + cw > w - 16:
+                    break
+                c = QColor(col_hex)
+                c.setAlpha(225)
+                p.setBrush(c)
+                p.setPen(Qt.NoPen)
+                p.drawRoundedRect(QRectF(x, y, cw, 32), 16, 16)
+                p.setPen(QColor("#FFFFFF"))
+                p.drawText(QRectF(x, y, cw, 32), Qt.AlignCenter, label)
+                x += cw + 10.0
+            return
+
+        if self._mode == "flash":
+            t = self._flash_frame / 26.0
+            pulse = math.sin(min(1.0, t * 2.0) * math.pi)
+            glow = QColor(self._accent)
+            glow.setAlpha(int(45 + pulse * 70))
+            p.setBrush(glow)
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(QRectF(14, 12, w - 28, h - 24), 10, 10)
+
+            scale_pad = max(0.0, (1.0 - min(1.0, t * 3.0)) * 14.0)
+            pill_rect = QRectF(28 + scale_pad, 20, w - 56 - scale_pad * 2, h - 40)
+            p.setBrush(self._accent)
+            p.drawRoundedRect(pill_rect, 14, 14)
+
+            p.setFont(QFont("Microsoft YaHei UI", 13, QFont.Bold))
+            p.setPen(QColor("#FFFFFF"))
+            p.drawText(pill_rect, Qt.AlignCenter, f"抽签落位：{self._flash_name}   >>>   {self._flash_group}")
+            return
+
+        # Idle / Done banner
+        p.setFont(QFont("Microsoft YaHei UI", 12, QFont.Bold))
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(QRectF(20, 14, w - 40, 28), Qt.AlignLeft | Qt.AlignVCenter, self._headline)
+
+        p.setFont(QFont("Microsoft YaHei UI", 10))
+        p.setPen(QColor("#AEAEB2"))
+        p.drawText(QRectF(20, 46, w - 40, 24), Qt.AlignLeft | Qt.AlignVCenter, self._subline)
+
+
+class GroupingDialog(QDialog):
+    """Temporary homework random grouping console: Teacher auto-shuffle + Student interactive wheel draw, persisted across restarts."""
+
+    def __init__(
+        self,
+        get_state,
+        get_participants,
+        on_auto_group,
+        on_start_student_draw,
+        on_fill_remaining,
+        on_disband,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.get_state = get_state
+        self.get_participants = get_participants
+        self.on_auto_group = on_auto_group
+        self.on_start_student_draw = on_start_student_draw
+        self.on_fill_remaining = on_fill_remaining
+        self.on_disband = on_disband
+        self._highlight_group_idx: int = -1
+        self._custom_names_touched = False
+
+        self.setWindowTitle("课堂临时随机分组（作业分组 · 重启保持）")
+        self.resize(820, 650)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # Control card
+        ctrl = QFrame()
+        ctrl.setObjectName("Card")
+        clay = QVBoxLayout(ctrl)
+        clay.setContentsMargins(14, 12, 14, 12)
+        clay.setSpacing(9)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        row1.addWidget(QLabel("<b>小组数量：</b>"))
+        self.spn_groups = QSpinBox()
+        self.spn_groups.setRange(2, 12)
+        self.spn_groups.setValue(4)
+        self.spn_groups.setSuffix(" 组")
+        self.spn_groups.valueChanged.connect(self._on_group_count_changed)
+        row1.addWidget(self.spn_groups)
+
+        row1.addWidget(QLabel("小组名称（逗号分隔）："))
+        self.ed_names = QLineEdit("第 1 组, 第 2 组, 第 3 组, 第 4 组")
+        self.ed_names.textEdited.connect(lambda _: setattr(self, "_custom_names_touched", True))
+        row1.addWidget(self.ed_names, 1)
+
+        self.lbl_scope = QLabel("")
+        self.lbl_scope.setStyleSheet("color: #007AFF; font-weight: 600; font-size: 12px;")
+        row1.addWidget(self.lbl_scope)
+        clay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.btn_auto = QPushButton("一键自动分组 (动画)")
+        self.btn_auto.setObjectName("PrimaryBtn")
+        self.btn_auto.setToolTip("由教师端随机均衡分组，双端同步播放洗牌揭晓动画")
+        self.btn_auto.clicked.connect(self._on_auto_clicked)
+        row2.addWidget(self.btn_auto)
+
+        self.btn_stu_draw = QPushButton("学生点击抽组 (转盘动画)")
+        self.btn_stu_draw.setToolTip("向全班学生弹出幸运转盘，学生点击后随机均衡进组并实时回传")
+        self.btn_stu_draw.clicked.connect(self._on_student_draw_clicked)
+        row2.addWidget(self.btn_stu_draw)
+
+        self.btn_fill = QPushButton("补分未抽同学")
+        self.btn_fill.setToolTip("将尚未点击抽签的在线学生随机补分到各小组")
+        self.btn_fill.setVisible(False)
+        self.btn_fill.clicked.connect(self._on_fill_clicked)
+        row2.addWidget(self.btn_fill)
+
+        self.btn_copy = QPushButton("复制分组名单")
+        self.btn_copy.clicked.connect(self._copy_groups)
+        row2.addWidget(self.btn_copy)
+
+        row2.addStretch()
+
+        self.btn_disband = QPushButton("解除临时分组")
+        self.btn_disband.setObjectName("DangerBtn")
+        self.btn_disband.setToolTip("立即解除本次临时作业分组，同步清除所有学生端分组显示")
+        self.btn_disband.clicked.connect(self._on_disband_clicked)
+        row2.addWidget(self.btn_disband)
+        clay.addLayout(row2)
+        root.addWidget(ctrl)
+
+        # Animation stage
+        self.stage = ShuffleStageWidget(self)
+        root.addWidget(self.stage)
+
+        # Group cards grid
+        self.lbl_progress = QLabel("当前尚未开启分组")
+        self.lbl_progress.setStyleSheet("font-weight: 600; color: #1D1D1F;")
+        root.addWidget(self.lbl_progress)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea { background: #FBFBFD; border: 1px solid #E5E5EA; border-radius: 10px; }")
+        self.grid_host = QWidget()
+        self.grid_host.setStyleSheet("background: #FBFBFD;")
+        self.grid_lay = QGridLayout(self.grid_host)
+        self.grid_lay.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        self.grid_lay.setContentsMargins(12, 12, 12, 12)
+        self.grid_lay.setSpacing(12)
+        self.scroll.setWidget(self.grid_host)
+        root.addWidget(self.scroll, 1)
+
+        self.refresh_from_state()
+
+    def _on_group_count_changed(self, n: int):
+        if not self._custom_names_touched:
+            self.ed_names.setText(", ".join(f"第 {i + 1} 组" for i in range(n)))
+
+    def _parse_group_names(self) -> list[str]:
+        n = int(self.spn_groups.value())
+        raw = [s.strip() for s in self.ed_names.text().replace("，", ",").split(",") if s.strip()]
+        out = []
+        for i in range(n):
+            out.append(raw[i] if i < len(raw) else f"第 {i + 1} 组")
+        return out
+
+    def _set_controls_busy(self, busy: bool):
+        self.btn_auto.setEnabled(not busy)
+        self.btn_stu_draw.setEnabled(not busy)
+        self.btn_disband.setEnabled(not busy and bool((self.get_state() or {}).get("active")))
+
+    def _on_auto_clicked(self):
+        parts = self.get_participants()
+        if not parts:
+            QMessageBox.information(self, "暂无在线学生", "当前没有在线学生机可以参与分组。")
+            return
+        n = int(self.spn_groups.value())
+        gnames = self._parse_group_names()
+        self._set_controls_busy(True)
+
+        def _finish():
+            self.on_auto_group(n, gnames)
+            self._set_controls_busy(False)
+            self.refresh_from_state()
+
+        self.stage.start_auto_shuffle([p[2] for p in parts], gnames, on_done=_finish)
+
+    def _on_student_draw_clicked(self):
+        parts = self.get_participants()
+        if not parts:
+            QMessageBox.information(self, "暂无在线学生", "当前没有在线学生机可以发起抽组。")
+            return
+        n = int(self.spn_groups.value())
+        gnames = self._parse_group_names()
+        self.on_start_student_draw(n, gnames)
+        self.stage.set_status(
+            f"已向 {len(parts)} 台学生机弹出随机抽组转盘！",
+            "学生点击屏幕上的「点击随机抽组」后，将自动均衡进组并实时显示在下方",
+            "#007AFF",
+        )
+        self.refresh_from_state()
+
+    def _on_fill_clicked(self):
+        self.on_fill_remaining()
+        self.stage.set_status("已为其余未抽签同学完成随机补分！", "全员均已分入小组，重启后状态保持不变", "#34C759")
+        self.refresh_from_state()
+
+    def _on_disband_clicked(self):
+        st = self.get_state() or {}
+        if not st.get("active"):
+            return
+        ans = QMessageBox.question(
+            self,
+            "解除临时分组",
+            "确定要解除当前的临时随机分组吗？\n解除后教师端和所有学生端的分组显示都会同步清除。",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        self.on_disband()
+        self._highlight_group_idx = -1
+        self.stage.set_status("临时分组已解除", "学生机已恢复自由状态，随时可重新发起分组", "#8E8E93")
+        self.refresh_from_state()
+
+    def on_live_student_drawn(self, student_name: str, group_idx: int, group_name: str, color_hex: str):
+        self._highlight_group_idx = group_idx
+        self.stage.flash_student_draw(student_name, group_name, color_hex)
+        self.refresh_from_state()
+
+    def refresh_from_state(self):
+        st = self.get_state() or {}
+        parts = self.get_participants()
+        self.lbl_scope.setText(f"在线学生 {len(parts)} 人")
+        active = bool(st.get("active"))
+        self.btn_disband.setEnabled(active)
+        self.btn_copy.setEnabled(active)
+
+        while self.grid_lay.count():
+            item = self.grid_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if not active:
+            self.btn_fill.setVisible(False)
+            self.lbl_progress.setText("当前状态：未分组（点击上方任一方式即可开始临时分组）")
+            empty = QLabel("尚未创建临时作业分组。\n\n• 方式一「一键自动分组」：老师一键随机均衡分组，师生双端播放洗牌揭晓动画。\n• 方式二「学生点击抽组」：学生电脑弹出幸运大转盘，学生点击后随机进组，老师端实时跳动显示。")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet("color: #86868B; font-size: 13px; padding: 36px; background: transparent;")
+            self.grid_lay.addWidget(empty, 0, 0)
+            return
+
+        gnames = list(st.get("group_names") or [])
+        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+        while len(gnames) < gcount:
+            gnames.append(f"第 {len(gnames) + 1} 组")
+        assignments: dict[str, int] = dict(st.get("assignments") or {})
+        meta: dict[str, dict] = dict(st.get("student_meta") or {})
+        mode = str(st.get("mode") or "teacher_auto")
+
+        # Sync spinbox & group names display to active session
+        self.spn_groups.blockSignals(True)
+        self.spn_groups.setValue(gcount)
+        self.spn_groups.blockSignals(False)
+        self.ed_names.setText(", ".join(gnames[:gcount]))
+
+        # Group members per index
+        buckets: list[list[tuple[str, bool]]] = [[] for _ in range(gcount)]
+        online_by_oid = {oid: disp for oid, _ip, disp in parts}
+        for oid, gi in assignments.items():
+            if 0 <= int(gi) < gcount:
+                if oid in online_by_oid:
+                    buckets[int(gi)].append((online_by_oid[oid], True))
+                else:
+                    saved_nm = str((meta.get(oid) or {}).get("name") or oid)
+                    buckets[int(gi)].append((saved_nm, False))
+
+        undrawn = [disp for oid, _ip, disp in parts if oid not in assignments]
+        mode_lbl = "学生自抽转盘模式" if mode == "student_draw" else "老师一键自动分组"
+        extra_u = f" · 尚未抽签 {len(undrawn)} 人" if undrawn else " · 全员已分组"
+        self.lbl_progress.setText(f"当前分组进行中（{mode_lbl} · {gcount} 组 · 已分配 {len(assignments)} 人{extra_u}）")
+        self.btn_fill.setVisible(mode == "student_draw" and len(undrawn) > 0)
+
+        if self.stage._mode == "idle" and self.stage._headline.startswith("准备就绪"):
+            self.stage.set_status(
+                f"临时分组保持中：{gcount} 组 · 已分配 {len(assignments)} 人",
+                "重启教师端或学生机后分组仍会自动保持，随时可点击「解除临时分组」",
+                "#34C759",
+            )
+
+        cols = 2 if gcount <= 4 else 3
+        for gi in range(gcount):
+            col_hex = GROUP_PALETTE[gi % len(GROUP_PALETTE)]
+            card = QFrame()
+            is_hl = (gi == self._highlight_group_idx)
+            border_css = f"2px solid {col_hex}" if is_hl else "1px solid #E5E5EA"
+            bg_css = "#F5FAFF" if is_hl else "#FFFFFF"
+            card.setStyleSheet(
+                f"QFrame {{ background: {bg_css}; border: {border_css}; border-radius: 12px; }}"
+            )
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(0, 0, 0, 10)
+            cl.setSpacing(6)
+
+            top_bar = QFrame()
+            top_bar.setFixedHeight(6)
+            top_bar.setStyleSheet(f"background: {col_hex}; border-top-left-radius: 11px; border-top-right-radius: 11px; border: none;")
+            cl.addWidget(top_bar)
+
+            hdr = QHBoxLayout()
+            hdr.setContentsMargins(12, 4, 12, 2)
+            lbl_g = QLabel(gnames[gi])
+            lbl_g.setStyleSheet(f"font-size: 14px; font-weight: 700; color: {col_hex}; background: transparent; border: none;")
+            hdr.addWidget(lbl_g, 1)
+            lbl_cnt = QLabel(f"{len(buckets[gi])} 人")
+            lbl_cnt.setStyleSheet(
+                f"background: {col_hex}; color: #FFFFFF; border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 600; border: none;"
+            )
+            hdr.addWidget(lbl_cnt)
+            cl.addLayout(hdr)
+
+            mem_box = QVBoxLayout()
+            mem_box.setContentsMargins(12, 2, 12, 2)
+            mem_box.setSpacing(4)
+            if not buckets[gi]:
+                em = QLabel("等待学生抽签加入...")
+                em.setStyleSheet("color: #AEAEB2; font-size: 12px; border: none; background: transparent;")
+                mem_box.addWidget(em)
+            else:
+                for nm, is_on in buckets[gi]:
+                    tag = "" if is_on else " (离线)"
+                    ml = QLabel(f"• {nm}{tag}")
+                    ml.setStyleSheet(
+                        f"color: {'#1D1D1F' if is_on else '#8E8E93'}; font-size: 12px; padding: 3px 8px; "
+                        f"background: #F2F2F7; border-radius: 6px; border: none;"
+                    )
+                    mem_box.addWidget(ml)
+            cl.addLayout(mem_box)
+            cl.addStretch()
+            self.grid_lay.addWidget(card, gi // cols, gi % cols)
+
+    def _copy_groups(self):
+        st = self.get_state() or {}
+        if not st.get("active"):
+            return
+        gnames = list(st.get("group_names") or [])
+        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+        assignments = dict(st.get("assignments") or {})
+        meta = dict(st.get("student_meta") or {})
+        parts = {oid: disp for oid, _ip, disp in self.get_participants()}
+        lines = [f"【课堂临时分组名单（共 {gcount} 组）】"]
+        for gi in range(gcount):
+            gn = gnames[gi] if gi < len(gnames) else f"第 {gi + 1} 组"
+            mems = [parts.get(oid) or str((meta.get(oid) or {}).get("name") or oid) for oid, idx in assignments.items() if int(idx) == gi]
+            lines.append(f"{gn} ({len(mems)}人)：" + ("、".join(mems) if mems else "无"))
+        QGuiApplication.clipboard().setText("\n".join(lines))
+        QMessageBox.information(self, "已复制", "分组名单已复制到剪贴板。")

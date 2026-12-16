@@ -1,4 +1,4 @@
-"""Automated regression test suite for ClassCast Pro v7.7 features & fixes."""
+"""Automated regression test suite for ClassCast Pro v7.8 features & fixes."""
 from __future__ import annotations
 
 import collections
@@ -540,6 +540,173 @@ def test_15_student_dock_bar_positions_and_suppression():
     print("[PASS 15] StudentEdgeDockBar top/left/right/hidden switching, collapse, badges & cast suppression verified")
 
 
+def test_16_poll_editable_persistent_presets():
+    with tempfile.TemporaryDirectory(prefix="cc_poll_preset_") as tmp:
+        cfg_file = Path(tmp) / "cfg.json"
+        cfg = proto.load_config(cfg_file)
+        with patch.object(dialogs, "save_config", side_effect=lambda c: proto.save_config(c, cfg_file)):
+            dlg = dialogs.PollDialog(
+                on_launch_poll=lambda *_a: None,
+                on_close_poll=lambda *_a: None,
+                total_students=10,
+                alias_resolver=lambda _ip, name: name,
+                cfg=cfg,
+            )
+            assert len(dlg.presets) == len(proto.DEFAULT_POLL_PRESETS)
+            assert dlg.ed_q.text().strip() == proto.DEFAULT_POLL_PRESETS[0]["question"]
+
+            # Modify current preset and save
+            dlg.ed_q.setText("今天这节课节奏如何？")
+            dlg.option_edits[0].setText("刚刚好")
+            dlg.option_edits[1].setText("有点快")
+            assert dlg.update_current_preset() is True
+
+            # Save a brand-new multi-select preset and set it as default startup preset
+            dlg.ed_q.setText("下周作品主题选择")
+            dlg.rb_multi.setChecked(True)
+            dlg.option_edits[0].setText("科幻海报")
+            dlg.option_edits[1].setText("国潮插画")
+            assert dlg.save_as_new_preset("作品选题") is True
+            new_idx = len(dlg.presets) - 1
+            assert dlg.set_default_preset(new_idx) is True
+            dlg.close()
+
+            # Simulate Teacher restart: reload config and open fresh PollDialog
+            cfg2 = proto.load_config(cfg_file)
+            dlg2 = dialogs.PollDialog(
+                on_launch_poll=lambda *_a: None,
+                on_close_poll=lambda *_a: None,
+                total_students=10,
+                alias_resolver=lambda _ip, name: name,
+                cfg=cfg2,
+            )
+            assert dlg2.default_preset_idx == new_idx
+            assert dlg2.ed_q.text() == "下周作品主题选择"
+            assert dlg2.rb_multi.isChecked() is True
+            assert dlg2.presets[0]["question"] == "今天这节课节奏如何？"
+            # Delete custom preset safely
+            assert dlg2.delete_current_preset() is True
+            assert len(dlg2.presets) == len(proto.DEFAULT_POLL_PRESETS)
+            dlg2.close()
+    print("[PASS 16] PollDialog editable default/custom presets + persistence across restarts verified")
+
+
+def test_17_temporary_random_grouping_animations_and_persistence():
+    with tempfile.TemporaryDirectory(prefix="cc_group_test_") as tmp:
+        cfg_file = Path(tmp) / "cfg.json"
+        dummy = MagicMock(spec=ta.TeacherMainWindow)
+        dummy.cfg = proto.load_config(cfg_file)
+        dummy.cfg["teacher_ip"] = "127.0.0.1"
+        dummy.cfg["http_port"] = 12345
+        dummy._group_lock = threading.Lock()
+        dummy._group_synced_ips = set()
+        dummy._group_dlg = None
+        dummy.sig = MagicMock()
+        dummy.ctrl_sender = MagicMock()
+        dummy.group_btn = MagicMock()
+        dummy.selected_ips = set()
+        dummy.cards = {
+            f"10.0.0.{i}": ta.StudentCard(f"10.0.0.{i}", f"学生{i}", online=True, mac=f"AA:BB:CC:00:00:0{i}")
+            for i in range(1, 7)
+        }
+        dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+        dummy._student_peer_key.side_effect = lambda ip, mac="", raw_name="": ta.TeacherMainWindow._student_peer_key(dummy, ip, mac, raw_name)
+        dummy._resolve_student_name.side_effect = lambda ip, raw: raw
+        dummy._get_group_participants.side_effect = lambda: ta.TeacherMainWindow._get_group_participants(dummy)
+        dummy._group_members_names.side_effect = lambda st, gi: ta.TeacherMainWindow._group_members_names(dummy, st, gi)
+        dummy._refresh_group_ui.side_effect = lambda: ta.TeacherMainWindow._refresh_group_ui(dummy)
+        dummy._get_active_group_session_id.side_effect = lambda: ta.TeacherMainWindow._get_active_group_session_id(dummy)
+
+        with patch.object(ta, "save_config", side_effect=lambda c: proto.save_config(c, cfg_file)):
+            # Mode 1: Teacher one-click balanced auto-grouping
+            st1 = ta.TeacherMainWindow._perform_auto_grouping(dummy, 3, ["蓝队", "绿队", "橙队"])
+            assert st1["active"] is True and len(st1["assignments"]) == 6
+            counts = [sum(1 for g in st1["assignments"].values() if g == i) for i in range(3)]
+            assert counts == [2, 2, 2], f"Expected balanced [2,2,2], got {counts}"
+            assert dummy.ctrl_sender.send.call_count == 6
+            assert all(c.group_name in ("蓝队", "绿队", "橙队") for c in dummy.cards.values())
+
+            # Verify restart persistence on disk
+            reloaded = proto.load_config(cfg_file)
+            assert reloaded["active_grouping"]["active"] is True
+            assert reloaded["active_grouping"]["assignments"] == st1["assignments"]
+
+            # Mode 2: Student interactive draw over real HTTP /api/group_draw + heartbeat group_session_id sync
+            st2 = ta.TeacherMainWindow._start_student_draw_grouping(dummy, 2, ["A组", "B组"])
+            sid = st2["session_id"]
+            srv = http_server.TeacherHttpServer(
+                port=0,
+                on_group_draw=lambda req: ta.TeacherMainWindow._handle_http_group_draw(dummy, req),
+                get_group_session_id=lambda: ta.TeacherMainWindow._get_active_group_session_id(dummy),
+                teacher_ip="127.0.0.1",
+            )
+            srv.start()
+            try:
+                port = srv._server.server_address[1]
+                drawn_indices = []
+                for i in range(1, 5):
+                    body = json.dumps({"session_id": sid, "ip": f"10.0.0.{i}", "mac": f"AA:BB:CC:00:00:0{i}", "name": f"学生{i}"}).encode("utf-8")
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/group_draw", data=body, headers={"Content-Type": "application/json"}, method="POST")
+                    res = json.loads(urllib.request.urlopen(req, timeout=3.0).read().decode("utf-8"))
+                    assert res["ok"] is True and res["session_id"] == sid
+                    drawn_indices.append(res["group_index"])
+                assert drawn_indices.count(0) == 2 and drawn_indices.count(1) == 2, f"Unbalanced draw: {drawn_indices}"
+
+                # Idempotency check: same student clicking again gets the EXACT same group
+                body_dup = json.dumps({"session_id": sid, "ip": "10.0.0.1", "mac": "AA:BB:CC:00:00:01", "name": "学生1"}).encode("utf-8")
+                req_dup = urllib.request.Request(f"http://127.0.0.1:{port}/api/group_draw", data=body_dup, headers={"Content-Type": "application/json"}, method="POST")
+                res_dup = json.loads(urllib.request.urlopen(req_dup, timeout=3.0).read().decode("utf-8"))
+                assert res_dup["group_index"] == drawn_indices[0] and res_dup["is_new"] is False
+
+                # Heartbeat carries active group_session_id
+                hb_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/heartbeat",
+                    data=json.dumps({"ip": "10.0.0.1", "name": "学生1", "channel": 1}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                hb_resp = json.loads(urllib.request.urlopen(hb_req, timeout=3.0).read().decode("utf-8"))
+                assert hb_resp.get("group_session_id") == sid
+
+                # Disband clears active grouping, card badges, and heartbeat group_session_id!
+                ta.TeacherMainWindow._disband_grouping(dummy)
+                assert dummy.cfg["active_grouping"]["active"] is False
+                assert all(c.group_name == "" for c in dummy.cards.values())
+                hb_resp2 = json.loads(urllib.request.urlopen(hb_req, timeout=3.0).read().decode("utf-8"))
+                assert hb_resp2.get("group_session_id") == ""
+            finally:
+                srv.stop()
+
+        # Verify Teacher GroupingDialog + ShuffleStageWidget + Student Wheel & Dock Group Pill instantiate & animate cleanly
+        stage = dialogs.ShuffleStageWidget()
+        stage.start_auto_shuffle(["A", "B", "C"], ["第 1 组", "第 2 组"])
+        stage._on_anim_tick()
+        stage.flash_student_draw("学生1", "第 1 组", "#007AFF")
+        stage.close()
+
+        wheel_dlg = sa.StudentGroupDrawDialog(
+            session_id="test_sid",
+            group_names=["第 1 组", "第 2 组", "第 3 组"],
+            group_colors=proto.GROUP_PALETTE[:3],
+            interactive=False,
+            preassigned={"group_index": 1, "group_name": "第 2 组", "group_color": proto.GROUP_PALETTE[1], "members": ["学生1", "学生2"]},
+        )
+        wheel_dlg.wheel.spin_to_index(1, duration_sec=0.8)
+        wheel_dlg.wheel._on_tick()
+        wheel_dlg.close()
+
+        dock = sa.StudentEdgeDockBar(position="top")
+        dock.set_group_info("第 2 组", "#34C759")
+        assert dock.btn_group is not None and dock.btn_group.text() == "第 2 组"
+        dock.set_group_info("", "")
+        assert dock.btn_group is None
+        dock.close()
+
+        for c in dummy.cards.values():
+            c.close()
+    print("[PASS 17] Temporary random grouping (auto-shuffle + student wheel draw + animations + restart persistence + disband) verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -557,7 +724,9 @@ def main():
     test_13_grid_selection_modes_and_custom_order_persistence()
     test_14_chat_store_24h_ttl_and_http_roundtrip()
     test_15_student_dock_bar_positions_and_suppression()
-    print("\n=== ALL 15 REGRESSION TESTS PASSED (v7.7 FULLY VERIFIED) ===")
+    test_16_poll_editable_persistent_presets()
+    test_17_temporary_random_grouping_animations_and_persistence()
+    print("\n=== ALL 17 REGRESSION TESTS PASSED (v7.8 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

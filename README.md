@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.7-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
+[![Version](https://img.shields.io/badge/Version-v7.8-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
@@ -53,6 +53,8 @@
 - **学生网格原生交互**：默认单选、按住 `Ctrl` 多选、`Ctrl+A` 全选、点击空白处取消选择，支持直接**拖拽调整学生机位排列顺序（重启后持久化保持不变）**。
 - **师生双向 24 小时消息会话**：学生可随时向老师发消息，教师桌面右下角弹出非抢焦点悬浮提示（支持在悬浮卡片直接快捷回复，或单击打开 24 小时完整气泡对话弹窗连续回复），双端消息自动记忆 24 小时。
 - **学生端可定制快捷边栏**：支持将举手、发消息、交作业等功能自由停靠至 **顶边栏 / 左侧边栏 / 右侧边栏** 或一键贴边收起/隐藏（强制全屏投屏与黑屏时自动隐身，零干扰）。
+- **课堂投票预设管理**：内置 4 套常用课堂投票默认预设，支持自由修改、另存新预设、指定默认打开项与重启持久化。
+- **临时作业随机分组（双模式 + 动画 + 重启保持）**：支持 **老师一键自动分组（洗牌揭晓动画）** 与 **学生点击幸运转盘抽组（60FPS 物理减速转盘 + 彩带庆祝动画）**，状态在教师端与学生端重启后自动保持，老师可随时一键解除。
 - **32 频道防串台**、**学生举手提问（`Ctrl+Alt+H`）**、**学生机位重命名**、**自定义单/多选课堂投票**、**发消息**、**一键开网页/文件夹/命令**。
 - **大文件与整个文件夹流式分发（支持拖拽上传）**（支持多 GB 文件、直接拖入文件/文件夹、双端实时进度与速率显示）及 **收作业**。
 - **离线/关机卡片持久化 + Wake-on-LAN 远程开机**、**立即/10 秒倒计时关机与重启**。
@@ -104,8 +106,8 @@ flowchart LR
 ## 快速部署（教室使用）
 
 ### Windows 教室
-1. **教师机**：运行打包好的 `ClassCastPro_教师端安装程序_v7.7.exe`（默认安装至 `C:\Program Files\ClassCastPro\Teacher` 并自动配置防火墙与开机自启）。
-2. **学生机**：运行 `ClassCastPro_学生端安装程序_v7.7.exe`（支持 `--silent` 静默部署）；已安装旧版学生机的教室，只需在教师端右上角点击 **「更新学生端」** 即可全班自动升级。
+1. **教师机**：运行打包好的 `ClassCastPro_教师端安装程序_v7.8.exe`（默认安装至 `C:\Program Files\ClassCastPro\Teacher` 并自动配置防火墙与开机自启）。
+2. **学生机**：运行 `ClassCastPro_学生端安装程序_v7.8.exe`（支持 `--silent` 静默部署）；已安装旧版学生机的教室，只需在教师端右上角点击 **「更新学生端」** 即可全班自动升级。
 
 ### macOS 教室（Apple Silicon & Intel）
 1. **方式 A：安装 `.dmg` 安装包**（支持从 GitHub Actions / Releases 获取或本机执行 `python3 app/build_macos.py` 生成）

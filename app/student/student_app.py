@@ -4,7 +4,9 @@ import ctypes
 import http.client
 import io
 import json
+import math
 import os
+import random
 import re
 import socket
 import struct
@@ -27,11 +29,11 @@ if str(APP_DIR) not in sys.path:
 import mss
 import numpy as np
 from PIL import Image, ImageDraw, ImageGrab
-from PySide6.QtCore import QAbstractNativeEventFilter, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import QAbstractNativeEventFilter, QPointF, QRectF, Qt, QTimer, Signal, QObject
 
 # Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon
+from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -73,6 +75,7 @@ from common.platform_utils import (
 )
 from common.protocol import (
     APP_VERSION,
+    GROUP_PALETTE,
     MulticastControlListener,
     channel_to_multicast_ip,
     detect_lan_ip,
@@ -2462,12 +2465,323 @@ class StudentChatDialog(QDialog):
                 self.ed_input.setText(str(entry.get("text") or ""))
 
 
+class GroupWheelWidget(QWidget):
+    """Smooth 60 FPS animated spinning wheel for random group assignment & celebration."""
+
+    spin_finished = Signal(int)
+
+    def __init__(self, group_names: list[str], group_colors: list[str], parent=None):
+        super().__init__(parent)
+        self.group_names = list(group_names) or ["第 1 组", "第 2 组", "第 3 组", "第 4 组"]
+        self.group_colors = [
+            group_colors[i] if i < len(group_colors) else GROUP_PALETTE[i % len(GROUP_PALETTE)]
+            for i in range(len(self.group_names))
+        ]
+        self.setFixedSize(310, 310)
+        self._angle_deg: float = 0.0
+        self._start_angle: float = 0.0
+        self._target_angle: float = 0.0
+        self._target_idx: int = -1
+        self._spinning: bool = False
+        self._celebrating: bool = False
+        self._spin_start_t: float = 0.0
+        self._spin_dur: float = 2.35
+        self._particles: list[dict] = []
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)  # ~60 FPS
+        self._timer.timeout.connect(self._on_tick)
+
+    def spin_to_index(self, group_index: int, duration_sec: float = 2.35):
+        n = max(1, len(self.group_names))
+        gi = max(0, min(n - 1, int(group_index)))
+        slice_deg = 360.0 / n
+        # Pointer is at 12 o'clock (90 deg in standard math coords). Wedge i center is at (i + 0.5)*slice_deg + angle
+        desired_mod = (90.0 - (gi + 0.5) * slice_deg) % 360.0
+        cur_mod = self._angle_deg % 360.0
+        delta_mod = (desired_mod - cur_mod) % 360.0
+        extra_turns = 360.0 * random.randint(4, 5)
+        self._start_angle = self._angle_deg
+        self._target_angle = self._angle_deg + extra_turns + delta_mod
+        self._target_idx = gi
+        self._spin_dur = max(0.8, float(duration_sec))
+        self._spin_start_t = time.perf_counter()
+        self._spinning = True
+        self._celebrating = False
+        self._particles = []
+        self._timer.start()
+
+    def _spawn_confetti(self):
+        rng = random.SystemRandom()
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        self._particles = []
+        for i in range(28):
+            ang = rng.uniform(0, 2 * math.pi)
+            spd = rng.uniform(2.2, 6.0)
+            self._particles.append({
+                "x": cx,
+                "y": cy,
+                "vx": math.cos(ang) * spd,
+                "vy": math.sin(ang) * spd - 1.5,
+                "col": QColor(GROUP_PALETTE[i % len(GROUP_PALETTE)]),
+                "r": rng.uniform(3.0, 5.5),
+                "life": 1.0,
+            })
+
+    def _on_tick(self):
+        if self._spinning:
+            elapsed = time.perf_counter() - self._spin_start_t
+            t = min(1.0, elapsed / self._spin_dur)
+            # Smooth cubic ease-out physics
+            eased = 1.0 - (1.0 - t) ** 3
+            self._angle_deg = self._start_angle + (self._target_angle - self._start_angle) * eased
+            self.update()
+            if t >= 1.0:
+                self._spinning = False
+                self._celebrating = True
+                self._spawn_confetti()
+                self.spin_finished.emit(self._target_idx)
+            return
+        if self._celebrating:
+            alive = False
+            for pt in self._particles:
+                pt["x"] += pt["vx"]
+                pt["y"] += pt["vy"]
+                pt["vy"] += 0.14
+                pt["life"] -= 0.025
+                if pt["life"] > 0:
+                    alive = True
+            self.update()
+            if not alive:
+                self._celebrating = False
+                self._timer.stop()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0 + 6.0
+        radius = min(w, h) / 2.0 - 24.0
+        rect = QRectF(cx - radius, cy - radius, radius * 2.0, radius * 2.0)
+
+        # Outer shadow ring
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 26))
+        p.drawEllipse(QRectF(cx - radius - 3, cy - radius + 1, (radius + 3) * 2, (radius + 3) * 2))
+
+        n = max(1, len(self.group_names))
+        slice_deg = 360.0 / n
+        for i, name in enumerate(self.group_names):
+            start_deg = self._angle_deg + i * slice_deg
+            col = QColor(self.group_colors[i])
+            if not self._spinning and self._target_idx >= 0 and i != self._target_idx:
+                col.setAlpha(155)
+            p.setBrush(col)
+            p.setPen(QPen(QColor("#FFFFFF"), 2.0))
+            p.drawPie(rect, int(round(start_deg * 16)), int(round(slice_deg * 16)))
+
+            # Draw group label cleanly along the slice bisector
+            mid_rad = math.radians(start_deg + slice_deg * 0.5)
+            tx = cx + math.cos(mid_rad) * (radius * 0.62)
+            ty = cy - math.sin(mid_rad) * (radius * 0.62)
+            p.save()
+            p.translate(tx, ty)
+            p.setPen(QColor("#FFFFFF"))
+            p.setFont(QFont("Microsoft YaHei UI", 10 if n <= 6 else 8, QFont.Bold))
+            short = name if len(name) <= 6 else (name[:5] + "…")
+            p.drawText(QRectF(-44, -14, 88, 28), Qt.AlignCenter, short)
+            p.restore()
+
+        # White rim border
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor("#FFFFFF"), 4.0))
+        p.drawEllipse(rect)
+
+        # Center glossy hub
+        hub_r = 26.0
+        p.setPen(QPen(QColor("#E5E5EA"), 2.0))
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(QRectF(cx - hub_r, cy - hub_r, hub_r * 2, hub_r * 2))
+        p.setPen(QColor("#1D1D1F"))
+        p.setFont(QFont("Microsoft YaHei UI", 9, QFont.Bold))
+        p.drawText(QRectF(cx - hub_r, cy - hub_r, hub_r * 2, hub_r * 2), Qt.AlignCenter, "GO" if self._target_idx < 0 else "OK")
+
+        # Top 12 o'clock pointer triangle
+        tri = QPolygonF([
+            QPointF(cx, cy - radius + 12.0),
+            QPointF(cx - 11.0, cy - radius - 12.0),
+            QPointF(cx + 11.0, cy - radius - 12.0),
+        ])
+        p.setPen(QPen(QColor("#FFFFFF"), 2.0))
+        p.setBrush(QColor("#FF3B30"))
+        p.drawPolygon(tri)
+
+        # Celebration confetti burst
+        if self._celebrating:
+            p.setPen(Qt.NoPen)
+            for pt in self._particles:
+                if pt["life"] <= 0:
+                    continue
+                c = QColor(pt["col"])
+                c.setAlpha(max(0, min(255, int(pt["life"] * 255))))
+                p.setBrush(c)
+                r = pt["r"]
+                p.drawEllipse(QRectF(pt["x"] - r, pt["y"] - r, r * 2, r * 2))
+
+
+class StudentGroupDrawDialog(QDialog):
+    """Animated Student random grouping popup: supports BOTH interactive wheel draw and teacher auto-assign reveal."""
+
+    draw_response = Signal(bool, dict, str)
+
+    def __init__(
+        self,
+        session_id: str,
+        group_names: list[str],
+        group_colors: list[str],
+        interactive: bool,
+        draw_url: str = "",
+        student_name: str = "",
+        student_ip: str = "",
+        student_mac: str = "",
+        preassigned: dict | None = None,
+        on_assigned=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.session_id = session_id
+        self.group_names = list(group_names) or ["第 1 组", "第 2 组", "第 3 组", "第 4 组"]
+        self.group_colors = list(group_colors) or [GROUP_PALETTE[i % len(GROUP_PALETTE)] for i in range(len(self.group_names))]
+        self.interactive = bool(interactive)
+        self.draw_url = draw_url
+        self.student_name = student_name
+        self.student_ip = student_ip
+        self.student_mac = student_mac
+        self.on_assigned = on_assigned
+        self._pending_result: dict | None = preassigned
+        self._has_drawn = False
+
+        self.setWindowTitle("课堂随机分组 - 幸运抽组转盘" if interactive else "课堂随机分组揭晓")
+        self.resize(410, 490)
+        self.setStyleSheet(
+            "QDialog { background: #F5F5F7; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; }"
+            "QLabel { color: #1D1D1F; background: transparent; }"
+            "QPushButton {"
+            "  background: #007AFF; color: #FFFFFF; border: none; border-radius: 10px;"
+            "  padding: 10px 22px; font-size: 14px; font-weight: 700;"
+            "}"
+            "QPushButton:hover { background: #0066D6; }"
+            "QPushButton:disabled { background: #AEAEB2; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 16)
+        root.setSpacing(10)
+
+        self.lbl_title = QLabel(
+            "<b>老师发起了临时作业分组，点击下方按钮随机抽取小组！</b>"
+            if interactive
+            else "<b>老师已完成随机分组，正在为你揭晓所属小组...</b>"
+        )
+        self.lbl_title.setAlignment(Qt.AlignCenter)
+        self.lbl_title.setWordWrap(True)
+        self.lbl_title.setStyleSheet("font-size: 14px; color: #1D1D1F;")
+        root.addWidget(self.lbl_title)
+
+        w_row = QHBoxLayout()
+        w_row.addStretch()
+        self.wheel = GroupWheelWidget(self.group_names, self.group_colors, self)
+        self.wheel.spin_finished.connect(self._on_spin_finished)
+        w_row.addWidget(self.wheel)
+        w_row.addStretch()
+        root.addLayout(w_row)
+
+        self.lbl_result = QLabel("点击下方按钮开始旋转转盘" if interactive else "转盘旋转中...")
+        self.lbl_result.setAlignment(Qt.AlignCenter)
+        self.lbl_result.setWordWrap(True)
+        self.lbl_result.setStyleSheet("font-size: 13px; color: #6E6E73;")
+        root.addWidget(self.lbl_result)
+
+        self.btn_action = QPushButton("点击随机抽组" if interactive else "正在揭晓...")
+        self.btn_action.setEnabled(interactive)
+        self.btn_action.clicked.connect(self._on_action_clicked)
+        root.addWidget(self.btn_action)
+
+        self.draw_response.connect(self._on_draw_response)
+
+        if not interactive and preassigned is not None:
+            gi = int(preassigned.get("group_index", 0))
+            QTimer.singleShot(120, lambda: self.wheel.spin_to_index(gi, duration_sec=2.0))
+
+    def _on_action_clicked(self):
+        if self._has_drawn:
+            self.accept()
+            return
+        self.btn_action.setEnabled(False)
+        self.btn_action.setText("正在随机抽组...")
+        self.lbl_result.setText("正在向老师端请求随机均衡分组...")
+
+        def _worker():
+            try:
+                body = json.dumps({
+                    "session_id": self.session_id,
+                    "ip": self.student_ip,
+                    "mac": self.student_mac,
+                    "name": self.student_name,
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    self.draw_url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                raw = urllib.request.urlopen(req, timeout=5.0).read()
+                data = json.loads(raw.decode("utf-8"))
+                if data.get("ok"):
+                    self.draw_response.emit(True, data, "")
+                else:
+                    self.draw_response.emit(False, {}, str(data.get("error") or "抽组失败"))
+            except Exception as e:
+                self.draw_response.emit(False, {}, f"连接老师端失败：{e}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_draw_response(self, ok: bool, data: dict, err: str):
+        if not ok:
+            self.btn_action.setEnabled(True)
+            self.btn_action.setText("重试随机抽组")
+            self.lbl_result.setText(err)
+            self.lbl_result.setStyleSheet("font-size: 12px; color: #D70015;")
+            return
+        self._pending_result = data
+        self.lbl_result.setText("转盘飞速旋转中，即将揭晓你的小组...")
+        self.lbl_result.setStyleSheet("font-size: 13px; color: #007AFF; font-weight: 600;")
+        self.wheel.spin_to_index(int(data.get("group_index", 0)), duration_sec=2.3)
+
+    def _on_spin_finished(self, gi: int):
+        self._has_drawn = True
+        info = self._pending_result or {}
+        gname = str(info.get("group_name") or (self.group_names[gi] if 0 <= gi < len(self.group_names) else f"第 {gi + 1} 组"))
+        gcol = str(info.get("group_color") or self.group_colors[gi % len(self.group_colors)])
+        members = list(info.get("members") or [])
+        mem_txt = f"\n当前同组成员：{'、'.join(members)}" if members else ""
+        self.lbl_title.setText(f"<span style='color:{gcol}; font-size:18px; font-weight:700;'>恭喜！你已进入【{gname}】</span>")
+        self.lbl_result.setText(f"临时分组已自动记住，重启后依然保持。{mem_txt}")
+        self.lbl_result.setStyleSheet("font-size: 13px; color: #1D1D1F;")
+        self.btn_action.setText("知道了")
+        self.btn_action.setStyleSheet(f"QPushButton {{ background: {gcol}; color: #FFFFFF; border: none; border-radius: 10px; padding: 10px 22px; font-size: 14px; font-weight: 700; }}")
+        self.btn_action.setEnabled(True)
+        if callable(self.on_assigned):
+            self.on_assigned(info)
+
+
 class StudentEdgeDockBar(QFrame):
-    """Configurable floating top/left/right edge dock bar for quick Student actions (Raise Hand, Chat, Homework, Settings)."""
+    """Configurable floating top/left/right edge dock bar for quick Student actions (Group, Raise Hand, Chat, Homework, Settings)."""
 
     hand_clicked = Signal()
     chat_clicked = Signal()
     homework_clicked = Signal()
+    group_clicked = Signal()
     position_changed = Signal(str)  # top | left | right | hidden
     collapsed_changed = Signal(bool)
     channel_clicked = Signal()
@@ -2479,6 +2793,8 @@ class StudentEdgeDockBar(QFrame):
         self.suppressed = False
         self._hand_raised = False
         self._unread_count = 0
+        self._group_name = ""
+        self._group_color = "#007AFF"
 
         self.setObjectName("StudentDockBar")
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -2516,6 +2832,7 @@ class StudentEdgeDockBar(QFrame):
         self._root_lay.setSpacing(0)
 
         self._container: QWidget | None = None
+        self.btn_group: QPushButton | None = None
         self.btn_hand: QPushButton | None = None
         self.btn_chat: QPushButton | None = None
         self.btn_hw: QPushButton | None = None
@@ -2543,6 +2860,8 @@ class StudentEdgeDockBar(QFrame):
                 lbl = f"新消息({self._unread_count})"
             elif self._hand_raised:
                 lbl = "已举手"
+            elif self._group_name:
+                lbl = self._group_name
             else:
                 lbl = "展开" if is_horiz else "展\n开"
             btn_exp = QPushButton(lbl)
@@ -2550,15 +2869,30 @@ class StudentEdgeDockBar(QFrame):
                 btn_exp.setObjectName("ChatUnread")
             elif self._hand_raised:
                 btn_exp.setObjectName("HandActive")
+            elif self._group_name:
+                btn_exp.setStyleSheet(f"QPushButton {{ background: {self._group_color}; color: #FFFFFF; border-radius: 9px; padding: 5px 10px; font-size: 12px; font-weight: 700; }}")
             btn_exp.setToolTip("展开学生快捷工具栏（右键可切换顶边栏/侧边栏）")
             btn_exp.clicked.connect(lambda: self.set_collapsed(False))
             lay.addWidget(btn_exp)
+            self.btn_group = None
             self.btn_hand = None
             self.btn_chat = None
             self.btn_hw = None
             self.btn_pos = None
             self.btn_fold = btn_exp
         else:
+            if self._group_name:
+                self.btn_group = QPushButton(self._group_name)
+                self.btn_group.setStyleSheet(
+                    f"QPushButton {{ background: {self._group_color}; color: #FFFFFF; border: none; "
+                    f"border-radius: 9px; padding: 5px 10px; font-size: 12px; font-weight: 700; }}"
+                )
+                self.btn_group.setToolTip(f"当前临时分组：{self._group_name}（点击查看同组成员）")
+                self.btn_group.clicked.connect(self.group_clicked.emit)
+                lay.addWidget(self.btn_group)
+            else:
+                self.btn_group = None
+
             self.btn_hand = QPushButton("已举手" if self._hand_raised else "举手")
             if self._hand_raised:
                 self.btn_hand.setObjectName("HandActive")
@@ -2658,6 +2992,12 @@ class StudentEdgeDockBar(QFrame):
 
     def set_unread_count(self, count: int):
         self._unread_count = max(0, int(count))
+        self._rebuild_contents()
+        self._apply_visibility_and_geometry()
+
+    def set_group_info(self, group_name: str, group_color: str = "#007AFF"):
+        self._group_name = str(group_name or "").strip()
+        self._group_color = str(group_color or "#007AFF")
         self._rebuild_contents()
         self._apply_visibility_and_geometry()
 
@@ -2878,10 +3218,13 @@ class StudentAgent:
         self._submit_dlg: HomeworkSubmitDialog | None = None
         self._poll_dlg: PollVoteDialog | None = None
         self._chat_dlg: StudentChatDialog | None = None
+        self._group_dlg: StudentGroupDrawDialog | None = None
         self._msg_dlgs: list[MessagePopupDialog] = []
         self._recv_dlgs: dict[str, StudentReceiveProgressDialog] = {}
         self.chat_store = ChatHistoryStore("student_chat_history.json")
         self._unread_chat_count: int = 0
+        raw_grp = self.cfg.get("active_group_info")
+        self.active_group_info: dict = dict(raw_grp) if isinstance(raw_grp, dict) and raw_grp.get("group_name") else {}
         self.hand_raised = False
         self.hand_msg = ""
         self.state_text = "在线"
@@ -3101,9 +3444,44 @@ class StudentAgent:
         self.dock_bar.hand_clicked.connect(self._toggle_raise_hand)
         self.dock_bar.chat_clicked.connect(self._open_chat_dialog)
         self.dock_bar.homework_clicked.connect(self._open_submit_box_manual)
+        self.dock_bar.group_clicked.connect(self._show_my_group_info)
         self.dock_bar.position_changed.connect(self._on_dock_pos_changed)
         self.dock_bar.collapsed_changed.connect(self._on_dock_collapsed_changed)
         self.dock_bar.channel_clicked.connect(self._switch_channel_ui)
+        if self.active_group_info.get("group_name"):
+            self.dock_bar.set_group_info(
+                str(self.active_group_info.get("group_name", "")),
+                str(self.active_group_info.get("group_color", "#007AFF")),
+            )
+
+    def _save_student_group_info(self, info: dict):
+        if info and info.get("group_name"):
+            self.active_group_info = {
+                "session_id": str(info.get("session_id") or ""),
+                "group_index": int(info.get("group_index", 0)),
+                "group_name": str(info.get("group_name") or ""),
+                "group_color": str(info.get("group_color") or "#007AFF"),
+                "members": list(info.get("members") or []),
+            }
+            self.cfg["active_group_info"] = dict(self.active_group_info)
+            save_config(self.cfg)
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_group_info(self.active_group_info["group_name"], self.active_group_info["group_color"])
+        else:
+            self.active_group_info = {}
+            self.cfg["active_group_info"] = {}
+            save_config(self.cfg)
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_group_info("", "")
+
+    def _show_my_group_info(self):
+        if not self.active_group_info.get("group_name"):
+            QMessageBox.information(None, "当前分组", "老师当前尚未开启临时分组。")
+            return
+        gn = self.active_group_info["group_name"]
+        mems = self.active_group_info.get("members") or []
+        mem_txt = f"\n\n同组成员（{len(mems)}人）：\n" + "、".join(mems) if mems else ""
+        QMessageBox.information(None, f"当前临时分组 - {gn}", f"你当前所在的小组是：【{gn}】{mem_txt}")
 
     def _on_dock_pos_changed(self, pos: str):
         self.cfg["student_dock_pos"] = pos
@@ -3282,6 +3660,8 @@ class StudentAgent:
         if self._poll_dlg is not None and self._poll_dlg.isVisible():
             return True
         if getattr(self, "_chat_dlg", None) is not None and self._chat_dlg.isVisible():
+            return True
+        if getattr(self, "_group_dlg", None) is not None and self._group_dlg.isVisible():
             return True
         if any(d.isVisible() for d in self._msg_dlgs):
             return True
@@ -3641,6 +4021,96 @@ class StudentAgent:
             if new_ch != self.channel:
                 self._apply_channel(new_ch)
                 self._show_toast("📡 班级频道已同步", f"老师已将本教室切换至【频道 {new_ch}】。")
+            return
+
+        if cmd == "GROUP_DRAW_OPEN":
+            sid = str(msg.get("session_id") or "")
+            gnames = list(msg.get("group_names") or [])
+            gcolors = list(msg.get("group_colors") or [])
+            draw_url = str(msg.get("draw_url") or f"{self.teacher_http}/api/group_draw")
+            if sid and gnames:
+                # Skip re-opening if student already finished drawing for this exact session!
+                if self.active_group_info.get("session_id") == sid and self.active_group_info.get("group_name"):
+                    return
+                if self._group_dlg is not None and self._group_dlg.isVisible() and self._group_dlg.session_id == sid:
+                    _bring_dialog_to_front(self._group_dlg)
+                    return
+                self._demote_mpv_topmost()
+                if self._group_dlg is not None:
+                    try:
+                        self._group_dlg.close()
+                    except Exception:
+                        pass
+                dlg = StudentGroupDrawDialog(
+                    session_id=sid,
+                    group_names=gnames,
+                    group_colors=gcolors,
+                    interactive=True,
+                    draw_url=draw_url,
+                    student_name=self.computer_name,
+                    student_ip=self.my_ip,
+                    student_mac=self.mac_addr,
+                    on_assigned=self._save_student_group_info,
+                )
+                self._group_dlg = dlg
+                dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_group_dlg", None) if self._group_dlg is _d else None)
+                _bring_dialog_to_front(dlg)
+            return
+
+        if cmd == "GROUP_ASSIGNED":
+            sid = str(msg.get("session_id") or "")
+            gnames = list(msg.get("group_names") or [])
+            gcolors = list(msg.get("group_colors") or [])
+            info = {
+                "session_id": sid,
+                "group_index": int(msg.get("group_index", 0)),
+                "group_name": str(msg.get("group_name") or ""),
+                "group_color": str(msg.get("group_color") or "#007AFF"),
+                "members": list(msg.get("members") or []),
+            }
+            self._save_student_group_info(info)
+            if bool(msg.get("animate", True)) and gnames:
+                self._demote_mpv_topmost()
+                if self._group_dlg is not None:
+                    try:
+                        self._group_dlg.close()
+                    except Exception:
+                        pass
+                dlg = StudentGroupDrawDialog(
+                    session_id=sid,
+                    group_names=gnames,
+                    group_colors=gcolors,
+                    interactive=False,
+                    preassigned=info,
+                    on_assigned=self._save_student_group_info,
+                )
+                self._group_dlg = dlg
+                dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_group_dlg", None) if self._group_dlg is _d else None)
+                _bring_dialog_to_front(dlg)
+            return
+
+        if cmd == "GROUP_SYNC":
+            info = {
+                "session_id": str(msg.get("session_id") or ""),
+                "group_index": int(msg.get("group_index", 0)),
+                "group_name": str(msg.get("group_name") or ""),
+                "group_color": str(msg.get("group_color") or "#007AFF"),
+                "members": list(msg.get("members") or []),
+            }
+            self._save_student_group_info(info)
+            return
+
+        if cmd == "GROUP_DISBAND":
+            had_group = bool(self.active_group_info.get("group_name"))
+            self._save_student_group_info({})
+            if self._group_dlg is not None:
+                try:
+                    self._group_dlg.close()
+                except Exception:
+                    pass
+                self._group_dlg = None
+            if had_group and msg.get("reason") != "session_mismatch":
+                self._show_toast("临时分组已解除", "老师已解除本次课堂临时分组。")
             return
 
         if cmd == "TEACHER_CHAT":
@@ -4133,6 +4603,10 @@ class StudentAgent:
                     for cmd_msg in data.get("cmds") or []:
                         if isinstance(cmd_msg, dict):
                             self._dispatch_cmd(cmd_msg)
+                    if "group_session_id" in data and self.active_group_info.get("session_id"):
+                        live_sid = str(data.get("group_session_id") or "")
+                        if live_sid != str(self.active_group_info.get("session_id") or ""):
+                            self._dispatch_cmd({"cmd": "GROUP_DISBAND", "reason": "session_mismatch"})
             except Exception:
                 pass
         except Exception:

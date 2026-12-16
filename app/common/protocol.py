@@ -11,7 +11,49 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.7"
+APP_VERSION = "v7.8"
+
+GROUP_PALETTE = [
+    "#007AFF",  # Apple Blue
+    "#34C759",  # Apple Green
+    "#FF9500",  # Apple Orange
+    "#AF52DE",  # Apple Purple
+    "#FF2D55",  # Apple Pink
+    "#00B4D8",  # Cyan
+    "#5856D6",  # Indigo
+    "#FF5E3A",  # Coral
+    "#10B981",  # Emerald
+    "#EAB308",  # Amber
+    "#0EA5E9",  # Sky
+    "#EC4899",  # Rose
+]
+
+DEFAULT_POLL_PRESETS = [
+    {
+        "title": "课堂听懂情况",
+        "question": "大家对刚才讲解的内容掌握程度如何？",
+        "multi": False,
+        "options": ["完全听懂，可以自己做", "基本听懂，还需练习", "不太懂，需要老师再讲一遍"],
+    },
+    {
+        "title": "作业进度自查",
+        "question": "大家当前作业/案例的完成进度如何？",
+        "multi": False,
+        "options": ["已完成，跟得上", "正在做，还需要几分钟", "刚开始", "遇到问题，需要老师演示"],
+    },
+    {
+        "title": "快速表决",
+        "question": "是否同意当前方案？",
+        "multi": False,
+        "options": ["同意", "反对", "弃权"],
+    },
+    {
+        "title": "下阶段练习意愿",
+        "question": "接下来希望老师重点带练哪些环节？（可多选）",
+        "multi": True,
+        "options": ["案例实操演示", "核心技巧拆解", "学生作品点评", "自由创作答疑"],
+    },
+]
 
 
 def parse_version_tuple(ver: str) -> tuple[int, ...]:
@@ -69,6 +111,10 @@ DEFAULT_CONFIG = {
     "student_order": [],
     "student_dock_pos": "top",
     "student_dock_collapsed": False,
+    "poll_presets": [],
+    "default_poll_preset_idx": 0,
+    "active_grouping": {"active": False},
+    "active_group_info": {},
 }
 
 

@@ -73,6 +73,8 @@ class TeacherHttpServer:
         on_poll_vote: Optional[Callable[[dict], None]] = None,
         on_transfer_progress: Optional[Callable[[dict], None]] = None,
         on_student_chat: Optional[Callable[[dict], None]] = None,
+        on_group_draw: Optional[Callable[[dict], dict]] = None,
+        get_group_session_id: Optional[Callable[[], str]] = None,
         upload_dir: Optional[Path] = None,
         channel: int = 1,
         teacher_ip: str = "",
@@ -86,6 +88,8 @@ class TeacherHttpServer:
         self.on_poll_vote = on_poll_vote
         self.on_transfer_progress = on_transfer_progress
         self.on_student_chat = on_student_chat
+        self.on_group_draw = on_group_draw
+        self.get_group_session_id = get_group_session_id
         self.students: dict[str, dict] = {}  # ip -> info dict
         self.shared_files: dict[str, Path] = {}  # file_id -> Path
         self.transfers: dict[str, dict] = {}  # tid -> {title, total_bytes, empty_dirs, items: [{idx, rel, path, size}]}
@@ -1076,7 +1080,16 @@ class TeacherHttpServer:
                             parent.on_student_update(info)
                         last_seq = int(info.get("last_seq", -1))
                         cur_seq, cmds = parent.pull_commands(last_seq, ip, str(info.get("name", "")))
-                        resp_bytes = json.dumps({"ok": True, "seq": cur_seq, "cmds": cmds}, ensure_ascii=False).encode("utf-8")
+                        grp_sid = ""
+                        if parent.get_group_session_id:
+                            try:
+                                grp_sid = str(parent.get_group_session_id() or "")
+                            except Exception:
+                                grp_sid = ""
+                        resp_bytes = json.dumps(
+                            {"ok": True, "seq": cur_seq, "cmds": cmds, "group_session_id": grp_sid},
+                            ensure_ascii=False,
+                        ).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(resp_bytes)))
@@ -1171,6 +1184,27 @@ class TeacherHttpServer:
                         self.send_header("Content-Length", str(len(ok_b)))
                         self.end_headers()
                         self.wfile.write(ok_b)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/group_draw":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        draw_req = json.loads(body.decode("utf-8"))
+                        draw_req["ip"] = draw_req.get("ip") or self.client_address[0]
+                        if parent.on_group_draw:
+                            res = parent.on_group_draw(draw_req) or {"ok": False, "error": "分组未开启"}
+                        else:
+                            res = {"ok": False, "error": "分组服务未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
                     except Exception:
                         self.send_response(400)
                         self.send_header("Content-Length", "0")
