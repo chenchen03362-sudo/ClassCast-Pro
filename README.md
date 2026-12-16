@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.11-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
+[![Version](https://img.shields.io/badge/Version-v7.12-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
@@ -55,7 +55,7 @@
 - **学生端 Apple 极简悬浮快捷栏**：雪白磨砂全胶囊设计 + 2x 矢量线稿图标，支持**全屏自由拖拽**、**临近屏幕顶/左/右边缘自动吸附收起并鼠标悬停丝滑弹出**，学生可在**学生端设置 / 托盘菜单随时开启或关闭**（强制全屏投屏与黑屏时自动隐身，零干扰）。
 - **课堂投票预设管理**：内置 4 套常用课堂投票默认预设，支持自由修改、另存新预设、指定默认打开项与重启持久化。
 - **临时作业分组（随机分组 + 翻牌抽组 + 学生自由组队 + 队友聊天互动）**：教师端分组控制台与学生端抽签弹窗统一采用 `21st.dev dudadecesaro/flip-card` 3D 立体翻牌组件（每张卡片均可单独翻转或级联翻开/盖回）；支持 **老师一键自动分组**、**学生翻牌抽组** 与 **学生自由组队**（由老师设置固定人数、自定义人数范围或不限人数，学生可互相发送/同意组队申请）；全班分组情况师生实时可见，学生可通过顶部悬浮快捷栏随时与同组队友聊天互动；分组状态重启后自动保持，老师可随时一键解除。
-- **32 频道防串台**、**学生举手提问（`Ctrl+Alt+H`）**、**学生机位重命名**、**自定义单/多选课堂投票**、**发消息**、**一键开网页/文件夹/命令**。
+- **双端独立设备备注与权限隔离**：学生可在设置、悬浮栏菜单或小组窗口随时为自己的设备设置备注（如真实姓名/座号），教师端也可为学生机设置老师专属备注；**教师端同时展示老师备注与学生自设备注**，而**学生端（自由组队、分组列表、队友聊天等）仅显示学生自己的备注与同学们各自设置的备注**，严格不暴露老师备注。
 - **大文件与整个文件夹流式分发（支持拖拽上传）**（支持多 GB 文件、直接拖入文件/文件夹、双端实时进度与速率显示）及 **收作业**。
 - **离线/关机卡片持久化 + Wake-on-LAN 远程开机**、**立即/10 秒倒计时关机与重启**。
 - **一键跨版本远程更新学生端**（分批限流直推 + 自动绕过系统代理 + 跨版本通用兼容通道 + 40 秒未升级自动补发）；原生 C# 安装程序强制目录隔离 + 白名单安全卸载（绝不误删用户文件）。
@@ -106,8 +106,8 @@ flowchart LR
 ## 快速部署（教室使用）
 
 ### Windows 教室
-1. **教师机**：运行打包好的 `ClassCastPro_教师端安装程序_v7.11.exe`（默认安装至 `C:\Program Files\ClassCastPro\Teacher` 并自动配置防火墙与开机自启）。
-2. **学生机**：运行 `ClassCastPro_学生端安装程序_v7.11.exe`（支持 `--silent` 静默部署）；已安装旧版学生机的教室，只需在教师端右上角点击 **「更新学生端」** 即可全班自动升级。
+1. **教师机**：运行打包好的 `ClassCastPro_教师端安装程序_v7.12.exe`（默认安装至 `C:\Program Files\ClassCastPro\Teacher` 并自动配置防火墙与开机自启）。
+2. **学生机**：运行 `ClassCastPro_学生端安装程序_v7.12.exe`（支持 `--silent` 静默部署）；已安装旧版学生机的教室，只需在教师端右上角点击 **「更新学生端」** 即可全班自动升级。
 
 ### macOS 教室（Apple Silicon & Intel）
 1. **方式 A：安装 `.dmg` 安装包**（支持从 GitHub Actions / Releases 获取或本机执行 `python3 app/build_macos.py` 生成）

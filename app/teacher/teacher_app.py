@@ -135,6 +135,8 @@ class StudentCard(QFrame):
         self.ip = ip
         self.raw_name = name
         self.student_name = name
+        self.teacher_note = ""
+        self.student_note = ""
         self.online = online
         self.mac = mac
         self.selected = False
@@ -266,7 +268,16 @@ class StudentCard(QFrame):
                 "StudentCard:hover { border: 1px solid #007AFF; }"
             )
 
-    def set_offline(self, display_name: str | None = None):
+    def set_offline(
+        self,
+        display_name: str | None = None,
+        teacher_note: str | None = None,
+        student_note: str | None = None,
+    ):
+        if teacher_note is not None:
+            self.teacher_note = str(teacher_note).strip()
+        if student_note is not None:
+            self.student_note = str(student_note).strip()
         if display_name:
             self.student_name = display_name
         self.online = False
@@ -278,7 +289,8 @@ class StudentCard(QFrame):
             "background: #E5E5EA; color: #8E8E93; border-radius: 8px; font-size: 12px;"
         )
         self.status_dot.setStyleSheet("background: #AEAEB2; border-radius: 4px; border: none;")
-        self.title_lbl.setText(self.student_name)
+        card_title = self.teacher_note or self.student_note or self.student_name or self.raw_name
+        self.title_lbl.setText(card_title)
         self.title_lbl.setStyleSheet("font-weight: 600; color: #6E6E73; font-size: 13px; background: transparent;")
         self.badge_lbl.setText("离线")
         self.badge_lbl.setStyleSheet(
@@ -287,21 +299,41 @@ class StudentCard(QFrame):
         self.badge_lbl.setVisible(True)
         ip_disp = self.ip if not self.ip.startswith("MAC:") else "未分配IP"
         mac_disp = self.mac or "未记录MAC"
-        self.sub_lbl.setText(f"{ip_disp} · {mac_disp}")
+        if self.teacher_note and self.student_note and self.teacher_note != self.student_note:
+            self.sub_lbl.setText(f"学生备注: {self.student_note} · {ip_disp}")
+        elif self.student_note and not self.teacher_note:
+            self.sub_lbl.setText(f"自备注 · {ip_disp} · {mac_disp}")
+        else:
+            self.sub_lbl.setText(f"{ip_disp} · {mac_disp}")
         self.sub_lbl.setStyleSheet("color: #8E8E93; font-size: 11px; padding-left: 2px; background: transparent;")
-        alias_tip = f" [原机名: {self.raw_name}]" if self.student_name != self.raw_name else ""
+        notes_tip = (
+            f"老师备注：{self.teacher_note or '无'} | 学生自设备注：{self.student_note or '无'} | 原设备名：{self.raw_name}"
+        )
         self.setToolTip(
-            f"[离线/已关机] {self.student_name}{alias_tip}\n"
+            f"[离线/已关机] {card_title}\n"
+            f"{notes_tip}\n"
             f"上次 IP: {ip_disp} | MAC: {mac_disp}\n"
             f"双击或右键可发送 Wake-on-LAN 网络唤醒远程开机。"
         )
         self._refresh_style()
 
-    def update_info(self, info: dict, display_name: str | None = None):
+    def update_info(
+        self,
+        info: dict,
+        display_name: str | None = None,
+        teacher_note: str | None = None,
+        student_note: str | None = None,
+    ):
         was_offline = not self.online
         self.online = True
         self.raw_name = info.get("name", self.raw_name)
-        self.student_name = display_name if display_name else self.raw_name
+        if teacher_note is not None:
+            self.teacher_note = str(teacher_note).strip()
+        if student_note is not None:
+            self.student_note = str(student_note).strip()
+        elif "student_note" in info:
+            self.student_note = str(info.get("student_note") or "").strip()
+        self.student_name = display_name if display_name else (self.teacher_note or self.student_note or self.raw_name)
         if info.get("mac"):
             self.mac = normalize_mac(str(info.get("mac"))) or self.mac
         state = info.get("state", "在线")
@@ -311,7 +343,8 @@ class StudentCard(QFrame):
         self.hand_raised = bool(info.get("hand_raised", False))
         self.hand_msg = str(info.get("hand_msg", "") or "").strip()
 
-        self.title_lbl.setText(self.student_name)
+        card_title = self.teacher_note or self.student_note or self.raw_name
+        self.title_lbl.setText(card_title)
         self.title_lbl.setStyleSheet("font-weight: 600; color: #1D1D1F; font-size: 13px; background: transparent;")
 
         if self.hand_raised:
@@ -340,24 +373,34 @@ class StudentCard(QFrame):
 
         ver_tag = f" · {ver}" if ver else ""
         priv_tip = "管理员高权限" if adm else "标准权限"
-        alias_tip = f" [原机名: {self.raw_name}]" if self.student_name != self.raw_name else ""
+        notes_tip = f"老师备注：{self.teacher_note or '无'} | 学生自设备注：{self.student_note or '无'} | 原设备名：{self.raw_name}"
+        both_diff = bool(self.teacher_note and self.student_note and self.teacher_note != self.student_note)
 
         if self.hand_raised:
             msg_short = (self.hand_msg[:18] + "…") if len(self.hand_msg) > 18 else (self.hand_msg or "请求老师帮助")
             self.sub_lbl.setText(f"举手: {msg_short}")
             self.sub_lbl.setStyleSheet("color: #C96A00; font-weight: 600; font-size: 11px; padding-left: 2px; background: transparent;")
             self.setToolTip(
-                f"[举手] {self.student_name}{alias_tip} ({self.ip}) 正在举手提问！\n"
+                f"[举手] {self.student_name} ({self.ip}) 正在举手提问！\n"
+                f"{notes_tip}\n"
                 f"留言：{self.hand_msg or '无'}\n双击可立即远程协助，右键可应答放下举手。"
             )
         elif ver and ver != APP_VERSION:
-            self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
+            if both_diff:
+                self.sub_lbl.setText(f"学生备注: {self.student_note} · {ver}")
+            else:
+                self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
             self.sub_lbl.setStyleSheet("color: #C96A00; font-size: 11px; padding-left: 2px; background: transparent;")
-            self.setToolTip(f"{self.student_name}{alias_tip} ({self.ip}) 当前版本 {ver} ({priv_tip})，可点击「更新学生端」升级至 {APP_VERSION}")
+            self.setToolTip(f"{self.student_name} ({self.ip})\n{notes_tip}\n当前版本 {ver} ({priv_tip})，可点击「更新学生端」升级至 {APP_VERSION}")
         else:
-            self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
+            if both_diff:
+                self.sub_lbl.setText(f"学生备注: {self.student_note} · {self.ip}")
+            elif self.student_note and not self.teacher_note:
+                self.sub_lbl.setText(f"自备注 · {self.ip} · {state}{ver_tag}")
+            else:
+                self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
             self.sub_lbl.setStyleSheet("color: #86868B; font-size: 11px; padding-left: 2px; background: transparent;")
-            self.setToolTip(f"{self.student_name}{alias_tip} ({self.ip}) {ver or ''} · {priv_tip} — 双击远程控制 / 右键重命名或更多操作")
+            self.setToolTip(f"{self.student_name} ({self.ip})\n{notes_tip}\n{ver or ''} · {priv_tip} — 双击远程控制 / 右键重命名或更多操作")
 
         if prev_hand != self.hand_raised or was_offline:
             self._refresh_style()
@@ -481,6 +524,8 @@ class TeacherMainWindow(QMainWindow):
         self.cfg["multicast_ip"] = channel_to_multicast_ip(self.channel)
         if not isinstance(self.cfg.get("student_aliases"), dict):
             self.cfg["student_aliases"] = {}
+        if not isinstance(self.cfg.get("student_self_notes"), dict):
+            self.cfg["student_self_notes"] = {}
         if not isinstance(self.cfg.get("known_students"), dict):
             self.cfg["known_students"] = {}
         if not isinstance(self.cfg.get("student_order"), list):
@@ -929,7 +974,10 @@ class TeacherMainWindow(QMainWindow):
             if key in self.cards:
                 continue
             disp = self._resolve_student_name(ip or key, raw)
-            self._create_card(key, disp, raw, online=False, mac=norm_mac)
+            t_note = self._get_teacher_note(ip or key, raw)
+            s_note = self._get_student_note(ip or key, raw, mac=norm_mac)
+            card = self._create_card(key, disp, raw, online=False, mac=norm_mac)
+            card.set_offline(display_name=disp, teacher_note=t_note, student_note=s_note)
             existing_macs.add(norm_mac)
             changed = True
         if changed:
@@ -1355,25 +1403,86 @@ class TeacherMainWindow(QMainWindow):
             r_fps = int(self.cfg.get("record_fps", 60))
             self._log(f"已保存系统设置 | 频道 {self.channel} | 录屏 {r_fps}FPS {q_lbl}")
 
-    def _resolve_student_name(self, ip: str, raw_name: str) -> str:
+    def _get_teacher_note(self, ip: str, raw_name: str) -> str:
+        """Return ONLY the Teacher's private remark/alias for this student (NEVER exposed to students)."""
         aliases = self.cfg.get("student_aliases") or {}
-        if raw_name and raw_name in aliases and aliases[raw_name]:
-            return str(aliases[raw_name])
-        if ip in aliases and aliases[ip]:
-            return str(aliases[ip])
+        if raw_name and aliases.get(raw_name):
+            return str(aliases[raw_name]).strip()
+        if ip and aliases.get(ip):
+            return str(aliases[ip]).strip()
+        return ""
+
+    def _get_student_note(self, ip: str, raw_name: str, mac: str = "", incoming_note: str | None = None) -> str:
+        """Return ONLY the Student's own self-remark (visible to both Teacher and classmates)."""
+        if incoming_note is not None:
+            return str(incoming_note).strip()[:32]
+        notes = self.cfg.get("student_self_notes") or {}
+        nm = normalize_mac(mac) if mac else ""
+        if nm and nm in notes:
+            return str(notes.get(nm) or "").strip()
+        if raw_name and raw_name in notes:
+            return str(notes.get(raw_name) or "").strip()
+        if ip and ip in notes:
+            return str(notes.get(ip) or "").strip()
+        cards_d = getattr(self, "cards", None)
+        card = cards_d.get(ip) if (ip and isinstance(cards_d, dict)) else None
+        if card is not None and isinstance(getattr(card, "student_note", None), str) and card.student_note:
+            return str(card.student_note).strip()
+        return ""
+
+    def _save_student_self_note(self, ip: str, raw_name: str, mac: str, note: str) -> bool:
+        """Persist a student's self-set device remark on Teacher PC; returns True if value changed."""
+        clean = str(note or "").strip()[:32]
+        notes = self.cfg.setdefault("student_self_notes", {})
+        nm = normalize_mac(mac) if mac else ""
+        keys = [k for k in (nm, raw_name, ip) if k]
+        if not keys:
+            return False
+        prev = ""
+        for k in keys:
+            if k in notes:
+                prev = str(notes.get(k) or "").strip()
+                break
+        changed = (clean != prev)
+        for k in keys:
+            if clean:
+                notes[k] = clean
+            else:
+                notes.pop(k, None)
+        if changed:
+            save_config(self.cfg)
+        return changed
+
+    def _resolve_student_name(self, ip: str, raw_name: str) -> str:
+        """Teacher-side display name: displays BOTH Teacher's remark and Student's self-remark when both exist."""
+        t_note = self._get_teacher_note(ip, raw_name)
+        s_note = self._get_student_note(ip, raw_name)
+        if t_note and s_note and t_note != s_note:
+            return f"{t_note}（自:{s_note}）"
+        if t_note:
+            return t_note
+        if s_note:
+            return s_note
         return raw_name or ip
+
+    def _student_visible_name(self, ip: str, raw_name: str, mac: str = "", incoming_note: str | None = None) -> str:
+        """Student-visible display name: ONLY Student's own self-remark or computer name — NEVER exposes Teacher's remark!"""
+        s_note = TeacherMainWindow._get_student_note(self, ip, raw_name, mac=mac, incoming_note=incoming_note)
+        return s_note or raw_name or ip
 
     def _rename_student(self, ip: str):
         card = self.cards.get(ip)
         if not card:
             return
-        cur = card.student_name
         raw = card.raw_name
+        t_cur = self._get_teacher_note(ip, raw)
+        s_cur = self._get_student_note(ip, raw, mac=card.mac)
         new_name, ok = QInputDialog.getText(
             self,
-            "重命名学生机",
-            f"为 {ip}（原计算机名：{raw}）设置自定义姓名/机位名：\n（留空点确定可恢复默认原计算机名）",
-            text=cur,
+            "重命名 / 备注学生机",
+            f"为 {ip}（原计算机名：{raw}｜学生自设备注：{s_cur or '无'}）设置老师专属备注：\n"
+            f"（老师备注仅教师端可见，不会暴露给学生；留空点确定可清除老师备注）",
+            text=t_cur,
         )
         if not ok:
             return
@@ -1388,11 +1497,15 @@ class TeacherMainWindow(QMainWindow):
         save_config(self.cfg)
         info = self.http_srv.students.get(ip, {"ip": ip, "name": raw})
         disp = self._resolve_student_name(ip, raw)
+        t_now = self._get_teacher_note(ip, raw)
+        s_now = self._get_student_note(ip, raw, mac=card.mac)
         if card.online:
-            card.update_info(info, display_name=disp)
+            card.update_info(info, display_name=disp, teacher_note=t_now, student_note=s_now)
         else:
-            card.set_offline(display_name=disp)
-        self._log(f"已将学生 {ip} 重命名为：{disp}")
+            card.set_offline(display_name=disp, teacher_note=t_now, student_note=s_now)
+        if self._group_dlg is not None and self._group_dlg.isVisible():
+            self._group_dlg.refresh_from_state(initial_reveal=False)
+        self._log(f"已更新学生 {ip} 老师备注：{disp}")
 
     def _clear_student_hand(self, ip: str):
         self.ctrl_sender.send("CLEAR_HAND", [ip], repeat=2)
@@ -1464,14 +1577,27 @@ class TeacherMainWindow(QMainWindow):
             out.append((self._card_order_id(c), c.ip, c.student_name))
         return out
 
-    def _group_members_names(self, st: dict, group_idx: int) -> list[str]:
+    def _group_members_names(self, st: dict, group_idx: int, for_students: bool = False) -> list[str]:
         assignments = st.get("assignments") or {}
         meta = st.get("student_meta") or {}
-        online_map = {self._card_order_id(c): c.student_name for c in self.cards.values()}
+        if for_students:
+            online_map = {
+                self._card_order_id(c): self._student_visible_name(c.ip, c.raw_name, mac=c.mac)
+                for c in self.cards.values()
+            }
+        else:
+            online_map = {self._card_order_id(c): c.student_name for c in self.cards.values()}
         mems = []
         for oid, gi in assignments.items():
             if int(gi) == int(group_idx):
-                mems.append(online_map.get(oid) or str((meta.get(oid) or {}).get("name") or oid))
+                if oid in online_map:
+                    mems.append(online_map[oid])
+                else:
+                    rec = meta.get(oid) or {}
+                    if for_students:
+                        mems.append(str(rec.get("student_name") or rec.get("raw_name") or oid))
+                    else:
+                        mems.append(str(rec.get("name") or rec.get("student_name") or oid))
         return mems
 
     def _refresh_group_ui(self):
@@ -1530,6 +1656,14 @@ class TeacherMainWindow(QMainWindow):
         self._group_dlg = dlg
         dlg.show()
 
+    def _make_student_meta_entry(self, ip: str, disp: str) -> dict:
+        cards_d = getattr(self, "cards", None)
+        card = cards_d.get(ip) if isinstance(cards_d, dict) else None
+        raw = str(card.raw_name) if (card is not None and isinstance(getattr(card, "raw_name", None), str)) else str(disp)
+        mac = str(card.mac) if (card is not None and isinstance(getattr(card, "mac", None), str)) else ""
+        stu_vis = str(TeacherMainWindow._student_visible_name(self, ip, raw, mac=mac))
+        return {"ip": str(ip), "name": str(disp), "student_name": stu_vis, "raw_name": raw}
+
     def _perform_auto_grouping(self, group_count: int, group_names: list[str]) -> dict:
         parts = self._get_group_participants()
         if not parts:
@@ -1545,7 +1679,7 @@ class TeacherMainWindow(QMainWindow):
         for idx, (oid, ip, disp) in enumerate(shuffled):
             gi = idx % n
             assignments[oid] = gi
-            meta[oid] = {"ip": ip, "name": disp}
+            meta[oid] = TeacherMainWindow._make_student_meta_entry(self, ip, disp)
 
         sid = uuid.uuid4().hex[:10]
         state = {
@@ -1577,7 +1711,7 @@ class TeacherMainWindow(QMainWindow):
                 group_color=colors[gi],
                 group_names=names,
                 group_colors=colors,
-                members=self._group_members_names(state, gi),
+                members=self._group_members_names(state, gi, for_students=True),
                 animate=True,
             )
         self._log(f"[随机分组] 已一键自动分成 {n} 组（共 {len(shuffled)} 名学生，状态已保存）")
@@ -1598,7 +1732,7 @@ class TeacherMainWindow(QMainWindow):
             "group_count": n,
             "group_names": names,
             "assignments": {},
-            "student_meta": {oid: {"ip": ip, "name": disp} for oid, ip, disp in parts},
+            "student_meta": {oid: TeacherMainWindow._make_student_meta_entry(self, ip, disp) for oid, ip, disp in parts},
             "created_ts": time.time(),
         }
         with self._group_lock:
@@ -1642,7 +1776,7 @@ class TeacherMainWindow(QMainWindow):
                 eligible = [i for i in range(n) if counts[i] == min_c]
                 gi = rng.choice(eligible)
                 assignments[oid] = gi
-                meta[oid] = {"ip": ip, "name": disp}
+                meta[oid] = TeacherMainWindow._make_student_meta_entry(self, ip, disp)
                 newly_assigned.append((oid, ip, gi))
             if newly_assigned:
                 save_config(self.cfg)
@@ -1661,7 +1795,7 @@ class TeacherMainWindow(QMainWindow):
                 group_color=colors[gi],
                 group_names=names,
                 group_colors=colors,
-                members=self._group_members_names(st_copy, gi),
+                members=self._group_members_names(st_copy, gi, for_students=True),
                 animate=True,
             )
         if newly_assigned:
@@ -1692,7 +1826,7 @@ class TeacherMainWindow(QMainWindow):
             "team_min_size": min_s,
             "team_max_size": max_s,
             "assignments": {},
-            "student_meta": {oid: {"ip": ip, "name": disp} for oid, ip, disp in parts},
+            "student_meta": {oid: TeacherMainWindow._make_student_meta_entry(self, ip, disp) for oid, ip, disp in parts},
             "created_ts": time.time(),
         }
         with self._group_lock:
@@ -1733,13 +1867,20 @@ class TeacherMainWindow(QMainWindow):
         self.ctrl_sender.send("GROUP_DISBAND", ["ALL"], repeat=3)
         self._log("[随机分组] 已解除临时分组，全班学生端已同步恢复自由状态。")
 
-    def _online_student_directory(self) -> dict[str, tuple[str, str]]:
-        """Return mapping oid -> (ip, display_name) for currently online students (safe to read from HTTP threads)."""
+    def _online_student_directory(self, for_students: bool = False) -> dict[str, tuple[str, str]]:
+        """Return mapping oid -> (ip, display_name) for online students.
+        When for_students=True, ONLY returns student-visible names (student_note or hostname — NEVER teacher's remark!).
+        """
         out: dict[str, tuple[str, str]] = {}
         try:
             for ip, card in list(self.cards.items()):
                 if card.online:
-                    out[self._card_order_id(card)] = (card.ip, card.student_name)
+                    nm = (
+                        self._student_visible_name(card.ip, card.raw_name, mac=card.mac)
+                        if for_students
+                        else card.student_name
+                    )
+                    out[self._card_order_id(card)] = (card.ip, nm)
         except Exception:
             pass
         return out
@@ -1762,7 +1903,7 @@ class TeacherMainWindow(QMainWindow):
         gnames = list(st.get("group_names") or [])
         assignments: dict[str, int] = dict(st.get("assignments") or {})
         meta: dict[str, dict] = dict(st.get("student_meta") or {})
-        online_dir = self._online_student_directory()
+        online_dir = self._online_student_directory(for_students=True)
         self._prune_invites_locked(sid)
 
         if mode == "free_team":
@@ -1781,7 +1922,8 @@ class TeacherMainWindow(QMainWindow):
                     _ip, disp = online_dir[oid]
                     buckets[gi].append({"oid": oid, "name": disp, "online": True})
                 else:
-                    saved_nm = str((meta.get(oid) or {}).get("name") or oid)
+                    rec = meta.get(oid) or {}
+                    saved_nm = str(rec.get("student_name") or rec.get("raw_name") or oid)
                     buckets[gi].append({"oid": oid, "name": saved_nm, "online": False})
 
         groups_out: list[dict] = []
@@ -1855,6 +1997,8 @@ class TeacherMainWindow(QMainWindow):
         ip = str(req.get("ip") or "").strip()
         raw_name = str(req.get("name") or ip).strip()
         mac = normalize_mac(str(req.get("mac") or ""))
+        if "student_note" in req:
+            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
         my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
         with self._group_lock:
             return self._build_group_state_payload_locked(my_oid=my_oid)
@@ -1864,9 +2008,13 @@ class TeacherMainWindow(QMainWindow):
         ip = str(req.get("ip") or "").strip()
         raw_name = str(req.get("name") or ip).strip()
         mac = normalize_mac(str(req.get("mac") or ""))
+        if "student_note" in req:
+            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
         action = str(req.get("action") or "").strip().lower()
         my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
-        my_name = self._resolve_student_name(ip, raw_name)
+        # Student-visible name (NEVER leaks teacher's private remark to classmates!)
+        my_name = self._student_visible_name(ip, raw_name, mac=mac)
+        my_teacher_name = self._resolve_student_name(ip, raw_name)
 
         notify_cmds: list[tuple[str, list[str], dict]] = []
         emit_event: dict | None = None
@@ -1883,8 +2031,8 @@ class TeacherMainWindow(QMainWindow):
             assignments: dict[str, int] = st.setdefault("assignments", {})
             gnames: list[str] = st.setdefault("group_names", [])
             meta: dict[str, dict] = st.setdefault("student_meta", {})
-            meta[my_oid] = {"ip": ip, "name": my_name}
-            online_dir = self._online_student_directory()
+            meta[my_oid] = {"ip": ip, "name": my_teacher_name, "student_name": my_name, "raw_name": raw_name}
+            online_dir = self._online_student_directory(for_students=True)
             self._prune_invites_locked(sid)
 
             def _group_members_oids(gi: int) -> list[str]:
@@ -1894,7 +2042,7 @@ class TeacherMainWindow(QMainWindow):
                 if oid in online_dir:
                     return online_dir[oid]
                 m = meta.get(oid) or {}
-                return str(m.get("ip") or ""), str(m.get("name") or oid)
+                return str(m.get("ip") or ""), str(m.get("student_name") or m.get("raw_name") or oid)
 
             if action == "invite":
                 target_oid = str(req.get("target_oid") or "").strip()
@@ -2010,8 +2158,14 @@ class TeacherMainWindow(QMainWindow):
                         assignments[my_oid] = target_gi
 
                     st["group_count"] = max(len(gnames), target_gi + 1)
-                    meta[from_oid] = {"ip": from_ip, "name": from_name}
-                    meta[my_oid] = {"ip": ip, "name": my_name}
+                    prev_fm = meta.get(from_oid) or {}
+                    meta[from_oid] = {
+                        "ip": from_ip,
+                        "name": str(prev_fm.get("name") or from_name),
+                        "student_name": from_name,
+                        "raw_name": str(prev_fm.get("raw_name") or from_name),
+                    }
+                    meta[my_oid] = {"ip": ip, "name": my_teacher_name, "student_name": my_name, "raw_name": raw_name}
 
                     # Remove reciprocal or now-redundant invites involving members of this group if full
                     grp_mems_oids = _group_members_oids(target_gi)
@@ -2028,7 +2182,7 @@ class TeacherMainWindow(QMainWindow):
 
                     gn = gnames[target_gi]
                     col = GROUP_PALETTE[target_gi % len(GROUP_PALETTE)]
-                    mems_names = self._group_members_names(st, target_gi)
+                    mems_names = self._group_members_names(st, target_gi, for_students=True)
                     for m_oid in grp_mems_oids:
                         m_ip, _m_nm = _resolve_oid_ip_name(m_oid)
                         if m_ip:
@@ -2069,7 +2223,7 @@ class TeacherMainWindow(QMainWindow):
                 col = GROUP_PALETTE[old_gi % len(GROUP_PALETTE)]
                 # Sync remaining teammates + the student who left
                 rem_oids = _group_members_oids(old_gi)
-                rem_names = self._group_members_names(st, old_gi)
+                rem_names = self._group_members_names(st, old_gi, for_students=True)
                 for m_oid in rem_oids:
                     m_ip, _m_nm = _resolve_oid_ip_name(m_oid)
                     if m_ip:
@@ -2115,8 +2269,11 @@ class TeacherMainWindow(QMainWindow):
             return {"ok": False, "error": "消息不能为空"}
         if len(text) > 1000:
             text = text[:1000]
+        if "student_note" in req:
+            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
         my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
-        my_name = self._resolve_student_name(ip, raw_name)
+        # Teammate chat strictly uses student-visible self-remark (NEVER leaks teacher's remark!)
+        my_name = self._student_visible_name(ip, raw_name, mac=mac)
         ts_val = float(req.get("ts") or time.time())
         msg_id = str(req.get("msg_id") or uuid.uuid4().hex[:12])
 
@@ -2183,8 +2340,11 @@ class TeacherMainWindow(QMainWindow):
         raw_name = str(req.get("name") or ip).strip()
         mac = normalize_mac(str(req.get("mac") or ""))
         req_sid = str(req.get("session_id") or "")
+        if "student_note" in req:
+            self._save_student_self_note(ip, raw_name, mac, str(req.get("student_note") or ""))
         oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
         disp_name = self._resolve_student_name(ip, raw_name)
+        stu_vis_name = self._student_visible_name(ip, raw_name, mac=mac)
 
         with self._group_lock:
             st = self.cfg.get("active_grouping") or {}
@@ -2209,11 +2369,11 @@ class TeacherMainWindow(QMainWindow):
                 eligible = [i for i in range(n) if counts[i] == min_c]
                 gi = random.SystemRandom().choice(eligible)
                 assignments[oid] = gi
-                meta[oid] = {"ip": ip, "name": disp_name}
+                meta[oid] = {"ip": ip, "name": disp_name, "student_name": stu_vis_name, "raw_name": raw_name}
                 save_config(self.cfg)
                 is_new = True
 
-            members = self._group_members_names(st, gi)
+            members = self._group_members_names(st, gi, for_students=True)
             res = {
                 "ok": True,
                 "session_id": sid,
@@ -2223,7 +2383,8 @@ class TeacherMainWindow(QMainWindow):
                 "group_names": names,
                 "group_colors": colors,
                 "members": members,
-                "student_name": disp_name,
+                "student_name": stu_vis_name,
+                "teacher_student_name": disp_name,
                 "ip": ip,
                 "oid": oid,
                 "is_new": is_new,
@@ -2233,11 +2394,12 @@ class TeacherMainWindow(QMainWindow):
 
     def _on_group_draw_received(self, res: dict):
         self._refresh_group_ui()
+        t_nm = str(res.get("teacher_student_name") or res.get("student_name") or "")
         if res.get("is_new"):
-            self._log(f"[学生抽组] {res.get('student_name')} ({res.get('ip')}) 抽中了【{res.get('group_name')}】")
+            self._log(f"[学生抽组] {t_nm} ({res.get('ip')}) 抽中了【{res.get('group_name')}】")
         if self._group_dlg is not None and self._group_dlg.isVisible():
             self._group_dlg.on_live_student_drawn(
-                str(res.get("student_name") or ""),
+                t_nm,
                 int(res.get("group_index", 0)),
                 str(res.get("group_name") or ""),
                 str(res.get("group_color") or "#007AFF"),
@@ -3143,6 +3305,8 @@ class TeacherMainWindow(QMainWindow):
         ts = float(msg.get("ts") or time.time())
         if not text:
             return
+        if "student_note" in msg:
+            self._save_student_self_note(ip, raw_name, mac, str(msg.get("student_note") or ""))
         peer_key = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
         disp_name = self._resolve_student_name(ip, raw_name)
         entry = self.chat_store.append(peer_key, "student", text, ts=ts, sender_name=disp_name)
@@ -3250,6 +3414,11 @@ class TeacherMainWindow(QMainWindow):
         ip = info["ip"]
         raw_name = info.get("name", ip)
         hb_mac = normalize_mac(str(info.get("mac", "") or ""))
+        note_changed = False
+        if "student_note" in info:
+            note_changed = self._save_student_self_note(ip, raw_name, hb_mac, str(info.get("student_note") or ""))
+        t_note = self._get_teacher_note(ip, raw_name)
+        s_note = self._get_student_note(ip, raw_name, mac=hb_mac)
         disp_name = self._resolve_student_name(ip, raw_name)
         need_relayout = False
 
@@ -3310,7 +3479,17 @@ class TeacherMainWindow(QMainWindow):
                 self._pending_updates.pop(ip, None)
                 self._log(f"[更新完成] {disp_name} ({ip}) 已从 {upd_rec.get('from_ver', '旧版')} 成功升级至 {cur_ver}！")
 
-        self.cards[ip].update_info(info, display_name=disp_name)
+        self.cards[ip].update_info(info, display_name=disp_name, teacher_note=t_note, student_note=s_note)
+
+        # If student updated their self-remark while grouping is active, refresh Teacher console & classmates!
+        if note_changed:
+            if self._group_dlg is not None and self._group_dlg.isVisible():
+                self._group_dlg.refresh_from_state(initial_reveal=False)
+            with self._group_lock:
+                _act = bool((self.cfg.get("active_grouping") or {}).get("active"))
+                _sid = str((self.cfg.get("active_grouping") or {}).get("session_id") or "")
+            if _act:
+                self.ctrl_sender.send("GROUP_STATE_CHANGED", ["ALL"], repeat=1, session_id=_sid)
 
         # Keep temporary grouping badge & student state synced across reconnects / restarts
         with self._group_lock:
@@ -3337,7 +3516,7 @@ class TeacherMainWindow(QMainWindow):
                         group_index=gi,
                         group_name=gn,
                         group_color=col,
-                        members=self._group_members_names(grp_st, gi),
+                        members=self._group_members_names(grp_st, gi, for_students=True),
                         mode=str(grp_st.get("mode") or "teacher_auto"),
                     )
             elif grp_st.get("mode") == "student_draw" and ip not in self._group_synced_ips:

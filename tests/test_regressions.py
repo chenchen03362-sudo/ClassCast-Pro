@@ -612,8 +612,9 @@ def test_17_temporary_random_grouping_animations_and_persistence():
         dummy._card_order_id = ta.TeacherMainWindow._card_order_id
         dummy._student_peer_key.side_effect = lambda ip, mac="", raw_name="": ta.TeacherMainWindow._student_peer_key(dummy, ip, mac, raw_name)
         dummy._resolve_student_name.side_effect = lambda ip, raw: raw
+        dummy._student_visible_name.side_effect = lambda ip, raw, mac="", incoming_note=None: ta.TeacherMainWindow._student_visible_name(dummy, ip, raw, mac, incoming_note)
         dummy._get_group_participants.side_effect = lambda: ta.TeacherMainWindow._get_group_participants(dummy)
-        dummy._group_members_names.side_effect = lambda st, gi: ta.TeacherMainWindow._group_members_names(dummy, st, gi)
+        dummy._group_members_names.side_effect = lambda st, gi, for_students=False: ta.TeacherMainWindow._group_members_names(dummy, st, gi, for_students=for_students)
         dummy._refresh_group_ui.side_effect = lambda: ta.TeacherMainWindow._refresh_group_ui(dummy)
         dummy._get_active_group_session_id.side_effect = lambda: ta.TeacherMainWindow._get_active_group_session_id(dummy)
 
@@ -1043,6 +1044,100 @@ def test_20_free_teaming_class_visibility_and_teammate_chat():
     print("[PASS 20] Free Teaming (invite/accept/capacity), class-wide visibility, teammate chat & Hub/Teacher UIs verified")
 
 
+def test_21_dual_remarks_teacher_both_and_student_isolation():
+    """Verify student self-remark + teacher remark dual system:
+    - Student can set self-remark in StudentSettingsDialog
+    - Teacher sees BOTH teacher remark AND student self-remark (on StudentCard & _resolve_student_name)
+    - Students ONLY see their own & classmates' self-remarks (NEVER teacher's private remark!) in grouping & chat payloads.
+    """
+    from unittest.mock import Mock
+    import teacher.teacher_app as ta
+    import student.student_app as sa
+    from common.chat_store import ChatHistoryStore
+
+    # 1. StudentSettingsDialog edits & saves student_note cleanly
+    notes_saved: list[str] = []
+    cfg_stu = proto.load_config()
+    cfg_stu["student_note"] = "旧备注"
+    s_dlg = sa.StudentSettingsDialog(
+        cfg_stu,
+        lambda enabled, auto_hide, pos, channel: None,
+        on_note_changed=lambda n: notes_saved.append(n),
+    )
+    assert s_dlg.ed_note.text() == "旧备注"
+    s_dlg.ed_note.setText("小明")
+    s_dlg._save()
+    assert notes_saved == ["小明"]
+    s_dlg.close()
+
+    # 2. TeacherWindow helpers show BOTH remarks to teacher, and isolate teacher remark from students!
+    dummy = Mock()
+    dummy.cfg = {
+        "student_aliases": {"PC-001": "1号-王明", "10.0.0.1": "1号-王明"},
+        "student_self_notes": {"PC-001": "小明", "10.0.0.1": "小明", "PC-002": "小红", "10.0.0.2": "小红"},
+        "active_grouping": {
+            "active": True,
+            "session_id": "rem_sess_1",
+            "mode": "free_team",
+            "team_size_mode": "fixed",
+            "team_min_size": 2,
+            "team_max_size": 3,
+            "group_count": 1,
+            "group_names": ["第 1 组"],
+            "assignments": {"MAC:AA:BB:CC:DD:EE:01": 0, "MAC:AA:BB:CC:DD:EE:02": 0},
+            "student_meta": {},
+        },
+    }
+    dummy._pending_team_invites = []
+    dummy.group_chat_store = ChatHistoryStore("test_group_chat_iso.json")
+
+    c1 = ta.StudentCard("10.0.0.1", "PC-001", online=True, mac="AA:BB:CC:DD:EE:01")
+    c2 = ta.StudentCard("10.0.0.2", "PC-002", online=True, mac="AA:BB:CC:DD:EE:02")
+    c3 = ta.StudentCard("10.0.0.3", "PC-003", online=True, mac="AA:BB:CC:DD:EE:03")
+    dummy.cards = {"10.0.0.1": c1, "10.0.0.2": c2, "10.0.0.3": c3}
+    dummy._card_order_id = ta.TeacherMainWindow._card_order_id
+    dummy._get_teacher_note = lambda ip, raw: ta.TeacherMainWindow._get_teacher_note(dummy, ip, raw)
+    dummy._get_student_note = lambda ip, raw, mac="", incoming_note=None: ta.TeacherMainWindow._get_student_note(dummy, ip, raw, mac, incoming_note)
+    dummy._resolve_student_name = lambda ip, raw: ta.TeacherMainWindow._resolve_student_name(dummy, ip, raw)
+    dummy._student_visible_name = lambda ip, raw, mac="", incoming_note=None: ta.TeacherMainWindow._student_visible_name(dummy, ip, raw, mac, incoming_note)
+    dummy._online_student_directory = lambda for_students=False: ta.TeacherMainWindow._online_student_directory(dummy, for_students=for_students)
+    dummy._prune_invites_locked = lambda sid: ta.TeacherMainWindow._prune_invites_locked(dummy, sid)
+
+    # Teacher resolves BOTH teacher remark and student self-remark!
+    t_disp_1 = dummy._resolve_student_name("10.0.0.1", "PC-001")
+    assert "1号-王明" in t_disp_1 and "小明" in t_disp_1, f"Teacher should see both remarks, got: {t_disp_1}"
+    c1.update_info({"ip": "10.0.0.1", "name": "PC-001", "state": "在线", "ver": proto.APP_VERSION}, display_name=t_disp_1, teacher_note="1号-王明", student_note="小明")
+    assert c1.title_lbl.text() == "1号-王明"
+    assert "小明" in c1.sub_lbl.text()
+    assert "老师备注：1号-王明" in c1.toolTip() and "学生自设备注：小明" in c1.toolTip()
+
+    c2.update_info({"ip": "10.0.0.2", "name": "PC-002", "state": "在线", "ver": proto.APP_VERSION}, display_name="小红", teacher_note="", student_note="小红")
+    assert c2.title_lbl.text() == "小红"
+
+    # Student-visible names MUST NEVER contain Teacher's private remark ("1号-王明")!
+    assert dummy._student_visible_name("10.0.0.1", "PC-001", mac="AA:BB:CC:DD:EE:01") == "小明"
+    assert dummy._student_visible_name("10.0.0.2", "PC-002", mac="AA:BB:CC:DD:EE:02") == "小红"
+    assert dummy._student_visible_name("10.0.0.3", "PC-003", mac="AA:BB:CC:DD:EE:03") == "PC-003"
+
+    # Group members for Teacher vs for Students
+    mems_teacher = ta.TeacherMainWindow._group_members_names(dummy, dummy.cfg["active_grouping"], 0, for_students=False)
+    mems_students = ta.TeacherMainWindow._group_members_names(dummy, dummy.cfg["active_grouping"], 0, for_students=True)
+    assert any("1号-王明" in m and "小明" in m for m in mems_teacher)
+    assert set(mems_students) == {"小明", "小红"}
+    assert all("1号-王明" not in m for m in mems_students)
+
+    # Full /api/group_state JSON sent to students MUST NOT leak Teacher's remark anywhere!
+    stu_payload = ta.TeacherMainWindow._build_group_state_payload_locked(dummy, my_oid="MAC:AA:BB:CC:DD:EE:02")
+    raw_json = json.dumps(stu_payload, ensure_ascii=False)
+    assert "小明" in raw_json and "小红" in raw_json and "PC-003" in raw_json
+    assert "1号-王明" not in raw_json, f"Teacher private remark leaked into student payload: {raw_json}"
+
+    c1.close()
+    c2.close()
+    c3.close()
+    print("[PASS 21] Dual remarks (Teacher sees BOTH remarks; Students ONLY see student self-remarks) verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1065,7 +1160,8 @@ def main():
     test_18_student_dock_free_drag_edge_autohide_and_settings()
     test_19_popup_translucent_homework_close_and_dock_zero_drift()
     test_20_free_teaming_class_visibility_and_teammate_chat()
-    print("\n=== ALL 20 REGRESSION TESTS PASSED (v7.11 FULLY VERIFIED) ===")
+    test_21_dual_remarks_teacher_both_and_student_isolation()
+    print("\n=== ALL 21 REGRESSION TESTS PASSED (v7.12 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

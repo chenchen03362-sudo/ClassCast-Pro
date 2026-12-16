@@ -2315,6 +2315,7 @@ class StudentChatDialog(QDialog):
         student_ip: str,
         student_mac: str,
         chat_store: ChatHistoryStore,
+        get_student_note=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -2323,6 +2324,7 @@ class StudentChatDialog(QDialog):
         self.student_ip = student_ip
         self.student_mac = student_mac
         self.chat_store = chat_store
+        self.get_student_note = get_student_note
 
         self.setWindowTitle("给老师发消息（保留 24 小时记录）")
         self.resize(450, 520)
@@ -2474,12 +2476,15 @@ class StudentChatDialog(QDialog):
         now_ts = time.time()
         base_url = str(self.get_teacher_http() or "").rstrip("/")
 
+        cur_note = str(self.get_student_note() or "").strip() if callable(self.get_student_note) else ""
+
         def _worker():
             try:
                 body = json.dumps({
                     "ip": self.student_ip,
                     "mac": self.student_mac,
                     "name": self.student_name,
+                    "student_note": cur_note,
                     "text": txt,
                     "ts": now_ts,
                 }).encode("utf-8")
@@ -2490,7 +2495,7 @@ class StudentChatDialog(QDialog):
                     method="POST",
                 )
                 urllib.request.urlopen(req, timeout=4.0).read()
-                entry = self.chat_store.append("teacher", "student", txt, ts=now_ts, sender_name=self.student_name)
+                entry = self.chat_store.append("teacher", "student", txt, ts=now_ts, sender_name=(cur_note or self.student_name))
                 self.send_result.emit(True, "", entry)
             except Exception as e:
                 self.send_result.emit(False, f"发送失败（请确认教师端在线）：{e}", {"text": txt})
@@ -2526,6 +2531,7 @@ class StudentGroupDrawDialog(QDialog):
         student_name: str = "",
         student_ip: str = "",
         student_mac: str = "",
+        student_note: str = "",
         preassigned: dict | None = None,
         on_assigned=None,
         parent=None,
@@ -2539,6 +2545,7 @@ class StudentGroupDrawDialog(QDialog):
         self.student_name = student_name
         self.student_ip = student_ip
         self.student_mac = student_mac
+        self.student_note = str(student_note or "").strip()
         self.on_assigned = on_assigned
         self._pending_result: dict | None = preassigned
         self._picked_card_idx: int = -1
@@ -2648,6 +2655,7 @@ class StudentGroupDrawDialog(QDialog):
                     "ip": self.student_ip,
                     "mac": self.student_mac,
                     "name": self.student_name,
+                    "student_note": self.student_note,
                 }).encode("utf-8")
                 req = urllib.request.Request(
                     self.draw_url,
@@ -2822,6 +2830,8 @@ class StudentGroupHubDialog(QDialog):
         student_mac: str,
         on_group_synced=None,
         initial_tab: int = 0,
+        get_student_note=None,
+        on_edit_note=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -2830,6 +2840,8 @@ class StudentGroupHubDialog(QDialog):
         self.student_ip = student_ip
         self.student_mac = student_mac
         self.on_group_synced = on_group_synced
+        self.get_student_note = get_student_note
+        self.on_edit_note = on_edit_note
         self._state: dict = {}
         self._seen_chat_ids: set[str] = set()
         self._busy_action = False
@@ -2880,6 +2892,16 @@ class StudentGroupHubDialog(QDialog):
         self.lbl_rule = QLabel("")
         self.lbl_rule.setStyleSheet("font-size: 12px; color: #71717A;")
         hlay.addWidget(self.lbl_rule, 1)
+
+        if callable(self.on_edit_note):
+            cur_n = str(self.get_student_note() or "").strip() if callable(self.get_student_note) else ""
+            self.btn_edit_note = QPushButton(f"备注: {cur_n}" if cur_n else "设置我的备注")
+            self.btn_edit_note.setCursor(Qt.PointingHandCursor)
+            self.btn_edit_note.setToolTip("设置自己的设备备注，让老师和同学知道你是谁")
+            self.btn_edit_note.clicked.connect(self._on_edit_note_clicked)
+            hlay.addWidget(self.btn_edit_note)
+        else:
+            self.btn_edit_note = None
 
         self.btn_refresh = QPushButton("刷新")
         self.btn_refresh.setCursor(Qt.PointingHandCursor)
@@ -2972,9 +2994,28 @@ class StudentGroupHubDialog(QDialog):
         self._poll_timer.stop()
         super().closeEvent(event)
 
+    def _on_edit_note_clicked(self):
+        if callable(self.on_edit_note):
+            self.on_edit_note()
+            self.sync_note_button()
+            QTimer.singleShot(250, self.refresh_async)
+
+    def sync_note_button(self):
+        if self.btn_edit_note is not None and callable(self.get_student_note):
+            cur_n = str(self.get_student_note() or "").strip()
+            self.btn_edit_note.setText(f"备注: {cur_n}" if cur_n else "设置我的备注")
+
+    def _current_note(self) -> str:
+        return str(self.get_student_note() or "").strip() if callable(self.get_student_note) else ""
+
     def refresh_async(self):
         base = self.get_teacher_http()
-        qs = urllib.parse.urlencode({"ip": self.student_ip, "mac": self.student_mac, "name": self.student_name})
+        qs = urllib.parse.urlencode({
+            "ip": self.student_ip,
+            "mac": self.student_mac,
+            "name": self.student_name,
+            "student_note": self._current_note(),
+        })
         url = f"{base}/api/group_state?{qs}"
 
         def _worker():
@@ -2999,6 +3040,7 @@ class StudentGroupHubDialog(QDialog):
             "ip": self.student_ip,
             "mac": self.student_mac,
             "name": self.student_name,
+            "student_note": self._current_note(),
             **payload,
         }
 
@@ -3052,6 +3094,7 @@ class StudentGroupHubDialog(QDialog):
             "ip": self.student_ip,
             "mac": self.student_mac,
             "name": self.student_name,
+            "student_note": self._current_note(),
             "text": txt,
             "ts": time.time(),
             "msg_id": msg_id,
@@ -3529,19 +3572,23 @@ class _DragFriendlyButton(QPushButton):
 
 
 class StudentSettingsDialog(QDialog):
-    """Apple-minimalist settings window for Student PC: toggle floating dock, edge auto-hide, snap position & channel."""
+    """Apple-minimalist settings window for Student PC: self-remark, floating dock, edge auto-hide, snap position & channel."""
 
-    def __init__(self, cfg: dict, on_apply, parent=None):
+    def __init__(self, cfg: dict, on_apply, on_note_changed=None, parent=None):
         super().__init__(parent)
         self.cfg = cfg
         self.on_apply = on_apply
+        self.on_note_changed = on_note_changed
+        self.student_note: str = str(cfg.get("student_note") or "").strip()
         self.setWindowTitle("ClassCast Pro 学生端设置")
-        self.resize(410, 340)
+        self.resize(430, 445)
         self.setStyleSheet(
             "QDialog { background: #F5F5F7; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; }"
             "QFrame#Card { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 14px; }"
             "QLabel { color: #1D1D1F; background: transparent; }"
             "QCheckBox { color: #1D1D1F; font-size: 13px; spacing: 8px; padding: 3px 0px; }"
+            "QLineEdit { background: #F2F2F7; color: #1D1D1F; border: 1px solid #D2D2D7; border-radius: 8px; padding: 7px 10px; font-size: 13px; }"
+            "QLineEdit:focus { border: 1.5px solid #1D1D1F; background: #FFFFFF; }"
             "QSpinBox { background: #F2F2F7; color: #1D1D1F; border: 1px solid #D2D2D7; border-radius: 8px; padding: 5px 10px; font-size: 13px; }"
             "QPushButton { background: #F2F2F7; color: #1D1D1F; border: none; border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 600; }"
             "QPushButton:hover { background: #E5E5EA; }"
@@ -3552,6 +3599,24 @@ class StudentSettingsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(18, 16, 18, 16)
         root.setSpacing(12)
+
+        card_note = QFrame()
+        card_note.setObjectName("Card")
+        nl = QVBoxLayout(card_note)
+        nl.setContentsMargins(16, 12, 16, 12)
+        nl.setSpacing(6)
+        lbl_n = QLabel("我的设备备注")
+        lbl_n.setStyleSheet("font-size: 14px; font-weight: 700;")
+        nl.addWidget(lbl_n)
+        lbl_nh = QLabel("老师和同学都会看到你设置的备注，方便自由组队和发消息识别（留空则显示原计算机名）")
+        lbl_nh.setWordWrap(True)
+        lbl_nh.setStyleSheet("font-size: 11px; color: #6E6E73;")
+        nl.addWidget(lbl_nh)
+        self.ed_note = QLineEdit(self.student_note)
+        self.ed_note.setMaxLength(32)
+        self.ed_note.setPlaceholderText("例如：张三 / 3排2座-小明")
+        nl.addWidget(self.ed_note)
+        root.addWidget(card_note)
 
         card_dock = QFrame()
         card_dock.setObjectName("Card")
@@ -3623,6 +3688,9 @@ class StudentSettingsDialog(QDialog):
                 b.setStyleSheet("")
 
     def _save(self):
+        self.student_note = self.ed_note.text().strip()[:32]
+        if callable(self.on_note_changed):
+            self.on_note_changed(self.student_note)
         self.on_apply(
             enabled=self.chk_enabled.isChecked(),
             auto_hide=self.chk_autohide.isChecked(),
@@ -3644,6 +3712,7 @@ class StudentEdgeDockBar(QWidget):
     chat_clicked = Signal()
     homework_clicked = Signal()
     group_clicked = Signal()
+    note_clicked = Signal()
     settings_clicked = Signal()
     position_changed = Signal(str)  # top | left | right | float | hidden
     collapsed_changed = Signal(bool)
@@ -4234,6 +4303,7 @@ class StudentEdgeDockBar(QWidget):
         act_auto = menu.addAction("临近边框自动收起")
         act_auto.setCheckable(True)
         act_auto.setChecked(self.auto_hide_edge)
+        act_note = menu.addAction("设置我的设备备注...")
         act_settings = menu.addAction("学生端设置...")
         act_close = menu.addAction("关闭悬浮快捷栏")
 
@@ -4249,6 +4319,8 @@ class StudentEdgeDockBar(QWidget):
             self.set_dock_position("float", reset_xy=True)
         elif chosen == act_auto:
             self.set_auto_hide(not self.auto_hide_edge)
+        elif chosen == act_note:
+            self.note_clicked.emit()
         elif chosen == act_settings:
             self.settings_clicked.emit()
         elif chosen == act_close:
@@ -4581,6 +4653,7 @@ class StudentAgent:
         self.my_ip = detect_lan_ip()
         self.mac_addr = resolve_mac_via_arp(self.my_ip)
         self.computer_name = os.environ.get("COMPUTERNAME") or socket.gethostname()
+        self.student_note: str = str(self.cfg.get("student_note") or "").strip()[:32]
         self.teacher_http = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
 
         self.casting = False
@@ -4851,6 +4924,7 @@ class StudentAgent:
         self.dock_bar.chat_clicked.connect(self._open_chat_dialog)
         self.dock_bar.homework_clicked.connect(self._open_submit_box_manual)
         self.dock_bar.group_clicked.connect(self._show_my_group_info)
+        self.dock_bar.note_clicked.connect(self._prompt_student_note)
         self.dock_bar.settings_clicked.connect(self._open_student_settings)
         self.dock_bar.position_changed.connect(self._on_dock_pos_changed)
         self.dock_bar.collapsed_changed.connect(self._on_dock_collapsed_changed)
@@ -4910,6 +4984,8 @@ class StudentAgent:
             student_mac=self.mac_addr,
             on_group_synced=self._save_student_group_info,
             initial_tab=tab_idx,
+            get_student_note=lambda: self.student_note,
+            on_edit_note=self._prompt_student_note,
         )
         self._group_hub_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_group_hub_dlg", None) if self._group_hub_dlg is _d else None)
@@ -4939,6 +5015,7 @@ class StudentAgent:
             "ip": self.my_ip,
             "mac": self.mac_addr,
             "name": self.computer_name,
+            "student_note": self.student_note,
             "action": "respond",
             "invite_id": invite_id,
             "accept": bool(accept),
@@ -5002,6 +5079,36 @@ class StudentAgent:
         self.dock_bar.set_dock_position(pos, emit_signal=False, reset_xy=True)
         self._refresh_dock_tray_checks()
 
+    def _apply_student_note(self, note: str):
+        clean = str(note or "").strip()[:32]
+        if clean == self.student_note:
+            return
+        self.student_note = clean
+        self.cfg["student_note"] = clean
+        save_config(self.cfg)
+        self._refresh_tray_labels()
+        if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+            self._group_hub_dlg.sync_note_button()
+            QTimer.singleShot(250, self._group_hub_dlg.refresh_async)
+        threading.Thread(target=self._push_heartbeat_soon, args=(0.05,), daemon=True).start()
+
+    def _prompt_student_note(self):
+        self._demote_mpv_topmost()
+        new_note, ok = QInputDialog.getText(
+            None,
+            "设置我的设备备注",
+            f"当前设备名：{self.computer_name}\n设置你的姓名或设备备注（老师和同学们都能看到，方便组队与发消息；留空恢复原设备名）：",
+            text=self.student_note,
+        )
+        if not ok:
+            return
+        clean = new_note.strip()[:32]
+        self._apply_student_note(clean)
+        if clean:
+            self._show_toast("设备备注已更新", f"你的设备备注已设为「{clean}」，已同步给老师和同学。")
+        else:
+            self._show_toast("设备备注已清空", f"已恢复使用默认计算机名：{self.computer_name}")
+
     def _open_student_settings(self):
         self._demote_mpv_topmost()
 
@@ -5023,7 +5130,7 @@ class StudentAgent:
                 self._apply_channel(channel)
             self._refresh_dock_tray_checks()
 
-        dlg = StudentSettingsDialog(self.cfg, _apply)
+        dlg = StudentSettingsDialog(self.cfg, _apply, on_note_changed=self._apply_student_note)
         self._settings_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_settings_dlg", None) if self._settings_dlg is _d else None)
         _bring_dialog_to_front(dlg)
@@ -5046,7 +5153,7 @@ class StudentAgent:
             self._submit_dlg.upload_url = upload_url
             _bring_dialog_to_front(self._submit_dlg)
             return
-        dlg = HomeworkSubmitDialog(upload_url, self.computer_name)
+        dlg = HomeworkSubmitDialog(upload_url, self.student_note or self.computer_name)
         self._submit_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_submit_dlg", None) if self._submit_dlg is _d else None)
         _bring_dialog_to_front(dlg)
@@ -5067,6 +5174,7 @@ class StudentAgent:
             self.my_ip,
             self.mac_addr,
             self.chat_store,
+            get_student_note=lambda: self.student_note,
         )
         self._chat_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_chat_dlg", None) if self._chat_dlg is _d else None)
@@ -5099,6 +5207,10 @@ class StudentAgent:
         self.act_group = QAction("👥 我的小组与队友聊天...", self.app)
         self.act_group.triggered.connect(lambda: self._show_my_group_info())
         menu.addAction(self.act_group)
+
+        self.act_note = QAction("🏷️ 设置我的设备备注...", self.app)
+        self.act_note.triggered.connect(self._prompt_student_note)
+        menu.addAction(self.act_note)
 
         self.act_dock_toggle = QAction("显示桌面悬浮快捷栏", self.app)
         self.act_dock_toggle.setCheckable(True)
@@ -5147,9 +5259,10 @@ class StudentAgent:
         hand_tag = " [✋ 已举手]" if self.hand_raised else ""
         self.act_hand.setText("✋ 取消举手（已举手）" if self.hand_raised else "✋ 举手提问 (Ctrl+Alt+H)")
         self.act_channel.setText(f"📡 切换班级频道 (当前：频道 {self.channel})")
+        note_tag = f"（备注：{self.student_note}）" if self.student_note else ""
         self.tray.setToolTip(
             f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]{hand_tag}\n"
-            f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
+            f"{self.computer_name}{note_tag} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
         )
         if hasattr(self, "dock_bar") and self.dock_bar is not None:
             self.dock_bar.set_hand_state(self.hand_raised)
@@ -5557,7 +5670,7 @@ class StudentAgent:
                 self._submit_dlg.upload_url = upload_url
                 _bring_dialog_to_front(self._submit_dlg)
                 return
-            dlg = HomeworkSubmitDialog(upload_url, self.computer_name)
+            dlg = HomeworkSubmitDialog(upload_url, self.student_note or self.computer_name)
             self._submit_dlg = dlg
             dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_submit_dlg", None) if self._submit_dlg is _d else None)
             _bring_dialog_to_front(dlg)
@@ -5606,6 +5719,7 @@ class StudentAgent:
                     student_name=self.computer_name,
                     student_ip=self.my_ip,
                     student_mac=self.mac_addr,
+                    student_note=self.student_note,
                     on_assigned=self._save_student_group_info,
                 )
                 self._group_dlg = dlg
@@ -6201,6 +6315,7 @@ class StudentAgent:
             self._hb_tick += 1
             payload = {
                 "name": self.computer_name,
+                "student_note": self.student_note,
                 "ip": self.my_ip,
                 "mac": self.mac_addr,
                 "state": self.state_text,

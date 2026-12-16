@@ -747,6 +747,7 @@ class TeacherHttpServer:
                         "ip": (qs.get("ip", [""])[0] or self.client_address[0]).strip(),
                         "mac": qs.get("mac", [""])[0].strip(),
                         "name": qs.get("name", [""])[0].strip(),
+                        "student_note": qs.get("student_note", [""])[0].strip(),
                     }
                     try:
                         if parent.on_group_state:
