@@ -6,8 +6,10 @@ import io
 import json
 import math
 import os
+import queue
 import random
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -51,6 +53,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
@@ -2818,6 +2821,867 @@ class TeamInvitePopup(QWidget):
         self.dismissed.emit(self.invite_id)
 
 
+CHAT_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico", ".tif", ".tiff"}
+CHAT_VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".mpg", ".mpeg"}
+CHAT_TEXT_EXTS = {
+    ".txt", ".md", ".markdown", ".json", ".csv", ".py", ".js", ".jsx", ".ts", ".tsx",
+    ".html", ".htm", ".css", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".log",
+    ".srt", ".ass", ".bat", ".ps1", ".sh", ".c", ".cpp", ".h", ".hpp", ".java", ".cs",
+    ".go", ".rs", ".sql", ".vue",
+}
+
+
+def _classify_attachment(filename: str) -> str:
+    suf = Path(str(filename or "")).suffix.lower()
+    if suf in CHAT_IMAGE_EXTS:
+        return "image"
+    if suf in CHAT_VIDEO_EXTS:
+        return "video"
+    if suf in CHAT_TEXT_EXTS:
+        return "text"
+    return "other"
+
+
+def _is_dir_writable(target: Path) -> bool:
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        probe = target / f".cc_write_probe_{os.getpid()}"
+        probe.write_bytes(b"ok")
+        probe.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def select_default_chat_files_dir(
+    custom_dir: str = "",
+    drives_override: list[tuple[str, int]] | None = None,
+    fallback_dir: Path | None = None,
+) -> Path:
+    """Select the default local auto-receive directory for student chat attachments:
+    - If student set a valid custom_dir, use it.
+    - Otherwise on Windows, prefer a writable non-C fixed local drive (largest free space first),
+      storing files in '<Drive>:\\ClassCast小组文件'.
+    - If the PC only has C: (or no writable non-C drive exists), cleanly fall back to C: user folder.
+    """
+    if custom_dir and str(custom_dir).strip():
+        cand = Path(str(custom_dir).strip())
+        if _is_dir_writable(cand):
+            return cand
+
+    fb = fallback_dir if fallback_dir is not None else (Path.home() / "ClassCast小组文件")
+
+    if drives_override is not None:
+        ordered = sorted(drives_override, key=lambda x: int(x[1]), reverse=True)
+        for root_s, _free in ordered:
+            cand = Path(root_s) / "ClassCast小组文件"
+            if _is_dir_writable(cand):
+                return cand
+        fb.mkdir(parents=True, exist_ok=True)
+        return fb
+
+    if IS_WIN:
+        candidates: list[tuple[str, int]] = []
+        try:
+            get_drive_type = ctypes.windll.kernel32.GetDriveTypeW
+            for letter in "DEFGHIJKLMNOPQRSTUVWXYZ":
+                root_s = f"{letter}:\\"
+                try:
+                    # DRIVE_FIXED == 3 (skip CD-ROM, network drives, unmounted removable drives)
+                    if int(get_drive_type(root_s)) == 3 and os.path.exists(root_s):
+                        usage = shutil.disk_usage(root_s)
+                        candidates.append((root_s, int(usage.free)))
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        for root_s, _free in candidates:
+            cand = Path(root_s) / "ClassCast小组文件"
+            if _is_dir_writable(cand):
+                return cand
+
+    try:
+        fb.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return fb
+
+
+def reveal_in_file_manager(path: Path) -> None:
+    """Open the containing folder and highlight the exact file in Windows Explorer / macOS Finder."""
+    try:
+        if IS_WIN and path.exists():
+            subprocess.Popen(["explorer", f"/select,{str(path)}"], creationflags=SUBPROCESS_FLAGS)
+            return
+        if IS_MAC and path.exists():
+            subprocess.Popen(["open", "-R", str(path)])
+            return
+    except Exception:
+        pass
+    open_path_in_os(path.parent if path.parent.exists() else path)
+
+
+def _read_text_preview(path: Path, max_bytes: int = 2_000_000) -> tuple[str, bool]:
+    """Read local text file with UTF-8 / UTF-8-SIG / GB18030 fallback; returns (text, truncated)."""
+    truncated = False
+    try:
+        sz = int(path.stat().st_size)
+        truncated = sz > max_bytes
+        with open(path, "rb") as fp:
+            raw = fp.read(max_bytes)
+    except Exception as e:
+        return f"无法读取文件内容：{e}", False
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16"):
+        try:
+            return raw.decode(enc), truncated
+        except Exception:
+            continue
+    return raw.decode("utf-8", errors="replace"), truncated
+
+
+def _open_video_preview(video_path: Path, title: str = "") -> None:
+    """Preview a local video immediately via bundled mpv (hardware-decoded with timeline & controls),
+    falling back seamlessly to the local system player if mpv is unavailable.
+    """
+    if not video_path.exists():
+        return
+    mpv_bin = find_mpv_bin()
+    if mpv_bin:
+        try:
+            win_title = f"视频预览 - {title or video_path.name}"
+            cmd = [
+                str(mpv_bin),
+                f"--title={win_title}",
+                "--force-window=yes",
+                "--osc=yes",
+                "--keep-open=yes",
+                "--autofit=960x540",
+                "--hwdec=auto-safe",
+                str(video_path),
+            ]
+            subprocess.Popen(cmd, creationflags=SUBPROCESS_FLAGS if IS_WIN else 0)
+            return
+        except Exception:
+            pass
+    open_path_in_os(video_path)
+
+
+def _paint_rounded_image_pixmap(img_path: Path, max_w: int = 248, max_h: int = 168) -> QPixmap | None:
+    pix = QPixmap(str(img_path))
+    if pix.isNull():
+        return None
+    scaled = pix.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    out = QPixmap(scaled.size())
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, scaled.width(), scaled.height()), 8.0, 8.0)
+    p.setClipPath(clip)
+    p.drawPixmap(0, 0, scaled)
+    p.end()
+    return out
+
+
+def _paint_video_poster_pixmap(thumb_path: Path | None, duration_str: str = "", width: int = 248, height: int = 138) -> QPixmap:
+    out = QPixmap(width, height)
+    out.fill(Qt.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0, 0, width, height), 8.0, 8.0)
+    p.setClipPath(clip)
+
+    loaded = False
+    if thumb_path is not None and thumb_path.exists():
+        raw = QPixmap(str(thumb_path))
+        if not raw.isNull():
+            sc = raw.scaled(width, height, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            x0 = (width - sc.width()) // 2
+            y0 = (height - sc.height()) // 2
+            p.drawPixmap(x0, y0, sc)
+            p.fillRect(0, 0, width, height, QColor(0, 0, 0, 52))
+            loaded = True
+    if not loaded:
+        grad = QLinearGradient(0, 0, width, height)
+        grad.setColorAt(0.0, QColor("#1F2937"))
+        grad.setColorAt(1.0, QColor("#09090B"))
+        p.fillRect(0, 0, width, height, grad)
+
+    # Translucent Apple circular play button in center
+    cx, cy = width / 2.0, height / 2.0
+    r = 21.0
+    p.setPen(QPen(QColor(255, 255, 255, 190), 1.5))
+    p.setBrush(QColor(0, 0, 0, 150))
+    p.drawEllipse(QPointF(cx, cy), r, r)
+    tri = QPolygonF([
+        QPointF(cx - 5.5, cy - 8.5),
+        QPointF(cx - 5.5, cy + 8.5),
+        QPointF(cx + 9.5, cy),
+    ])
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor(255, 255, 255, 245))
+    p.drawPolygon(tri)
+
+    # Bottom-right duration pill if known
+    if duration_str:
+        f = QFont("Microsoft YaHei UI", 8)
+        f.setBold(True)
+        p.setFont(f)
+        fm = p.fontMetrics()
+        tw = fm.horizontalAdvance(duration_str) + 12
+        th = 18
+        rx = width - tw - 7
+        ry = height - th - 7
+        p.setBrush(QColor(0, 0, 0, 178))
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(QRectF(rx, ry, tw, th), 5.0, 5.0)
+        p.setPen(QColor(255, 255, 255))
+        p.drawText(QRectF(rx, ry, tw, th), Qt.AlignCenter, duration_str)
+    p.end()
+    return out
+
+
+class ChatAttachmentManager(QObject):
+    """Automatically receives incoming student chat attachments to a local non-C drive (falling back to C:),
+    maintains a persistent file_id -> local_path index, and generates cached video poster thumbnails via ffmpeg.
+    """
+
+    file_ready = Signal(str, str)  # file_id, local_path
+    file_progress = Signal(str, int)  # file_id, pct (0..100)
+    file_failed = Signal(str, str)  # file_id, error
+    video_thumb_ready = Signal(str, str, str)  # file_id, thumb_jpg_path, duration_str
+
+    def __init__(self, root_dir: Path, parent=None):
+        super().__init__(parent)
+        self._lock = threading.Lock()
+        self.root_dir: Path = Path(root_dir)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._thumb_dir: Path = self.root_dir / ".thumbs"
+        self._thumb_dir.mkdir(parents=True, exist_ok=True)
+        self._index_path: Path = self.root_dir / ".file_index.json"
+        self._index: dict[str, dict] = {}
+        self._inflight: set[str] = set()
+        self._thumb_inflight: set[str] = set()
+        self._seq = 0
+        self._dl_q: queue.PriorityQueue = queue.PriorityQueue()
+        self._load_index()
+        # 2 concurrent priority workers: tiny images/texts finish in milliseconds even during a multi-GB video download
+        for _ in range(2):
+            threading.Thread(target=self._download_worker_loop, daemon=True).start()
+
+    def set_root_dir(self, new_dir: Path) -> None:
+        new_p = Path(new_dir)
+        new_p.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.root_dir = new_p
+            self._thumb_dir = new_p / ".thumbs"
+            self._thumb_dir.mkdir(parents=True, exist_ok=True)
+            self._index_path = new_p / ".file_index.json"
+        self._load_index()
+
+    def _load_index(self) -> None:
+        with self._lock:
+            if not self._index_path.exists():
+                self._index = {}
+                return
+            try:
+                raw = json.loads(self._index_path.read_text(encoding="utf-8"))
+                self._index = raw if isinstance(raw, dict) else {}
+            except Exception:
+                self._index = {}
+
+    def _save_index_unlocked(self) -> None:
+        try:
+            self.root_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._index_path.with_name(self._index_path.name + ".tmp")
+            tmp.write_text(json.dumps(self._index, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._index_path)
+        except Exception:
+            pass
+
+    def get_local_path(self, file_id: str, expected_size: int = 0) -> Path | None:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return None
+        with self._lock:
+            rec = self._index.get(fid)
+        if not isinstance(rec, dict):
+            return None
+        p_str = str(rec.get("path") or "").strip()
+        if not p_str:
+            return None
+        p = Path(p_str)
+        try:
+            if p.exists() and p.is_file():
+                if expected_size > 0 and p.stat().st_size != expected_size:
+                    return None
+                return p
+        except Exception:
+            pass
+        return None
+
+    def register_local_file(self, file_id: str, local_path: Path, filename: str = "", size: int = 0) -> None:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return
+        with self._lock:
+            self._index[fid] = {
+                "path": str(local_path),
+                "filename": str(filename or local_path.name),
+                "size": int(size or (local_path.stat().st_size if local_path.exists() else 0)),
+                "ts": time.time(),
+            }
+            self._save_index_unlocked()
+
+    def _alloc_dest_path_unlocked(self, fid: str, orig_filename: str) -> Path:
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        safe_fn = "".join(c for c in Path(orig_filename or "attachment").name if c not in r'\/:*?"<>|').strip() or f"file_{fid}"
+        cand = self.root_dir / safe_fn
+        # Check if another file_id already owns cand or if cand already exists on disk
+        claimed = {str(v.get("path") or "").lower() for k, v in self._index.items() if k != fid and isinstance(v, dict)}
+        if not cand.exists() and str(cand).lower() not in claimed:
+            return cand
+        stem, suf = cand.stem, cand.suffix
+        for i in range(2, 10000):
+            alt = self.root_dir / f"{stem}_{i}{suf}"
+            if not alt.exists() and str(alt).lower() not in claimed:
+                return alt
+        return self.root_dir / f"{fid}_{safe_fn}"
+
+    def ensure_received(self, att: dict, get_teacher_http) -> Path | None:
+        if not isinstance(att, dict):
+            return None
+        fid = str(att.get("file_id") or "").strip()
+        if not fid:
+            return None
+        fsize = int(att.get("size") or 0)
+        fname = str(att.get("filename") or "附件文件").strip() or "附件文件"
+        existing = self.get_local_path(fid, expected_size=fsize)
+        if existing is not None:
+            if _classify_attachment(fname) == "video":
+                self.ensure_video_thumb(fid, existing)
+            return existing
+
+        furl = str(att.get("url") or f"/chat_file/{fid}").strip()
+        try:
+            base = str(get_teacher_http() or "").strip()
+        except Exception:
+            base = ""
+        if not base and not furl.startswith("http"):
+            return None
+        full_url = furl if furl.startswith("http") else f"{base}{furl}"
+
+        with self._lock:
+            if fid in self._inflight:
+                return None
+            self._inflight.add(fid)
+            self._seq += 1
+            prio = (fsize if fsize > 0 else 10_000_000, self._seq)
+        self._dl_q.put((prio[0], prio[1], fid, fname, fsize, full_url))
+        return None
+
+    def _download_worker_loop(self) -> None:
+        while True:
+            _sz_prio, _seq, fid, fname, fsize, full_url = self._dl_q.get()
+            part_path: Path | None = None
+            try:
+                with self._lock:
+                    dest = self._alloc_dest_path_unlocked(fid, fname)
+                part_path = dest.with_name(dest.name + f".{fid[:6]}.part")
+                req = urllib.request.Request(full_url, method="GET")
+                with urllib.request.urlopen(req, timeout=600) as resp:
+                    tot = int(resp.headers.get("Content-Length") or fsize or 0)
+                    done = 0
+                    last_pct = -1
+                    with open(part_path, "wb") as fp:
+                        while True:
+                            chunk = resp.read(1048576)  # 1 MB streaming chunks
+                            if not chunk:
+                                break
+                            fp.write(chunk)
+                            done += len(chunk)
+                            pct = int(done * 100 / tot) if tot > 0 else 100
+                            if pct != last_pct:
+                                last_pct = pct
+                                self.file_progress.emit(fid, pct)
+                os.replace(part_path, dest)
+                part_path = None
+                self.register_local_file(fid, dest, filename=fname, size=done)
+                self.file_ready.emit(fid, str(dest))
+                if _classify_attachment(fname) == "video":
+                    self.ensure_video_thumb(fid, dest)
+            except Exception as e:
+                if part_path is not None:
+                    try:
+                        part_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                self.file_failed.emit(fid, str(e))
+            finally:
+                with self._lock:
+                    self._inflight.discard(fid)
+
+    def get_cached_video_thumb(self, file_id: str) -> tuple[Path | None, str]:
+        fid = str(file_id or "").strip()
+        if not fid:
+            return None, ""
+        jpg = self._thumb_dir / f"{fid}.jpg"
+        dur_p = self._thumb_dir / f"{fid}.dur"
+        dur_s = ""
+        if dur_p.exists():
+            try:
+                dur_s = dur_p.read_text(encoding="utf-8").strip()
+            except Exception:
+                dur_s = ""
+        return (jpg if jpg.exists() and jpg.stat().st_size > 200 else None), dur_s
+
+    def ensure_video_thumb(self, file_id: str, video_path: Path) -> None:
+        fid = str(file_id or "").strip()
+        if not fid or not video_path.exists():
+            return
+        cached_jpg, cached_dur = self.get_cached_video_thumb(fid)
+        if cached_jpg is not None:
+            self.video_thumb_ready.emit(fid, str(cached_jpg), cached_dur)
+            return
+        with self._lock:
+            if fid in self._thumb_inflight:
+                return
+            self._thumb_inflight.add(fid)
+
+        def _worker():
+            try:
+                self._thumb_dir.mkdir(parents=True, exist_ok=True)
+                ff = find_ffmpeg_bin()
+                if not ff:
+                    return
+                out_jpg = self._thumb_dir / f"{fid}.jpg"
+                dur_p = self._thumb_dir / f"{fid}.dur"
+                dur_str = ""
+                for ss_val in ("0.5", "0"):
+                    cmd = [
+                        str(ff), "-hide_banner", "-y",
+                        "-ss", ss_val,
+                        "-i", str(video_path),
+                        "-vframes", "1",
+                        "-vf", "scale=320:-2",
+                        "-q:v", "4",
+                        str(out_jpg),
+                    ]
+                    cp = subprocess.run(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                        timeout=12,
+                        creationflags=SUBPROCESS_FLAGS if IS_WIN else 0,
+                    )
+                    if not dur_str and cp.stderr:
+                        err_txt = cp.stderr.decode("utf-8", errors="ignore")
+                        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+)", err_txt)
+                        if m:
+                            hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                            dur_str = f"{hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm:02d}:{ss:02d}"
+                    if out_jpg.exists() and out_jpg.stat().st_size > 200:
+                        break
+                if dur_str:
+                    try:
+                        dur_p.write_text(dur_str, encoding="utf-8")
+                    except Exception:
+                        pass
+                if out_jpg.exists() and out_jpg.stat().st_size > 200:
+                    self.video_thumb_ready.emit(fid, str(out_jpg), dur_str)
+            except Exception:
+                pass
+            finally:
+                with self._lock:
+                    self._thumb_inflight.discard(fid)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+class ChatPreviewDialog(QDialog):
+    """Apple minimalist built-in preview dialog for local images and text files (with system open, folder reveal & Save As)."""
+
+    def __init__(self, local_path: Path, filename: str, kind: str, parent=None):
+        super().__init__(parent)
+        self.local_path = Path(local_path)
+        self.filename = str(filename or self.local_path.name)
+        self.kind = kind
+        self._orig_pix: QPixmap | None = None
+        self._zoom: float = 1.0
+
+        self.setWindowTitle(f"预览 - {self.filename}")
+        self.resize(860, 620)
+        self.setWindowFlags(
+            Qt.Window
+            | Qt.WindowTitleHint
+            | Qt.WindowSystemMenuHint
+            | Qt.WindowCloseButtonHint
+            | Qt.WindowMaximizeButtonHint
+        )
+        self.setStyleSheet(
+            "QDialog { background: #F5F5F7; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QFrame#PreviewSurface { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px; }"
+            "QLabel { color: #18181B; background: transparent; border: none; }"
+            "QPlainTextEdit { background: #FFFFFF; color: #18181B; border: none; font-family: 'Consolas', 'Microsoft YaHei UI'; font-size: 13px; padding: 10px; }"
+            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #D4D4D8; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #E4E4E7; }"
+            "QPushButton#PrimaryBtn { background: #18181B; color: #FFFFFF; border: none; }"
+            "QPushButton#PrimaryBtn:hover { background: #27272A; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        lbl_t = QLabel(self.filename)
+        lbl_t.setStyleSheet("font-size: 15px; font-weight: 700; color: #18181B;")
+        hdr.addWidget(lbl_t, 1)
+        sz = int(self.local_path.stat().st_size) if self.local_path.exists() else 0
+        lbl_meta = QLabel(f"{_fmt_bytes(sz)} · 已保存至本地")
+        lbl_meta.setStyleSheet("font-size: 12px; color: #71717A;")
+        hdr.addWidget(lbl_meta)
+        root.addLayout(hdr)
+
+        surface = QFrame()
+        surface.setObjectName("PreviewSurface")
+        slay = QVBoxLayout(surface)
+        slay.setContentsMargins(6, 6, 6, 6)
+
+        if self.kind == "image":
+            self._scroll = QScrollArea()
+            self._scroll.setWidgetResizable(True)
+            self._scroll.setAlignment(Qt.AlignCenter)
+            self._scroll.setStyleSheet("QScrollArea { background: #FAFAFA; border: none; border-radius: 8px; }")
+            self._img_lbl = QLabel()
+            self._img_lbl.setAlignment(Qt.AlignCenter)
+            self._orig_pix = QPixmap(str(self.local_path))
+            if self._orig_pix.isNull():
+                self._img_lbl.setText("无法直接解码此图片，请点击下方「用系统打开」查看。")
+            else:
+                self._update_image_zoom(fit=True)
+            self._scroll.setWidget(self._img_lbl)
+            slay.addWidget(self._scroll, 1)
+        else:
+            txt, truncated = _read_text_preview(self.local_path)
+            if truncated:
+                note = QLabel("文件超过 2 MB，此处展示前 2 MB 内容预览，可点击下方「用系统打开」查看完整文件。")
+                note.setStyleSheet("background: #FEF3C7; color: #92400E; padding: 6px 10px; border-radius: 6px; font-size: 11px;")
+                slay.addWidget(note)
+            self._text_edit = QPlainTextEdit()
+            self._text_edit.setReadOnly(True)
+            self._text_edit.setPlainText(txt)
+            slay.addWidget(self._text_edit, 1)
+
+        root.addWidget(surface, 1)
+
+        # Bottom action bar
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        lbl_path = QLabel(f"本地路径：{self.local_path}")
+        lbl_path.setStyleSheet("font-size: 11px; color: #71717A;")
+        lbl_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        foot.addWidget(lbl_path, 1)
+
+        if self.kind == "image" and self._orig_pix and not self._orig_pix.isNull():
+            b_zin = QPushButton("放大")
+            b_zin.clicked.connect(lambda: self._step_zoom(1.25))
+            b_zout = QPushButton("缩小")
+            b_zout.clicked.connect(lambda: self._step_zoom(0.8))
+            b_zfit = QPushButton("适应窗口")
+            b_zfit.clicked.connect(lambda: self._update_image_zoom(fit=True))
+            for b in (b_zin, b_zout, b_zfit):
+                b.setAutoDefault(False)
+                b.setDefault(False)
+                b.setCursor(Qt.PointingHandCursor)
+                foot.addWidget(b)
+        elif self.kind == "text":
+            b_copy = QPushButton("复制全文")
+            b_copy.setAutoDefault(False)
+            b_copy.setDefault(False)
+            b_copy.setCursor(Qt.PointingHandCursor)
+            b_copy.clicked.connect(lambda: QApplication.clipboard().setText(self._text_edit.toPlainText()))
+            foot.addWidget(b_copy)
+
+        b_open = QPushButton("用系统打开")
+        b_open.setObjectName("PrimaryBtn")
+        b_open.clicked.connect(lambda: open_path_in_os(self.local_path))
+
+        b_dir = QPushButton("打开目录")
+        b_dir.clicked.connect(lambda: reveal_in_file_manager(self.local_path))
+
+        b_save = QPushButton("另存为...")
+        b_save.clicked.connect(self._save_as)
+
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(self.accept)
+
+        for b in (b_open, b_dir, b_save, b_close):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setCursor(Qt.PointingHandCursor)
+            foot.addWidget(b)
+        root.addLayout(foot)
+
+    def _step_zoom(self, factor: float):
+        if self._orig_pix is None or self._orig_pix.isNull():
+            return
+        self._zoom = max(0.15, min(6.0, self._zoom * factor))
+        w = max(40, int(self._orig_pix.width() * self._zoom))
+        h = max(40, int(self._orig_pix.height() * self._zoom))
+        self._img_lbl.setPixmap(self._orig_pix.scaled(w, h, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _update_image_zoom(self, fit: bool = True):
+        if self._orig_pix is None or self._orig_pix.isNull():
+            return
+        max_w = max(320, self.width() - 72)
+        max_h = max(240, self.height() - 150)
+        if fit:
+            sc = self._orig_pix.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            self._zoom = sc.width() / max(1, self._orig_pix.width())
+            self._img_lbl.setPixmap(sc)
+
+    def _save_as(self):
+        default_dst = str((Path.home() / "Desktop" / self.filename))
+        dst, _ = QFileDialog.getSaveFileName(self, "另存文件到", default_dst)
+        if dst:
+            try:
+                shutil.copy2(self.local_path, dst)
+                QMessageBox.information(self, "保存成功", f"已另存为：\n{dst}")
+            except Exception as e:
+                QMessageBox.warning(self, "保存失败", str(e))
+
+
+class _ClickablePreviewLabel(QLabel):
+    clicked = Signal()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
+
+class ChatAttachmentCard(QFrame):
+    """Rich interactive attachment card inside a chat bubble:
+    - Images: direct inline rounded thumbnail + click-to-lightbox preview + Open + Save As
+    - Videos: direct inline ffmpeg poster with play button & duration + click-to-mpv preview + System Open + Save As
+    - Texts: direct inline 4-line text snippet preview + click-to-reader preview + Open + Save As
+    - Other files: crisp extension badge + auto-received local status + Open + Folder + Save As
+    """
+
+    def __init__(
+        self,
+        att: dict,
+        is_me: bool,
+        attach_mgr: ChatAttachmentManager,
+        get_teacher_http,
+        on_save_as,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.att = dict(att)
+        self.file_id = str(att.get("file_id") or "")
+        self.filename = str(att.get("filename") or "附件文件").strip() or "附件文件"
+        self.file_size = int(att.get("size") or 0)
+        self.kind = _classify_attachment(self.filename)
+        self.is_me = is_me
+        self.attach_mgr = attach_mgr
+        self.get_teacher_http = get_teacher_http
+        self.on_save_as = on_save_as
+        self.local_path: Path | None = attach_mgr.get_local_path(self.file_id, expected_size=self.file_size)
+
+        self.setObjectName("AttachCardMe" if is_me else "AttachCardOther")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(9, 8, 9, 8)
+        lay.setSpacing(6)
+
+        # 1. Inline preview surface (Image / Video / Text snippet)
+        self.preview_lbl: _ClickablePreviewLabel | None = None
+        if self.kind in ("image", "video", "text"):
+            self.preview_lbl = _ClickablePreviewLabel()
+            self.preview_lbl.setCursor(Qt.PointingHandCursor)
+            self.preview_lbl.clicked.connect(self.open_preview)
+            if self.kind == "text":
+                self.preview_lbl.setWordWrap(True)
+                self.preview_lbl.setObjectName("TextSnippetMe" if is_me else "TextSnippetOther")
+                self.preview_lbl.setMaximumHeight(96)
+                self.preview_lbl.setText("正在自动接收文本预览...")
+            elif self.kind == "video":
+                self.preview_lbl.setAlignment(Qt.AlignCenter)
+                self.preview_lbl.setPixmap(_paint_video_poster_pixmap(None, ""))
+            else:
+                self.preview_lbl.setAlignment(Qt.AlignCenter)
+                self.preview_lbl.setMinimumHeight(88)
+                self.preview_lbl.setText("正在自动接收图片预览...")
+                self.preview_lbl.setStyleSheet(
+                    "font-size: 11px; color: rgba(255,255,255,0.75); background: rgba(255,255,255,0.08); border-radius: 8px; padding: 12px;"
+                    if is_me else
+                    "font-size: 11px; color: #71717A; background: #F4F4F5; border-radius: 8px; padding: 12px;"
+                )
+            lay.addWidget(self.preview_lbl)
+
+        # 2. File header (extension badge + filename + size/local receive status)
+        top_row = QHBoxLayout()
+        top_row.setSpacing(8)
+        if self.kind == "other":
+            ext_txt = (Path(self.filename).suffix.lstrip(".").upper() or "FILE")[:5]
+            badge = QLabel(ext_txt)
+            badge.setFixedSize(40, 32)
+            badge.setAlignment(Qt.AlignCenter)
+            badge.setStyleSheet(
+                "background: rgba(255,255,255,0.20); color: #FFFFFF; border-radius: 7px; font-size: 10px; font-weight: 700;"
+                if is_me else
+                "background: #EEF2FF; color: #1D4ED8; border-radius: 7px; font-size: 10px; font-weight: 700;"
+            )
+            top_row.addWidget(badge)
+
+        info_v = QVBoxLayout()
+        info_v.setSpacing(1)
+        fn_lbl = QLabel(self.filename)
+        fn_lbl.setWordWrap(True)
+        fn_lbl.setStyleSheet(
+            "font-size: 12px; font-weight: 700; color: #FFFFFF;" if is_me else "font-size: 12px; font-weight: 700; color: #18181B;"
+        )
+        info_v.addWidget(fn_lbl)
+
+        self.status_lbl = QLabel(self._fmt_status_text())
+        self.status_lbl.setStyleSheet(
+            "font-size: 10px; color: rgba(255,255,255,0.75);" if is_me else "font-size: 10px; color: #71717A;"
+        )
+        info_v.addWidget(self.status_lbl)
+        top_row.addLayout(info_v, 1)
+        lay.addLayout(top_row)
+
+        # 3. Action buttons row
+        act_row = QHBoxLayout()
+        act_row.setSpacing(6)
+        btn_pri_name = "AttachBtnMe" if is_me else "AttachBtnOther"
+        btn_sec_name = "AttachSecBtnMe" if is_me else "AttachSecBtnOther"
+
+        if self.kind in ("image", "video", "text"):
+            p_lbl = "预览播放" if self.kind == "video" else "预览"
+            b_prev = QPushButton(p_lbl)
+            b_prev.setObjectName(btn_pri_name)
+            b_prev.clicked.connect(self.open_preview)
+            act_row.addWidget(b_prev)
+
+            b_open = QPushButton("系统打开" if self.kind == "video" else "打开")
+            b_open.setObjectName(btn_sec_name)
+            b_open.clicked.connect(self.open_with_system)
+            act_row.addWidget(b_open)
+        else:
+            b_open = QPushButton("打开")
+            b_open.setObjectName(btn_pri_name)
+            b_open.clicked.connect(self.open_with_system)
+            act_row.addWidget(b_open)
+
+            b_dir = QPushButton("所在目录")
+            b_dir.setObjectName(btn_sec_name)
+            b_dir.clicked.connect(self.open_folder)
+            act_row.addWidget(b_dir)
+
+        b_save = QPushButton("下载/另存")
+        b_save.setObjectName(btn_sec_name)
+        b_save.clicked.connect(lambda: self.on_save_as(self.att, self.local_path))
+        act_row.addWidget(b_save)
+        act_row.addStretch()
+
+        for b in self.findChildren(QPushButton):
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setFixedHeight(25)
+            b.setCursor(Qt.PointingHandCursor)
+        lay.addLayout(act_row)
+
+        if self.local_path is not None:
+            self.on_file_ready(self.local_path)
+
+    def _fmt_status_text(self, pct: int | None = None, err: str = "") -> str:
+        sz = _fmt_bytes(self.file_size)
+        if err:
+            return f"{sz} · 接收失败，点「下载/另存」重试"
+        if self.local_path is not None and self.local_path.exists():
+            drv = self.local_path.drive or str(self.local_path.parent)
+            return f"{sz} · 已自动接收至 {drv}"
+        if pct is not None:
+            return f"{sz} · 自动接收中 {pct}%..."
+        return f"{sz} · 正在自动接收至本地..."
+
+    def on_progress(self, pct: int):
+        self.status_lbl.setText(self._fmt_status_text(pct=pct))
+
+    def on_failed(self, err: str):
+        self.status_lbl.setText(self._fmt_status_text(err=err))
+
+    def on_file_ready(self, local_path: Path):
+        self.local_path = Path(local_path)
+        self.status_lbl.setText(self._fmt_status_text())
+        if self.preview_lbl is None or not self.local_path.exists():
+            return
+        if self.kind == "image":
+            pix = _paint_rounded_image_pixmap(self.local_path, max_w=248, max_h=168)
+            if pix is not None:
+                self.preview_lbl.setStyleSheet("background: transparent; border: none; padding: 0px;")
+                self.preview_lbl.setMinimumHeight(0)
+                self.preview_lbl.setPixmap(pix)
+            else:
+                self.preview_lbl.setText("图片已就绪，点击「打开」查看")
+        elif self.kind == "text":
+            txt, _trunc = _read_text_preview(self.local_path, max_bytes=4096)
+            lines = [ln.rstrip() for ln in txt.splitlines()][:4]
+            snippet = "\n".join(lines).strip()
+            if len(snippet) > 180:
+                snippet = snippet[:180] + "…"
+            self.preview_lbl.setText(snippet or "(空文本文件)")
+        elif self.kind == "video":
+            jpg, dur = self.attach_mgr.get_cached_video_thumb(self.file_id)
+            self.preview_lbl.setPixmap(_paint_video_poster_pixmap(jpg, dur))
+            if jpg is None:
+                self.attach_mgr.ensure_video_thumb(self.file_id, self.local_path)
+
+    def on_video_thumb_ready(self, thumb_path: Path, dur_str: str):
+        if self.kind == "video" and self.preview_lbl is not None:
+            self.preview_lbl.setPixmap(_paint_video_poster_pixmap(thumb_path, dur_str))
+
+    def _ensure_local_or_notify(self) -> Path | None:
+        if self.local_path is not None and self.local_path.exists():
+            return self.local_path
+        p = self.attach_mgr.get_local_path(self.file_id, expected_size=self.file_size)
+        if p is not None:
+            self.on_file_ready(p)
+            return p
+        self.attach_mgr.ensure_received(self.att, self.get_teacher_http)
+        QMessageBox.information(self, "正在接收文件", f"「{self.filename}」正在自动接收到本地硬盘，请稍候片刻再打开。")
+        return None
+
+    def open_preview(self):
+        p = self._ensure_local_or_notify()
+        if p is None:
+            return
+        if self.kind == "video":
+            _open_video_preview(p, self.filename)
+        elif self.kind in ("image", "text"):
+            dlg = ChatPreviewDialog(p, self.filename, self.kind, parent=self.window())
+            dlg.exec()
+        else:
+            open_path_in_os(p)
+
+    def open_with_system(self):
+        p = self._ensure_local_or_notify()
+        if p is not None:
+            open_path_in_os(p)
+
+    def open_folder(self):
+        p = self._ensure_local_or_notify()
+        if p is not None:
+            reveal_in_file_manager(p)
+
+
 class StudentGroupHubDialog(QDialog):
     """Apple minimalist unified Student Group Hub:
     - Tab 0: Group Chat + 1-on-1 Private DM Chat (with unlimited streaming file attachments & drag-and-drop)
@@ -2840,6 +3704,7 @@ class StudentGroupHubDialog(QDialog):
         initial_tab: int = 0,
         get_student_note=None,
         on_edit_note=None,
+        attach_mgr: ChatAttachmentManager | None = None,
         parent=None,
     ):
         super().__init__(parent)
@@ -2850,12 +3715,16 @@ class StudentGroupHubDialog(QDialog):
         self.on_group_synced = on_group_synced
         self.get_student_note = get_student_note
         self.on_edit_note = on_edit_note
+        self.attach_mgr: ChatAttachmentManager = (
+            attach_mgr if attach_mgr is not None else ChatAttachmentManager(select_default_chat_files_dir(), self)
+        )
         self._state: dict = {}
         self._active_conv_key: str = "group"  # "group" or "dm:<peer_oid>"
         self._conv_messages: dict[str, list[dict]] = {}
         self._conv_seen_ids: dict[str, set[str]] = {}
         self._conv_unread: dict[str, int] = {}
         self._rendered_msg_ids: set[str] = set()
+        self._att_cards: dict[str, list[ChatAttachmentCard]] = {}
         self._peer_names: dict[str, str] = {}
         self._busy_action = False
         self._busy_upload = False
@@ -2865,7 +3734,7 @@ class StudentGroupHubDialog(QDialog):
         self._search_text: str = ""
 
         self.setWindowTitle("我的小组与队友互动")
-        self.resize(760, 610)
+        self.resize(800, 640)
         self.setAcceptDrops(True)
         self.setWindowFlags(
             Qt.Window
@@ -2919,10 +3788,18 @@ class StudentGroupHubDialog(QDialog):
             "QPushButton#ConvBtn:hover { background: #F4F4F5; }"
             "QPushButton#ConvBtnActive { background: #18181B; color: #FFFFFF; border: none; border-radius: 9px; "
             "  padding: 7px 10px; text-align: left; font-size: 12px; font-weight: 700; }"
-            "QPushButton#AttachBtnMe { background: #FFFFFF; color: #18181B; border: none; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; }"
+            "QPushButton#AttachBtnMe { background: #FFFFFF; color: #18181B; border: none; border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 700; }"
             "QPushButton#AttachBtnMe:hover { background: #E4E4E7; }"
-            "QPushButton#AttachBtnOther { background: #007AFF; color: #FFFFFF; border: none; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; }"
+            "QPushButton#AttachBtnOther { background: #007AFF; color: #FFFFFF; border: none; border-radius: 6px; padding: 3px 10px; font-size: 11px; font-weight: 700; }"
             "QPushButton#AttachBtnOther:hover { background: #0066D6; }"
+            "QPushButton#AttachSecBtnMe { background: rgba(255,255,255,0.16); color: #FFFFFF; border: 1px solid rgba(255,255,255,0.22); border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+            "QPushButton#AttachSecBtnMe:hover { background: rgba(255,255,255,0.26); }"
+            "QPushButton#AttachSecBtnOther { background: #F4F4F5; color: #18181B; border: 1px solid #D4D4D8; border-radius: 6px; padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+            "QPushButton#AttachSecBtnOther:hover { background: #E4E4E7; }"
+            "QLabel#TextSnippetMe { background: rgba(255,255,255,0.10); color: rgba(255,255,255,0.92); border-radius: 7px; padding: 7px 9px; font-family: 'Consolas', 'Microsoft YaHei UI'; font-size: 11px; }"
+            "QLabel#TextSnippetOther { background: #F8FAFC; color: #334155; border: 1px solid #E2E8F0; border-radius: 7px; padding: 7px 9px; font-family: 'Consolas', 'Microsoft YaHei UI'; font-size: 11px; }"
+            "QPushButton#RecvDirPill { background: #F4F4F5; color: #52525B; border: 1px solid #E4E4E7; border-radius: 7px; padding: 3px 9px; font-size: 11px; font-weight: 600; }"
+            "QPushButton#RecvDirPill:hover { background: #E4E4E7; color: #18181B; }"
         )
 
         root = QVBoxLayout(self)
@@ -3005,8 +3882,11 @@ class StudentGroupHubDialog(QDialog):
 
         chat_top = QFrame()
         chat_top.setObjectName("ChatTopBar")
-        ctl = QVBoxLayout(chat_top)
-        ctl.setContentsMargins(12, 8, 12, 8)
+        ctl_outer = QHBoxLayout(chat_top)
+        ctl_outer.setContentsMargins(12, 8, 10, 8)
+        ctl_outer.setSpacing(8)
+        ctl = QVBoxLayout()
+        ctl.setContentsMargins(0, 0, 0, 0)
         ctl.setSpacing(2)
         self.lbl_conv_title = QLabel("小组群聊")
         self.lbl_conv_title.setStyleSheet("font-size: 13px; font-weight: 700; color: #18181B;")
@@ -3015,6 +3895,16 @@ class StudentGroupHubDialog(QDialog):
         self.lbl_teammates.setWordWrap(True)
         self.lbl_teammates.setStyleSheet("font-size: 11px; color: #71717A;")
         ctl.addWidget(self.lbl_teammates)
+        ctl_outer.addLayout(ctl, 1)
+
+        self.btn_recv_dir = QPushButton(self._fmt_recv_dir_text())
+        self.btn_recv_dir.setObjectName("RecvDirPill")
+        self.btn_recv_dir.setAutoDefault(False)
+        self.btn_recv_dir.setDefault(False)
+        self.btn_recv_dir.setCursor(Qt.PointingHandCursor)
+        self.btn_recv_dir.setToolTip(f"同学发送的文件会自动保存到：{self.attach_mgr.root_dir}（优先非 C 盘），点击打开文件夹")
+        self.btn_recv_dir.clicked.connect(lambda: open_path_in_os(self.attach_mgr.root_dir))
+        ctl_outer.addWidget(self.btn_recv_dir)
         right_col.addWidget(chat_top)
 
         self.chat_scroll = QScrollArea()
@@ -3120,6 +4010,10 @@ class StudentGroupHubDialog(QDialog):
         self.chat_sent.connect(self._on_chat_sent)
         self.xfer_progress.connect(self._on_xfer_progress)
         self.xfer_done.connect(self._on_xfer_done)
+        self.attach_mgr.file_ready.connect(self._on_attach_file_ready)
+        self.attach_mgr.file_progress.connect(self._on_attach_file_progress)
+        self.attach_mgr.file_failed.connect(self._on_attach_file_failed)
+        self.attach_mgr.video_thumb_ready.connect(self._on_attach_video_thumb_ready)
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(2500)
@@ -3171,7 +4065,60 @@ class StudentGroupHubDialog(QDialog):
 
     def closeEvent(self, event):
         self._poll_timer.stop()
+        for sig, slot in (
+            (self.attach_mgr.file_ready, self._on_attach_file_ready),
+            (self.attach_mgr.file_progress, self._on_attach_file_progress),
+            (self.attach_mgr.file_failed, self._on_attach_file_failed),
+            (self.attach_mgr.video_thumb_ready, self._on_attach_video_thumb_ready),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
         super().closeEvent(event)
+
+    def _fmt_recv_dir_text(self) -> str:
+        p = self.attach_mgr.root_dir
+        s = str(p)
+        if len(s) <= 24:
+            return f"接收目录: {s}"
+        drv = p.drive or ""
+        return f"接收目录: {drv}\\…\\{p.name}" if drv else f"接收目录: …/{p.name}"
+
+    def sync_recv_dir_label(self):
+        if hasattr(self, "btn_recv_dir"):
+            self.btn_recv_dir.setText(self._fmt_recv_dir_text())
+            self.btn_recv_dir.setToolTip(f"同学发送的文件会自动保存到：{self.attach_mgr.root_dir}（优先非 C 盘），点击打开文件夹")
+
+    def _on_attach_file_ready(self, fid: str, local_path: str):
+        p = Path(local_path)
+        for card in list(self._att_cards.get(fid) or []):
+            try:
+                card.on_file_ready(p)
+            except Exception:
+                pass
+
+    def _on_attach_file_progress(self, fid: str, pct: int):
+        for card in list(self._att_cards.get(fid) or []):
+            try:
+                card.on_progress(pct)
+            except Exception:
+                pass
+
+    def _on_attach_file_failed(self, fid: str, err: str):
+        for card in list(self._att_cards.get(fid) or []):
+            try:
+                card.on_failed(err)
+            except Exception:
+                pass
+
+    def _on_attach_video_thumb_ready(self, fid: str, thumb_path: str, dur_str: str):
+        p = Path(thumb_path)
+        for card in list(self._att_cards.get(fid) or []):
+            try:
+                card.on_video_thumb_ready(p, dur_str)
+            except Exception:
+                pass
 
     def _on_edit_note_clicked(self):
         if callable(self.on_edit_note):
@@ -3529,6 +4476,13 @@ class StudentGroupHubDialog(QDialog):
                         except Exception:
                             pass
 
+                    # Register sender's own local file immediately for 0ms instant preview!
+                    self.attach_mgr.register_local_file(
+                        up_res["file_id"],
+                        fpath,
+                        filename=up_res["filename"],
+                        size=int(up_res.get("size", fsize)),
+                    )
                     # Broadcast attachment message into the active group or DM conversation
                     msg_id = f"gca_{int(time.time() * 1000)}_{os.getpid()}_{random.randint(100, 999)}"
                     chat_payload = {
@@ -3568,29 +4522,36 @@ class StudentGroupHubDialog(QDialog):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _download_attachment(self, att: dict, btn: QPushButton | None = None):
-        furl = str(att.get("url") or "").strip()
+    def _save_attachment_as(self, att: dict, local_path: Path | None = None):
         fname = str(att.get("filename") or "附件文件").strip() or "附件文件"
+        safe_fn = "".join(c for c in Path(fname).name if c not in r'\/:*?"<>|').strip() or "attachment"
+        default_dst = str(Path.home() / "Desktop" / safe_fn)
+        dst_str, _ = QFileDialog.getSaveFileName(self, "下载 / 另存附件到", default_dst)
+        if not dst_str:
+            return
+        dest = Path(dst_str)
+
+        # Fast-path: already auto-received locally -> copy directly from local disk!
+        fid = str(att.get("file_id") or "")
         fsize = int(att.get("size") or 0)
+        src = local_path if (local_path and local_path.exists()) else self.attach_mgr.get_local_path(fid, expected_size=fsize)
+        if src is not None and src.exists():
+            def _copy_worker():
+                try:
+                    self.xfer_progress.emit(50, f"正在另存：{fname}")
+                    shutil.copy2(src, dest)
+                    self.xfer_progress.emit(-1, "")
+                    self.xfer_done.emit(True, f"已保存到：{dest}", str(dest))
+                except Exception as e:
+                    self.xfer_progress.emit(-1, "")
+                    self.xfer_done.emit(False, f"保存失败：{e}", "")
+            threading.Thread(target=_copy_worker, daemon=True).start()
+            return
+
+        # Fallback: stream directly from Teacher HTTP server
+        furl = str(att.get("url") or "").strip()
         if not furl:
             return
-        safe_fn = "".join(c for c in Path(fname).name if c not in r'\/:*?"<>|').strip() or "attachment"
-        dest_dir = Path.home() / "Desktop" / "小组聊天文件"
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        dest = dest_dir / safe_fn
-        if dest.exists():
-            stem, suf = dest.stem, dest.suffix
-            for i in range(2, 1000):
-                cand = dest_dir / f"{stem}_{i}{suf}"
-                if not cand.exists():
-                    dest = cand
-                    break
-        if btn is not None:
-            try:
-                btn.setEnabled(False)
-                btn.setText("下载中...")
-            except Exception:
-                pass
         base = self.get_teacher_http()
         full_url = furl if furl.startswith("http") else f"{base}{furl}"
 
@@ -3617,7 +4578,7 @@ class StudentGroupHubDialog(QDialog):
                                     f"正在下载：{fname} · {_fmt_bytes(done)}" + (f" / {_fmt_bytes(tot)} ({pct}%)" if tot > 0 else ""),
                                 )
                 self.xfer_progress.emit(-1, "")
-                self.xfer_done.emit(True, f"已保存到桌面「小组聊天文件」：{dest.name}", str(dest))
+                self.xfer_done.emit(True, f"已保存到：{dest}", str(dest))
             except Exception as e:
                 try:
                     dest.unlink(missing_ok=True)
@@ -3625,9 +4586,6 @@ class StudentGroupHubDialog(QDialog):
                     pass
                 self.xfer_progress.emit(-1, "")
                 self.xfer_done.emit(False, f"下载失败：{e}", "")
-            finally:
-                if btn is not None:
-                    QTimer.singleShot(0, lambda b=btn: (b.setEnabled(True), b.setText("下载")))
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3686,6 +4644,10 @@ class StudentGroupHubDialog(QDialog):
         bucket = self._conv_messages.setdefault(conv_key, [])
         bucket.append(entry)
         bucket.sort(key=lambda m: float(m.get("ts") or 0.0))
+        # Auto-receive any incoming attachment to local non-C drive in the background!
+        att = entry.get("attachment")
+        if isinstance(att, dict) and att.get("file_id"):
+            self.attach_mgr.ensure_received(att, self.get_teacher_http)
         if conv_key == self._active_conv_key:
             self._insert_chat_bubble(entry)
         elif mark_unread:
@@ -3744,36 +4706,17 @@ class StudentGroupHubDialog(QDialog):
 
         att = entry.get("attachment")
         if isinstance(att, dict) and att.get("file_id"):
-            att_card = QFrame()
-            att_card.setObjectName("AttachCardMe" if is_me else "AttachCardOther")
-            al = QHBoxLayout(att_card)
-            al.setContentsMargins(10, 7, 8, 7)
-            al.setSpacing(10)
-
-            info_v = QVBoxLayout()
-            info_v.setSpacing(1)
-            fn_lbl = QLabel(str(att.get("filename") or "附件文件"))
-            fn_lbl.setWordWrap(True)
-            fn_lbl.setStyleSheet(
-                "font-size: 12px; font-weight: 700; color: #FFFFFF;" if is_me else "font-size: 12px; font-weight: 700; color: #18181B;"
+            fid = str(att.get("file_id") or "")
+            att_card = ChatAttachmentCard(
+                att=att,
+                is_me=is_me,
+                attach_mgr=self.attach_mgr,
+                get_teacher_http=self.get_teacher_http,
+                on_save_as=self._save_attachment_as,
             )
-            info_v.addWidget(fn_lbl)
-            sz_lbl = QLabel(f"附件文件 · {_fmt_bytes(int(att.get('size') or 0))}")
-            sz_lbl.setStyleSheet(
-                "font-size: 10px; color: rgba(255,255,255,0.75);" if is_me else "font-size: 10px; color: #71717A;"
-            )
-            info_v.addWidget(sz_lbl)
-            al.addLayout(info_v, 1)
-
-            b_dl = QPushButton("下载")
-            b_dl.setObjectName("AttachBtnMe" if is_me else "AttachBtnOther")
-            b_dl.setAutoDefault(False)
-            b_dl.setDefault(False)
-            b_dl.setFixedHeight(26)
-            b_dl.setCursor(Qt.PointingHandCursor)
-            b_dl.clicked.connect(lambda _=False, a=dict(att), b=b_dl: self._download_attachment(a, b))
-            al.addWidget(b_dl)
+            self._att_cards.setdefault(fid, []).append(att_card)
             blay.addWidget(att_card)
+            self.attach_mgr.ensure_received(att, self.get_teacher_http)
 
         if is_me:
             bubble.setObjectName("BubbleMe")
@@ -3791,6 +4734,7 @@ class StudentGroupHubDialog(QDialog):
 
     def _clear_chat_ui(self):
         self._rendered_msg_ids.clear()
+        self._att_cards.clear()
         while self.chat_lay.count() > 1:
             item = self.chat_lay.takeAt(0)
             w_old = item.widget()
@@ -4341,14 +5285,16 @@ class _DragFriendlyButton(QPushButton):
 class StudentSettingsDialog(QDialog):
     """Apple-minimalist settings window for Student PC: self-remark, floating dock, edge auto-hide, snap position & channel."""
 
-    def __init__(self, cfg: dict, on_apply, on_note_changed=None, parent=None):
+    def __init__(self, cfg: dict, on_apply, on_note_changed=None, on_chat_dir_changed=None, parent=None):
         super().__init__(parent)
         self.cfg = cfg
         self.on_apply = on_apply
         self.on_note_changed = on_note_changed
+        self.on_chat_dir_changed = on_chat_dir_changed
         self.student_note: str = str(cfg.get("student_note") or "").strip()
+        self.chat_files_dir: str = str(cfg.get("chat_files_dir") or "").strip()
         self.setWindowTitle("ClassCast Pro 学生端设置")
-        self.resize(430, 445)
+        self.resize(450, 540)
         self.setStyleSheet(
             "QDialog { background: #F5F5F7; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; }"
             "QFrame#Card { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 14px; }"
@@ -4431,6 +5377,38 @@ class StudentSettingsDialog(QDialog):
         cl.addWidget(self.spn_ch)
         root.addWidget(card_ch)
 
+        card_dir = QFrame()
+        card_dir.setObjectName("Card")
+        fl = QVBoxLayout(card_dir)
+        fl.setContentsMargins(16, 12, 16, 12)
+        fl.setSpacing(6)
+        lbl_f = QLabel("小组聊天文件自动接收目录")
+        lbl_f.setStyleSheet("font-size: 14px; font-weight: 700;")
+        fl.addWidget(lbl_f)
+        lbl_fh = QLabel("默认自动选择非 C 盘（仅 C 盘时落盘至 C 盘），便于秒开图片 / 视频 / 文本预览")
+        lbl_fh.setWordWrap(True)
+        lbl_fh.setStyleSheet("font-size: 11px; color: #6E6E73;")
+        fl.addWidget(lbl_fh)
+        self.lbl_chat_dir = QLabel("")
+        self.lbl_chat_dir.setWordWrap(True)
+        self.lbl_chat_dir.setStyleSheet("font-size: 12px; color: #1D1D1F; background: #F2F2F7; border-radius: 7px; padding: 6px 9px;")
+        fl.addWidget(self.lbl_chat_dir)
+        d_btns = QHBoxLayout()
+        d_btns.setSpacing(6)
+        b_pick_d = QPushButton("更改目录")
+        b_pick_d.clicked.connect(self._pick_chat_dir)
+        b_auto_d = QPushButton("恢复自动(非C盘)")
+        b_auto_d.clicked.connect(self._reset_chat_dir_auto)
+        b_open_d = QPushButton("打开目录")
+        b_open_d.clicked.connect(lambda: open_path_in_os(select_default_chat_files_dir(self.chat_files_dir)))
+        d_btns.addWidget(b_pick_d)
+        d_btns.addWidget(b_auto_d)
+        d_btns.addWidget(b_open_d)
+        d_btns.addStretch()
+        fl.addLayout(d_btns)
+        self._refresh_chat_dir_label()
+        root.addWidget(card_dir)
+
         root.addStretch()
         btns = QHBoxLayout()
         btns.addStretch()
@@ -4454,10 +5432,28 @@ class StudentSettingsDialog(QDialog):
             else:
                 b.setStyleSheet("")
 
+    def _refresh_chat_dir_label(self):
+        resolved = select_default_chat_files_dir(self.chat_files_dir)
+        tag = "自定义" if self.chat_files_dir else "自动优选非C盘"
+        self.lbl_chat_dir.setText(f"{resolved}  （{tag}）")
+
+    def _pick_chat_dir(self):
+        cur = str(select_default_chat_files_dir(self.chat_files_dir))
+        d = QFileDialog.getExistingDirectory(self, "选择小组聊天文件自动接收目录", cur)
+        if d:
+            self.chat_files_dir = d.strip()
+            self._refresh_chat_dir_label()
+
+    def _reset_chat_dir_auto(self):
+        self.chat_files_dir = ""
+        self._refresh_chat_dir_label()
+
     def _save(self):
         self.student_note = self.ed_note.text().strip()[:32]
         if callable(self.on_note_changed):
             self.on_note_changed(self.student_note)
+        if callable(self.on_chat_dir_changed):
+            self.on_chat_dir_changed(self.chat_files_dir)
         self.on_apply(
             enabled=self.chk_enabled.isChecked(),
             auto_hide=self.chk_autohide.isChecked(),
@@ -5450,6 +6446,9 @@ class StudentAgent:
         self._msg_dlgs: list[MessagePopupDialog] = []
         self._recv_dlgs: dict[str, StudentReceiveProgressDialog] = {}
         self.chat_store = ChatHistoryStore("student_chat_history.json")
+        self.chat_attach_mgr = ChatAttachmentManager(
+            select_default_chat_files_dir(str(self.cfg.get("chat_files_dir") or ""))
+        )
         self._unread_chat_count: int = 0
         self._group_unread_count: int = 0
         raw_grp = self.cfg.get("active_group_info")
@@ -5755,6 +6754,7 @@ class StudentAgent:
             initial_tab=tab_idx,
             get_student_note=lambda: self.student_note,
             on_edit_note=self._prompt_student_note,
+            attach_mgr=self.chat_attach_mgr,
         )
         self._group_hub_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_group_hub_dlg", None) if self._group_hub_dlg is _d else None)
@@ -5897,6 +6897,15 @@ class StudentAgent:
         else:
             self._show_toast("设备备注已清空", f"已恢复使用默认计算机名：{self.computer_name}")
 
+    def _apply_chat_files_dir(self, custom_dir: str):
+        clean = str(custom_dir or "").strip()
+        self.cfg["chat_files_dir"] = clean
+        save_config(self.cfg)
+        resolved = select_default_chat_files_dir(clean)
+        self.chat_attach_mgr.set_root_dir(resolved)
+        if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+            self._group_hub_dlg.sync_recv_dir_label()
+
     def _open_student_settings(self):
         self._demote_mpv_topmost()
 
@@ -5918,7 +6927,12 @@ class StudentAgent:
                 self._apply_channel(channel)
             self._refresh_dock_tray_checks()
 
-        dlg = StudentSettingsDialog(self.cfg, _apply, on_note_changed=self._apply_student_note)
+        dlg = StudentSettingsDialog(
+            self.cfg,
+            _apply,
+            on_note_changed=self._apply_student_note,
+            on_chat_dir_changed=self._apply_chat_files_dir,
+        )
         self._settings_dlg = dlg
         dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_settings_dlg", None) if self._settings_dlg is _d else None)
         _bring_dialog_to_front(dlg)
@@ -6616,6 +7630,9 @@ class StudentAgent:
             }
             if att is not None:
                 entry["attachment"] = att
+                # Auto-receive incoming attachment in background to local non-C drive even if Hub is closed!
+                if att.get("file_id"):
+                    self.chat_attach_mgr.ensure_received(att, lambda: self.teacher_http)
             has_content = bool(entry["text"] or (att and att.get("file_id")))
             if has_content:
                 if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():

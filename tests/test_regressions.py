@@ -1517,8 +1517,8 @@ def test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments():
                 hub._apply_state(legacy_state)
             QApplication.processEvents()
             assert hub.chat_lay.count() - 1 == 2, f"Expected exactly 2 group chat bubbles, got {hub.chat_lay.count() - 1}"
-            # Attachment download button MUST be rendered in the attachment bubble!
-            dl_btns = [b for b in hub.chat_host.findChildren(QPushButton) if b.text() == "下载"]
+            # Attachment card actions MUST be rendered in the attachment bubble!
+            dl_btns = [b for b in hub.chat_host.findChildren(QPushButton) if b.text() in ("下载", "下载/另存")]
             assert len(dl_btns) == 1
 
             # Switch to 1-on-1 DM with 小明 -> renders ONLY the 1 DM bubble
@@ -1540,6 +1540,148 @@ def test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments():
             for c in dummy.cards.values():
                 c.close()
     print("[PASS 24] Group+DM chat isolation, zero-duplicate dedup, Enter-key remark-popup fix & unlimited streaming attachments verified")
+
+
+def test_25_chat_auto_receive_non_c_drive_and_rich_previews():
+    """Verify v7.17 features:
+    1) select_default_chat_files_dir prefers writable non-C fixed drive (largest free space) and falls back to C when none exists.
+    2) ChatAttachmentManager auto-receives image, video, text & binary files over HTTP to local non-C dir with persistent index.
+    3) Video poster thumbnail + duration extracted via bundled ffmpeg.
+    4) StudentGroupHubDialog renders inline image pixmap, video poster, text snippet, and ChatPreviewDialog works for image & text!
+    """
+    import http.client
+    import json
+    import subprocess
+    import urllib.parse
+    from PIL import Image
+    from PySide6.QtWidgets import QPushButton
+    import teacher.http_server as hs
+    import student.student_app as sa
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        fake_d = tdir / "fake_D"
+        fake_e = tdir / "fake_E"
+        fake_c = tdir / "fake_C" / "ClassCast小组文件"
+        fake_d.mkdir()
+        fake_e.mkdir()
+
+        # 1) Non-C drive selection (picks largest free space E:, falls back to C when no non-C drives)
+        picked_non_c = sa.select_default_chat_files_dir(
+            "",
+            drives_override=[(str(fake_d), 100 * 1024**3), (str(fake_e), 500 * 1024**3)],
+            fallback_dir=fake_c,
+        )
+        assert picked_non_c == fake_e / "ClassCast小组文件" and picked_non_c.exists()
+
+        picked_c_only = sa.select_default_chat_files_dir("", drives_override=[], fallback_dir=fake_c)
+        assert picked_c_only == fake_c and picked_c_only.exists()
+
+        # 2) Prepare real PNG image, real 1s MP4 video (via ffmpeg), and real UTF-8 text file
+        src_dir = tdir / "src"
+        src_dir.mkdir()
+        img_p = src_dir / "分镜草图.png"
+        Image.new("RGB", (320, 200), (45, 125, 245)).save(img_p, "PNG")
+
+        txt_p = src_dir / "配音台词.txt"
+        txt_p.write_text("第一幕：清晨阳光洒进教室\n旁白：这是一个关于 AI 短剧的故事。\n第三行测试内容", encoding="utf-8")
+
+        vid_p = src_dir / "片头预览.mp4"
+        ff = me.find_ffmpeg()
+        cp = subprocess.run(
+            [str(ff), "-hide_banner", "-y", "-f", "lavfi", "-i", "testsrc=duration=1.2:size=320x180:rate=24", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid_p)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+        )
+        assert cp.returncode == 0 and vid_p.exists()
+
+        # 3) Upload all 3 files to ephemeral TeacherHttpServer
+        srv = hs.TeacherHttpServer(port=0, upload_dir=tdir / "uploads")
+        srv.chat_attach_dir = tdir / "srv_chat_att"
+        srv.chat_attach_dir.mkdir(parents=True, exist_ok=True)
+        srv.start()
+        try:
+            port = srv._server.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+
+            def _up(p: Path) -> dict:
+                data = p.read_bytes()
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.putrequest("POST", f"/api/chat_upload?filename={urllib.parse.quote(p.name, safe='')}")
+                conn.putheader("Content-Type", "application/octet-stream")
+                conn.putheader("Content-Length", str(len(data)))
+                conn.endheaders()
+                conn.send(data)
+                r = conn.getresponse()
+                obj = json.loads(r.read().decode("utf-8"))
+                conn.close()
+                assert r.status == 200 and obj["ok"] is True
+                return obj
+
+            att_img = _up(img_p)
+            att_txt = _up(txt_p)
+            att_vid = _up(vid_p)
+
+            # 4) Open StudentGroupHubDialog with local non-C ChatAttachmentManager -> auto-receives ALL 3 files!
+            recv_dir = fake_e / "ClassCast小组文件"
+            mgr = sa.ChatAttachmentManager(recv_dir)
+            hub = sa.StudentGroupHubDialog(
+                lambda: base, "PC-02", "10.0.1.2", "AA:BB:CC:44:44:02",
+                initial_tab=0, attach_mgr=mgr,
+            )
+            hub._poll_timer.stop()
+            hub.show()
+            now = time.time()
+            hub._apply_state({
+                "ok": True, "active": True, "session_id": "s_v717", "mode": "free_team",
+                "team_size_mode": "fixed", "team_min_size": 2, "team_max_size": 3,
+                "my_oid": "OID_ME", "my_group_index": 0, "my_group_name": "第 1 组",
+                "my_members": ["小明", "小红"],
+                "my_teammates": [{"oid": "OID_1", "name": "小明", "online": True}],
+                "all_online": [{"oid": "OID_1", "name": "小明", "online": True}],
+                "groups": [], "ungrouped": [], "incoming_invites": [], "outgoing_invites": [],
+                "chat_messages": [
+                    {"id": "m_img", "sender": "OID_1", "sender_name": "小明", "text": "", "attachment": att_img, "ts": now - 30},
+                    {"id": "m_txt", "sender": "OID_1", "sender_name": "小明", "text": "", "attachment": att_txt, "ts": now - 20},
+                    {"id": "m_vid", "sender": "OID_1", "sender_name": "小明", "text": "", "attachment": att_vid, "ts": now - 10},
+                ],
+                "dm_threads": {},
+            })
+
+            deadline = time.time() + 10.0
+            while time.time() < deadline:
+                QApplication.processEvents()
+                p_img = mgr.get_local_path(att_img["file_id"])
+                p_txt = mgr.get_local_path(att_txt["file_id"])
+                p_vid = mgr.get_local_path(att_vid["file_id"])
+                v_jpg, v_dur = mgr.get_cached_video_thumb(att_vid["file_id"])
+                if p_img and p_txt and p_vid and v_jpg:
+                    break
+                time.sleep(0.08)
+
+            assert p_img and p_img.parent == recv_dir and p_img.name == "分镜草图.png"
+            assert p_txt and p_txt.parent == recv_dir and p_txt.name == "配音台词.txt"
+            assert p_vid and p_vid.parent == recv_dir and p_vid.name == "片头预览.mp4"
+            assert v_jpg is not None and v_jpg.exists() and bool(v_dur)
+
+            # Verify inline previews rendered inside ChatAttachmentCards!
+            QApplication.processEvents()
+            img_card = hub._att_cards[att_img["file_id"]][0]
+            txt_card = hub._att_cards[att_txt["file_id"]][0]
+            vid_card = hub._att_cards[att_vid["file_id"]][0]
+            assert img_card.preview_lbl is not None and img_card.preview_lbl.pixmap() is not None and not img_card.preview_lbl.pixmap().isNull()
+            assert txt_card.preview_lbl is not None and "清晨阳光洒进教室" in txt_card.preview_lbl.text()
+            assert vid_card.preview_lbl is not None and vid_card.preview_lbl.pixmap() is not None and not vid_card.preview_lbl.pixmap().isNull()
+
+            # Verify built-in ChatPreviewDialog opens cleanly for BOTH image and text!
+            dlg_img = sa.ChatPreviewDialog(p_img, "分镜草图.png", "image")
+            dlg_txt = sa.ChatPreviewDialog(p_txt, "配音台词.txt", "text")
+            assert "AI 短剧" in dlg_txt._text_edit.toPlainText()
+            dlg_img.close()
+            dlg_txt.close()
+            hub.close()
+        finally:
+            srv.stop()
+    print("[PASS 25] Non-C auto-receive directory, background streaming download, video poster & image/video/text inline previews verified")
 
 
 def main():
@@ -1568,7 +1710,8 @@ def main():
     test_22_free_layout_mode_and_direct_swap_both_modes()
     test_23_free_team_real_oid_matching_mutual_select_and_single_card_scope()
     test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments()
-    print("\n=== ALL 24 REGRESSION TESTS PASSED (v7.16 FULLY VERIFIED) ===")
+    test_25_chat_auto_receive_non_c_drive_and_rich_previews()
+    print("\n=== ALL 25 REGRESSION TESTS PASSED (v7.17 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
