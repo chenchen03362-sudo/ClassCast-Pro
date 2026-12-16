@@ -792,6 +792,257 @@ def test_18_student_dock_free_drag_edge_autohide_and_settings():
     print("[PASS 18] Apple minimalist StudentEdgeDockBar free drag, edge snap/tuck/reveal & StudentSettingsDialog verified")
 
 
+def test_19_popup_translucent_homework_close_and_dock_zero_drift():
+    """Verify: (1) FloatingStudentMsgPopup & TeamInvitePopup are translucent with zero QGraphicsDropShadowEffect black corners,
+    (2) HomeworkSubmitDialog has explicit Close button & WindowCloseButtonHint and closes cleanly,
+    (3) StudentEdgeDockBar has ZERO pixel drift across 10 consecutive top-edge tuck/reveal cycles.
+    """
+    from PySide6.QtCore import Qt
+    from teacher.dialogs import FloatingStudentMsgPopup
+    import student.student_app as sa
+
+    # 1. Translucent floating popups (no opaque black corners!)
+    f_pop = FloatingStudentMsgPopup("peer_1", "10.0.0.11", "学生1", "老师请问这道题怎么做？", time.time())
+    assert f_pop.testAttribute(Qt.WA_TranslucentBackground) is True
+    assert f_pop.graphicsEffect() is None
+    pm1 = f_pop.grab()
+    assert not pm1.isNull()
+    f_pop.close()
+
+    t_pop = sa.TeamInvitePopup("inv_001", "学生1", "第 1 组")
+    assert t_pop.testAttribute(Qt.WA_TranslucentBackground) is True
+    assert t_pop.graphicsEffect() is None
+    pm2 = t_pop.grab()
+    assert not pm2.isNull()
+    t_pop.close()
+
+    # 2. HomeworkSubmitDialog has explicit close button & close window flag
+    hw = sa.HomeworkSubmitDialog("http://127.0.0.1:12345/api/upload", "学生1")
+    assert bool(hw.windowFlags() & Qt.WindowCloseButtonHint)
+    assert hasattr(hw, "btn_close") and hw.btn_close.text() == "关闭"
+    hw.show()
+    QApplication.processEvents()
+    assert hw.isVisible()
+    hw.btn_close.click()
+    QApplication.processEvents()
+    assert not hw.isVisible()
+
+    # 3. StudentEdgeDockBar ZERO drift across 10 tuck/reveal cycles on top edge!
+    dock = sa.StudentEdgeDockBar(position="top", collapsed=False, enabled=True, auto_hide=True)
+    dock.show()
+    QApplication.processEvents()
+    init_x, init_y = dock.x(), dock.y()
+    for cycle in range(10):
+        dock._tuck_to_edge(animate=False)
+        QApplication.processEvents()
+        assert dock.is_tucked is True
+        dock._reveal_from_edge(animate=False)
+        QApplication.processEvents()
+        assert dock.is_tucked is False
+        assert dock.x() == init_x and dock.y() == init_y, (
+            f"Dock drifted on cycle {cycle}: expected ({init_x}, {init_y}), got ({dock.x()}, {dock.y()})"
+        )
+    dock.close()
+    print("[PASS 19] Translucent floating popups (no black corners), closable HomeworkSubmitDialog & zero-drift dock verified")
+
+
+def test_20_free_teaming_class_visibility_and_teammate_chat():
+    """Verify end-to-end Student Free Teaming (invite -> accept -> capacity enforcement -> leave),
+    class-wide /api/group_state visibility, /api/group_chat teammate messaging, and Teacher/Student UIs.
+    """
+    import socket
+    import urllib.parse
+    import urllib.request
+    from teacher.http_server import TeacherHttpServer
+    from teacher.dialogs import GroupingDialog
+    import student.student_app as sa
+
+    # In-memory teacher grouping backend mirroring TeacherWindow free_team & group_chat rules
+    state = {
+        "active": True,
+        "session_id": "ft_sess_01",
+        "mode": "free_team",
+        "team_size_mode": "fixed",
+        "team_min_size": 2,
+        "team_max_size": 2,
+        "group_count": 0,
+        "group_names": [],
+        "assignments": {},
+    }
+    roster = {
+        "stu_1": ("10.0.0.1", "学生1"),
+        "stu_2": ("10.0.0.2", "学生2"),
+        "stu_3": ("10.0.0.3", "学生3"),
+        "stu_4": ("10.0.0.4", "学生4"),
+    }
+    invites: list[dict] = []
+    chat_msgs: dict[int, list[dict]] = {}
+
+    def _oid_of(req: dict) -> str:
+        nm = str(req.get("name") or "")
+        for k, (_ip, disp) in roster.items():
+            if disp == nm:
+                return k
+        return nm or "stu_1"
+
+    def _build_state(my_oid: str) -> dict:
+        gnames = list(state["group_names"])
+        ass = state["assignments"]
+        groups = []
+        for gi in sorted({int(v) for v in ass.values()}):
+            mems = [{"oid": o, "name": roster[o][1], "online": True} for o, v in ass.items() if v == gi]
+            groups.append({"index": gi, "name": gnames[gi], "members": mems})
+        ung = [{"oid": o, "name": nm, "online": True} for o, (_ip, nm) in roster.items() if o not in ass]
+        my_gi = int(ass[my_oid]) if my_oid in ass else -1
+        my_gn = gnames[my_gi] if 0 <= my_gi < len(gnames) else ""
+        my_mems = [roster[o][1] for o, v in ass.items() if v == my_gi] if my_gi >= 0 else []
+        return {
+            "ok": True,
+            "active": True,
+            "session_id": state["session_id"],
+            "mode": "free_team",
+            "team_size_mode": state["team_size_mode"],
+            "team_min_size": state["team_min_size"],
+            "team_max_size": state["team_max_size"],
+            "my_oid": my_oid,
+            "my_group_index": my_gi,
+            "my_group_name": my_gn,
+            "my_members": my_mems,
+            "groups": groups,
+            "ungrouped": ung,
+            "incoming_invites": [x for x in invites if x["to_oid"] == my_oid],
+            "outgoing_invites": [x for x in invites if x["from_oid"] == my_oid],
+            "chat_messages": list(chat_msgs.get(my_gi, [])) if my_gi >= 0 else [],
+        }
+
+    def _on_state(req: dict) -> dict:
+        return _build_state(_oid_of(req))
+
+    def _on_action(req: dict) -> dict:
+        my_oid = _oid_of(req)
+        act = req.get("action")
+        ass = state["assignments"]
+        max_sz = state["team_max_size"]
+        if act == "invite":
+            toid = str(req.get("target_oid") or "")
+            tg_gi = ass.get(toid, -1)
+            if tg_gi >= 0 and max_sz > 0 and sum(1 for v in ass.values() if v == tg_gi) >= max_sz:
+                return {"ok": False, "error": f"对方小组已满（上限 {max_sz} 人）"}
+            iid = f"inv_{len(invites) + 1}"
+            invites.append({"invite_id": iid, "from_oid": my_oid, "from_name": roster[my_oid][1], "to_oid": toid, "to_name": roster[toid][1]})
+            return {"ok": True, "invite_id": iid, "state": _build_state(my_oid)}
+        if act == "respond":
+            iid = str(req.get("invite_id") or "")
+            inv = next((x for x in invites if x["invite_id"] == iid and x["to_oid"] == my_oid), None)
+            if not inv:
+                return {"ok": False, "error": "申请不存在"}
+            invites.remove(inv)
+            if not req.get("accept"):
+                return {"ok": True, "accepted": False, "state": _build_state(my_oid)}
+            gi = len(state["group_names"])
+            state["group_names"].append(f"第 {gi + 1} 组")
+            ass[inv["from_oid"]] = gi
+            ass[my_oid] = gi
+            state["group_count"] = len(state["group_names"])
+            return {"ok": True, "accepted": True, "group_index": gi, "group_name": state["group_names"][gi], "state": _build_state(my_oid)}
+        if act == "leave":
+            ass.pop(my_oid, None)
+            return {"ok": True, "state": _build_state(my_oid)}
+        return {"ok": False, "error": "unknown"}
+
+    def _on_chat(req: dict) -> dict:
+        my_oid = _oid_of(req)
+        gi = state["assignments"].get(my_oid, -1)
+        if gi < 0:
+            return {"ok": False, "error": "请先入组"}
+        entry = {
+            "msg_id": str(req.get("msg_id") or "m1"),
+            "sender_oid": my_oid,
+            "sender_name": roster[my_oid][1],
+            "text": str(req.get("text") or ""),
+            "ts": float(req.get("ts") or time.time()),
+        }
+        chat_msgs.setdefault(gi, []).append(entry)
+        return {"ok": True, "message": entry}
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    srv = TeacherHttpServer(
+        port=port,
+        on_group_state=_on_state,
+        on_group_team_action=_on_action,
+        on_group_chat=_on_chat,
+        channel=1,
+    )
+    srv.start()
+    try:
+        base = f"http://127.0.0.1:{port}"
+        def _post(path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3.0) as r:
+                return json.loads(r.read().decode("utf-8"))
+
+        # 1. Student 1 invites Student 3
+        r_inv = _post("/api/group_team_action", {"name": "学生1", "action": "invite", "target_oid": "stu_3"})
+        assert r_inv["ok"] is True and r_inv["invite_id"] == "inv_1"
+
+        # 2. Student 3 checks state -> sees incoming invite -> accepts -> team formed!
+        with urllib.request.urlopen(f"{base}/api/group_state?name={urllib.parse.quote('学生3')}", timeout=3.0) as r:
+            st3 = json.loads(r.read().decode("utf-8"))
+        assert len(st3["incoming_invites"]) == 1 and st3["incoming_invites"][0]["from_name"] == "学生1"
+
+        r_acc = _post("/api/group_team_action", {"name": "学生3", "action": "respond", "invite_id": "inv_1", "accept": True})
+        assert r_acc["ok"] is True and r_acc["accepted"] is True and r_acc["group_name"] == "第 1 组"
+
+        # 3. Student 4 tries to join full 2-person team -> rejected with capacity error!
+        r_full = _post("/api/group_team_action", {"name": "学生4", "action": "invite", "target_oid": "stu_1"})
+        assert r_full["ok"] is False and "已满" in r_full["error"]
+
+        # 4. Student 1 chats with teammate Student 3 -> persisted and visible in Student 3's /api/group_state!
+        r_chat = _post("/api/group_chat", {"name": "学生1", "text": "我们一起做第1题吧", "msg_id": "gc_test_1"})
+        assert r_chat["ok"] is True
+        with urllib.request.urlopen(f"{base}/api/group_state?name={urllib.parse.quote('学生3')}", timeout=3.0) as r:
+            st3_after = json.loads(r.read().decode("utf-8"))
+        assert st3_after["my_group_name"] == "第 1 组"
+        assert len(st3_after["groups"]) == 1 and len(st3_after["ungrouped"]) == 2
+        assert any(m["text"] == "我们一起做第1题吧" for m in st3_after["chat_messages"])
+
+        # 5. StudentGroupHubDialog renders state, chat bubble & class groups cleanly
+        hub = sa.StudentGroupHubDialog(lambda: base, "学生3", "10.0.0.3", "AA:BB:CC:DD:EE:03")
+        hub._apply_state(st3_after)
+        assert "第 1 组" in hub.lbl_my_group.text()
+        assert hub.ed_chat.isEnabled() is True
+        hub.close()
+
+        # 6. Teacher GroupingDialog supports free_team rule switching & FlipCard display
+        ft_calls: list[tuple] = []
+        g_dlg = GroupingDialog(
+            get_state=lambda: state,
+            get_participants=lambda: [(k, ip, nm) for k, (ip, nm) in roster.items()],
+            on_auto_group=lambda n, names: None,
+            on_start_student_draw=lambda n, names: None,
+            on_start_free_team=lambda mode, mn, mx: ft_calls.append((mode, mn, mx)),
+            on_fill_remaining=lambda: None,
+            on_disband=lambda: None,
+        )
+        assert len(g_dlg.flip_cards) == 1  # 1 formed free team card
+        g_dlg.cmb_team_rule.setCurrentIndex(1)  # custom_range
+        g_dlg.spn_team_min.setValue(2)
+        g_dlg.spn_team_max.setValue(4)
+        g_dlg._on_free_team_clicked()
+        assert ft_calls == [("custom", 2, 4)]
+        g_dlg.close()
+    finally:
+        srv.stop()
+    print("[PASS 20] Free Teaming (invite/accept/capacity), class-wide visibility, teammate chat & Hub/Teacher UIs verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -812,7 +1063,9 @@ def main():
     test_16_poll_editable_persistent_presets()
     test_17_temporary_random_grouping_animations_and_persistence()
     test_18_student_dock_free_drag_edge_autohide_and_settings()
-    print("\n=== ALL 18 REGRESSION TESTS PASSED (v7.10 FULLY VERIFIED) ===")
+    test_19_popup_translucent_homework_close_and_dock_zero_drift()
+    test_20_free_teaming_class_visibility_and_teammate_chat()
+    print("\n=== ALL 20 REGRESSION TESTS PASSED (v7.11 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -74,6 +74,9 @@ class TeacherHttpServer:
         on_transfer_progress: Optional[Callable[[dict], None]] = None,
         on_student_chat: Optional[Callable[[dict], None]] = None,
         on_group_draw: Optional[Callable[[dict], dict]] = None,
+        on_group_state: Optional[Callable[[dict], dict]] = None,
+        on_group_team_action: Optional[Callable[[dict], dict]] = None,
+        on_group_chat: Optional[Callable[[dict], dict]] = None,
         get_group_session_id: Optional[Callable[[], str]] = None,
         upload_dir: Optional[Path] = None,
         channel: int = 1,
@@ -89,6 +92,9 @@ class TeacherHttpServer:
         self.on_transfer_progress = on_transfer_progress
         self.on_student_chat = on_student_chat
         self.on_group_draw = on_group_draw
+        self.on_group_state = on_group_state
+        self.on_group_team_action = on_group_team_action
+        self.on_group_chat = on_group_chat
         self.get_group_session_id = get_group_session_id
         self.students: dict[str, dict] = {}  # ip -> info dict
         self.shared_files: dict[str, Path] = {}  # file_id -> Path
@@ -735,6 +741,30 @@ class TeacherHttpServer:
                     self.wfile.write(data)
                     return
 
+                if parsed.path == "/api/group_state":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    req = {
+                        "ip": (qs.get("ip", [""])[0] or self.client_address[0]).strip(),
+                        "mac": qs.get("mac", [""])[0].strip(),
+                        "name": qs.get("name", [""])[0].strip(),
+                    }
+                    try:
+                        if parent.on_group_state:
+                            res = parent.on_group_state(req) or {"ok": False, "active": False}
+                        else:
+                            res = {"ok": False, "active": False, "error": "分组服务未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
                 if parsed.path == "/live_audio_wifi.pcm":
                     try:
                         self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1199,6 +1229,48 @@ class TeacherHttpServer:
                             res = parent.on_group_draw(draw_req) or {"ok": False, "error": "分组未开启"}
                         else:
                             res = {"ok": False, "error": "分组服务未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/group_team_action":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        act_req = json.loads(body.decode("utf-8"))
+                        act_req["ip"] = act_req.get("ip") or self.client_address[0]
+                        if parent.on_group_team_action:
+                            res = parent.on_group_team_action(act_req) or {"ok": False, "error": "组队服务未就绪"}
+                        else:
+                            res = {"ok": False, "error": "组队服务未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
+
+                if parsed.path == "/api/group_chat":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        chat_req = json.loads(body.decode("utf-8"))
+                        chat_req["ip"] = chat_req.get("ip") or self.client_address[0]
+                        if parent.on_group_chat:
+                            res = parent.on_group_chat(chat_req) or {"ok": False, "error": "小组聊天未就绪"}
+                        else:
+                            res = {"ok": False, "error": "小组聊天未就绪"}
                         resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")

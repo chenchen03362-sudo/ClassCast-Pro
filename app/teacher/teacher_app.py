@@ -95,6 +95,7 @@ class _UiSignals(QObject):
     transfer_progress_received = Signal(dict)
     student_chat_received = Signal(dict)
     group_draw_received = Signal(dict)
+    group_state_changed = Signal(dict)
     media_stats = Signal(dict)
     media_stopped = Signal(str)
     rec_stats = Signal(dict)
@@ -507,6 +508,7 @@ class TeacherMainWindow(QMainWindow):
         self.sig.transfer_progress_received.connect(self._on_transfer_progress)
         self.sig.student_chat_received.connect(self._on_student_chat_received)
         self.sig.group_draw_received.connect(self._on_group_draw_received)
+        self.sig.group_state_changed.connect(self._on_group_state_changed)
         self.sig.media_stats.connect(self._on_media_stats)
         self.sig.media_stopped.connect(self._on_media_stopped)
         self.sig.rec_stats.connect(self._on_rec_stats)
@@ -534,8 +536,10 @@ class TeacherMainWindow(QMainWindow):
         self._group_dlg: GroupingDialog | None = None
         self._group_lock = threading.Lock()
         self._group_synced_ips: set[str] = set()
+        self._pending_team_invites: list[dict] = []
         self._transfer_dlgs: dict[str, FileTransferProgressDialog] = {}
         self.chat_store = ChatHistoryStore("teacher_chat_history.json")
+        self.group_chat_store = ChatHistoryStore("teacher_group_chat_history.json")
         self._chat_dlgs: dict[str, TeacherChatDialog] = {}  # peer_key -> dialog
         self._floating_msgs: dict[str, FloatingStudentMsgPopup] = {}  # peer_key -> popup
         self._unread_chats: dict[str, int] = {}  # peer_key -> count
@@ -557,6 +561,9 @@ class TeacherMainWindow(QMainWindow):
             on_transfer_progress=lambda p: self.sig.transfer_progress_received.emit(p),
             on_student_chat=lambda m: self.sig.student_chat_received.emit(m),
             on_group_draw=self._handle_http_group_draw,
+            on_group_state=self._handle_http_group_state,
+            on_group_team_action=self._handle_http_group_team_action,
+            on_group_chat=self._handle_http_group_chat,
             get_group_session_id=self._get_active_group_session_id,
             upload_dir=self.homework_dir,
             channel=self.channel,
@@ -1471,12 +1478,18 @@ class TeacherMainWindow(QMainWindow):
         with self._group_lock:
             st = dict(self.cfg.get("active_grouping") or {})
         active = bool(st.get("active"))
+        mode = str(st.get("mode") or "teacher_auto")
         gnames = list(st.get("group_names") or [])
         assignments = dict(st.get("assignments") or {})
-        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+        if mode == "free_team":
+            formed = len({int(g) for g in assignments.values()})
+            btn_lbl = f"自由组队 ({formed}组)" if formed > 0 else "自由组队中"
+        else:
+            gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+            btn_lbl = f"分组中 ({gcount}组)"
 
         if active:
-            self.group_btn.setText(f"分组中 ({gcount}组)")
+            self.group_btn.setText(btn_lbl)
             self.group_btn.setStyleSheet(
                 "QPushButton { background: #EAF3FF; color: #007AFF; border: 1px solid #007AFF; font-weight: 600; }"
                 "QPushButton:hover { background: #D9EBFF; }"
@@ -1509,6 +1522,7 @@ class TeacherMainWindow(QMainWindow):
             get_participants=self._get_group_participants,
             on_auto_group=self._perform_auto_grouping,
             on_start_student_draw=self._start_student_draw_grouping,
+            on_start_free_team=self._start_free_team_grouping,
             on_fill_remaining=self._fill_remaining_group_students,
             on_disband=self._disband_grouping,
             parent=self,
@@ -1654,14 +1668,514 @@ class TeacherMainWindow(QMainWindow):
             self._log(f"[随机分组] 已为 {len(newly_assigned)} 名未抽签学生自动补分进组。")
         return st_copy
 
+    def _start_free_team_grouping(self, size_mode: str = "fixed", min_size: int = 2, max_size: int = 3) -> dict:
+        """Teacher starts Student Free Teaming with either fixed size or custom min/max (max=0 means unlimited)."""
+        parts = self._get_group_participants()
+        if not parts:
+            return {}
+        clean_mode = "fixed" if size_mode == "fixed" else "custom"
+        min_s = max(1, min(20, int(min_size or 2)))
+        if clean_mode == "fixed":
+            max_s = max(2, min(20, int(max_size or min_s)))
+            min_s = max_s
+        else:
+            raw_max = int(max_size or 0)
+            max_s = 0 if raw_max <= 0 else max(min_s, min(20, raw_max))
+        sid = uuid.uuid4().hex[:10]
+        state = {
+            "active": True,
+            "session_id": sid,
+            "mode": "free_team",
+            "group_count": 0,
+            "group_names": [],
+            "team_size_mode": clean_mode,
+            "team_min_size": min_s,
+            "team_max_size": max_s,
+            "assignments": {},
+            "student_meta": {oid: {"ip": ip, "name": disp} for oid, ip, disp in parts},
+            "created_ts": time.time(),
+        }
+        with self._group_lock:
+            self.cfg["active_grouping"] = state
+            if hasattr(self, "_pending_team_invites"):
+                self._pending_team_invites.clear()
+            save_config(self.cfg)
+            self._group_synced_ips = {ip for _oid, ip, _d in parts}
+
+        self._refresh_group_ui()
+        base = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
+        target_ips = [ip for _oid, ip, _d in parts]
+        self.ctrl_sender.send(
+            "GROUP_FREE_TEAM_OPEN",
+            target_ips,
+            repeat=3,
+            session_id=sid,
+            team_size_mode=clean_mode,
+            team_min_size=min_s,
+            team_max_size=max_s,
+            state_url=f"{base}/api/group_state",
+            action_url=f"{base}/api/group_team_action",
+            chat_url=f"{base}/api/group_chat",
+            auto_popup=True,
+        )
+        rule_txt = f"固定每组 {max_s} 人" if clean_mode == "fixed" else (f"每组 {min_s}~{max_s} 人" if max_s > 0 else f"每组至少 {min_s} 人（人数不限）")
+        self._log(f"[自由组队] 已向 {len(target_ips)} 台学生机发起自由组队（{rule_txt}）")
+        return state
+
     def _disband_grouping(self):
         with self._group_lock:
             self.cfg["active_grouping"] = {"active": False}
+            if hasattr(self, "_pending_team_invites"):
+                self._pending_team_invites.clear()
             save_config(self.cfg)
             self._group_synced_ips.clear()
         self._refresh_group_ui()
         self.ctrl_sender.send("GROUP_DISBAND", ["ALL"], repeat=3)
         self._log("[随机分组] 已解除临时分组，全班学生端已同步恢复自由状态。")
+
+    def _online_student_directory(self) -> dict[str, tuple[str, str]]:
+        """Return mapping oid -> (ip, display_name) for currently online students (safe to read from HTTP threads)."""
+        out: dict[str, tuple[str, str]] = {}
+        try:
+            for ip, card in list(self.cards.items()):
+                if card.online:
+                    out[self._card_order_id(card)] = (card.ip, card.student_name)
+        except Exception:
+            pass
+        return out
+
+    def _prune_invites_locked(self, sid: str) -> None:
+        cutoff = time.time() - 300.0
+        self._pending_team_invites = [
+            inv for inv in self._pending_team_invites
+            if inv.get("session_id") == sid and float(inv.get("ts", 0.0)) >= cutoff
+        ]
+
+    def _build_group_state_payload_locked(self, my_oid: str = "") -> dict:
+        st = self.cfg.get("active_grouping") or {}
+        active = bool(st.get("active"))
+        if not active:
+            return {"ok": True, "active": False, "my_oid": my_oid}
+
+        sid = str(st.get("session_id") or "")
+        mode = str(st.get("mode") or "teacher_auto")
+        gnames = list(st.get("group_names") or [])
+        assignments: dict[str, int] = dict(st.get("assignments") or {})
+        meta: dict[str, dict] = dict(st.get("student_meta") or {})
+        online_dir = self._online_student_directory()
+        self._prune_invites_locked(sid)
+
+        if mode == "free_team":
+            max_idx = max([int(g) for g in assignments.values()], default=-1)
+            gcount = max(len(gnames), max_idx + 1)
+        else:
+            gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+        while len(gnames) < gcount:
+            gnames.append(f"第 {len(gnames) + 1} 组")
+
+        buckets: list[list[dict]] = [[] for _ in range(gcount)]
+        for oid, gi_raw in assignments.items():
+            gi = int(gi_raw)
+            if 0 <= gi < gcount:
+                if oid in online_dir:
+                    _ip, disp = online_dir[oid]
+                    buckets[gi].append({"oid": oid, "name": disp, "online": True})
+                else:
+                    saved_nm = str((meta.get(oid) or {}).get("name") or oid)
+                    buckets[gi].append({"oid": oid, "name": saved_nm, "online": False})
+
+        groups_out: list[dict] = []
+        for gi in range(gcount):
+            mems = buckets[gi]
+            if mode == "free_team" and not mems:
+                continue
+            groups_out.append({
+                "index": gi,
+                "name": gnames[gi],
+                "color": GROUP_PALETTE[gi % len(GROUP_PALETTE)],
+                "members": mems,
+            })
+
+        ungrouped_out: list[dict] = []
+        for oid, (_ip, disp) in online_dir.items():
+            if oid not in assignments:
+                ungrouped_out.append({"oid": oid, "name": disp, "online": True})
+
+        my_gi = int(assignments[my_oid]) if (my_oid and my_oid in assignments) else -1
+        my_gname = gnames[my_gi] if 0 <= my_gi < len(gnames) else ""
+        my_members = [m["name"] for m in buckets[my_gi]] if 0 <= my_gi < len(buckets) else []
+
+        inc_invites = []
+        out_invites = []
+        if my_oid:
+            for inv in self._pending_team_invites:
+                if inv.get("to_oid") == my_oid:
+                    from_oid = str(inv.get("from_oid") or "")
+                    from_gi = int(assignments[from_oid]) if from_oid in assignments else -1
+                    from_gn = gnames[from_gi] if 0 <= from_gi < len(gnames) else ""
+                    inc_invites.append({
+                        "invite_id": inv["invite_id"],
+                        "from_oid": from_oid,
+                        "from_name": str(inv.get("from_name") or from_oid),
+                        "from_group_name": from_gn,
+                        "ts": float(inv.get("ts") or 0.0),
+                    })
+                elif inv.get("from_oid") == my_oid:
+                    out_invites.append({
+                        "invite_id": inv["invite_id"],
+                        "to_oid": str(inv.get("to_oid") or ""),
+                        "to_name": str(inv.get("to_name") or ""),
+                        "ts": float(inv.get("ts") or 0.0),
+                    })
+
+        chat_msgs = []
+        if my_gi >= 0:
+            chat_msgs = self.group_chat_store.get_messages(f"grp:{sid}:{my_gi}")
+
+        return {
+            "ok": True,
+            "active": True,
+            "session_id": sid,
+            "mode": mode,
+            "team_size_mode": str(st.get("team_size_mode") or "fixed"),
+            "team_min_size": int(st.get("team_min_size", 2)),
+            "team_max_size": int(st.get("team_max_size", 0)),
+            "my_oid": my_oid,
+            "my_group_index": my_gi,
+            "my_group_name": my_gname,
+            "my_members": my_members,
+            "groups": groups_out,
+            "ungrouped": ungrouped_out,
+            "incoming_invites": inc_invites,
+            "outgoing_invites": out_invites,
+            "chat_messages": chat_msgs,
+        }
+
+    def _handle_http_group_state(self, req: dict) -> dict:
+        ip = str(req.get("ip") or "").strip()
+        raw_name = str(req.get("name") or ip).strip()
+        mac = normalize_mac(str(req.get("mac") or ""))
+        my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
+        with self._group_lock:
+            return self._build_group_state_payload_locked(my_oid=my_oid)
+
+    def _handle_http_group_team_action(self, req: dict) -> dict:
+        """Atomic thread-safe Free Teaming workflow: invite, respond (accept/reject), leave."""
+        ip = str(req.get("ip") or "").strip()
+        raw_name = str(req.get("name") or ip).strip()
+        mac = normalize_mac(str(req.get("mac") or ""))
+        action = str(req.get("action") or "").strip().lower()
+        my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
+        my_name = self._resolve_student_name(ip, raw_name)
+
+        notify_cmds: list[tuple[str, list[str], dict]] = []
+        emit_event: dict | None = None
+
+        with self._group_lock:
+            st = self.cfg.get("active_grouping") or {}
+            if not st.get("active"):
+                return {"ok": False, "error": "老师尚未开启分组或分组已解除"}
+            if str(st.get("mode") or "") != "free_team":
+                return {"ok": False, "error": "当前不是自由组队模式"}
+
+            sid = str(st.get("session_id") or "")
+            max_size = int(st.get("team_max_size", 0))
+            assignments: dict[str, int] = st.setdefault("assignments", {})
+            gnames: list[str] = st.setdefault("group_names", [])
+            meta: dict[str, dict] = st.setdefault("student_meta", {})
+            meta[my_oid] = {"ip": ip, "name": my_name}
+            online_dir = self._online_student_directory()
+            self._prune_invites_locked(sid)
+
+            def _group_members_oids(gi: int) -> list[str]:
+                return [o for o, idx in assignments.items() if int(idx) == gi]
+
+            def _resolve_oid_ip_name(oid: str) -> tuple[str, str]:
+                if oid in online_dir:
+                    return online_dir[oid]
+                m = meta.get(oid) or {}
+                return str(m.get("ip") or ""), str(m.get("name") or oid)
+
+            if action == "invite":
+                target_oid = str(req.get("target_oid") or "").strip()
+                if not target_oid or target_oid == my_oid:
+                    return {"ok": False, "error": "请选择其他同学发起组队申请"}
+                target_ip, target_name = _resolve_oid_ip_name(target_oid)
+                if not target_ip:
+                    return {"ok": False, "error": "对方当前不在线"}
+
+                my_gi = int(assignments[my_oid]) if my_oid in assignments else -1
+                tg_gi = int(assignments[target_oid]) if target_oid in assignments else -1
+                if my_gi >= 0 and my_gi == tg_gi:
+                    return {"ok": False, "error": "你们已经在同一个小组里了"}
+                if my_gi >= 0 and tg_gi >= 0:
+                    return {"ok": False, "error": "对方已有小组，请邀请未分组同学或先退出当前小组"}
+                if my_gi >= 0 and max_size > 0 and len(_group_members_oids(my_gi)) >= max_size:
+                    return {"ok": False, "error": f"你们小组已满（上限 {max_size} 人）"}
+                if tg_gi >= 0 and max_size > 0 and len(_group_members_oids(tg_gi)) >= max_size:
+                    return {"ok": False, "error": f"对方小组已满（上限 {max_size} 人）"}
+                if my_gi < 0 and tg_gi < 0 and max_size > 0 and max_size < 2:
+                    return {"ok": False, "error": f"当前人数上限为 {max_size} 人"}
+
+                for inv in self._pending_team_invites:
+                    if inv["from_oid"] == my_oid and inv["to_oid"] == target_oid:
+                        return {
+                            "ok": True,
+                            "invite_id": inv["invite_id"],
+                            "message": f"已向 {target_name} 发送过组队申请，等待对方确认",
+                            "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                        }
+
+                inv_id = uuid.uuid4().hex[:10]
+                inv_obj = {
+                    "invite_id": inv_id,
+                    "session_id": sid,
+                    "from_oid": my_oid,
+                    "from_name": my_name,
+                    "from_ip": ip,
+                    "to_oid": target_oid,
+                    "to_name": target_name,
+                    "to_ip": target_ip,
+                    "ts": time.time(),
+                }
+                self._pending_team_invites.append(inv_obj)
+                from_gname = gnames[my_gi] if 0 <= my_gi < len(gnames) else ""
+                notify_cmds.append((
+                    "GROUP_TEAM_INVITE",
+                    [target_ip],
+                    {
+                        "session_id": sid,
+                        "invite_id": inv_id,
+                        "from_oid": my_oid,
+                        "from_name": my_name,
+                        "from_group_name": from_gname,
+                    },
+                ))
+                res = {
+                    "ok": True,
+                    "invite_id": inv_id,
+                    "message": f"已向 {target_name} 发送组队申请",
+                    "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                }
+
+            elif action == "respond":
+                invite_id = str(req.get("invite_id") or "").strip()
+                accept = bool(req.get("accept", False))
+                inv = next((x for x in self._pending_team_invites if x["invite_id"] == invite_id and x["to_oid"] == my_oid), None)
+                if inv is None:
+                    return {"ok": False, "error": "该组队申请已失效或已处理"}
+                self._pending_team_invites = [x for x in self._pending_team_invites if x["invite_id"] != invite_id]
+
+                from_oid = str(inv["from_oid"])
+                from_ip, from_name = _resolve_oid_ip_name(from_oid)
+                if not accept:
+                    if from_ip:
+                        notify_cmds.append((
+                            "GROUP_TEAM_NOTICE",
+                            [from_ip],
+                            {"session_id": sid, "text": f"{my_name} 婉拒了你的组队申请"},
+                        ))
+                    res = {
+                        "ok": True,
+                        "accepted": False,
+                        "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                    }
+                else:
+                    from_gi = int(assignments[from_oid]) if from_oid in assignments else -1
+                    my_gi = int(assignments[my_oid]) if my_oid in assignments else -1
+                    if from_gi >= 0 and my_gi >= 0:
+                        if from_gi == my_gi:
+                            target_gi = from_gi
+                        else:
+                            return {"ok": False, "error": "双方已各自加入不同小组，无法合并"}
+                    elif from_gi >= 0:
+                        if max_size > 0 and len(_group_members_oids(from_gi)) >= max_size:
+                            return {"ok": False, "error": f"对方小组已满（上限 {max_size} 人）"}
+                        target_gi = from_gi
+                        assignments[my_oid] = target_gi
+                    elif my_gi >= 0:
+                        if max_size > 0 and len(_group_members_oids(my_gi)) >= max_size:
+                            return {"ok": False, "error": f"你的小组已满（上限 {max_size} 人）"}
+                        target_gi = my_gi
+                        assignments[from_oid] = target_gi
+                    else:
+                        # Reuse first empty group slot if any, otherwise create a new group!
+                        used_gis = {int(g) for g in assignments.values()}
+                        target_gi = 0
+                        while target_gi in used_gis:
+                            target_gi += 1
+                        while len(gnames) <= target_gi:
+                            gnames.append(f"第 {len(gnames) + 1} 组")
+                        assignments[from_oid] = target_gi
+                        assignments[my_oid] = target_gi
+
+                    st["group_count"] = max(len(gnames), target_gi + 1)
+                    meta[from_oid] = {"ip": from_ip, "name": from_name}
+                    meta[my_oid] = {"ip": ip, "name": my_name}
+
+                    # Remove reciprocal or now-redundant invites involving members of this group if full
+                    grp_mems_oids = _group_members_oids(target_gi)
+                    grp_full = (max_size > 0 and len(grp_mems_oids) >= max_size)
+                    cleaned_invs = []
+                    for x in self._pending_team_invites:
+                        if x["from_oid"] in grp_mems_oids and x["to_oid"] in grp_mems_oids:
+                            continue
+                        if grp_full and (x["from_oid"] in grp_mems_oids or x["to_oid"] in grp_mems_oids):
+                            continue
+                        cleaned_invs.append(x)
+                    self._pending_team_invites = cleaned_invs
+                    save_config(self.cfg)
+
+                    gn = gnames[target_gi]
+                    col = GROUP_PALETTE[target_gi % len(GROUP_PALETTE)]
+                    mems_names = self._group_members_names(st, target_gi)
+                    for m_oid in grp_mems_oids:
+                        m_ip, _m_nm = _resolve_oid_ip_name(m_oid)
+                        if m_ip:
+                            notify_cmds.append((
+                                "GROUP_SYNC",
+                                [m_ip],
+                                {
+                                    "session_id": sid,
+                                    "group_index": target_gi,
+                                    "group_name": gn,
+                                    "group_color": col,
+                                    "members": mems_names,
+                                    "mode": "free_team",
+                                },
+                            ))
+                    if from_ip:
+                        notify_cmds.append((
+                            "GROUP_TEAM_NOTICE",
+                            [from_ip],
+                            {"session_id": sid, "text": f"{my_name} 已同意组队！你们现在同属【{gn}】"},
+                        ))
+                    notify_cmds.append(("GROUP_STATE_CHANGED", ["ALL"], {"session_id": sid}))
+                    emit_event = {"event": "team_formed", "log": f"[自由组队] {from_name} 与 {my_name} 组队成功 ->【{gn}】({len(mems_names)}人)", "group_index": target_gi}
+                    res = {
+                        "ok": True,
+                        "accepted": True,
+                        "group_index": target_gi,
+                        "group_name": gn,
+                        "state": self._build_group_state_payload_locked(my_oid=my_oid),
+                    }
+
+            elif action == "leave":
+                if my_oid not in assignments:
+                    return {"ok": True, "state": self._build_group_state_payload_locked(my_oid=my_oid)}
+                old_gi = int(assignments.pop(my_oid))
+                save_config(self.cfg)
+                gn = gnames[old_gi] if 0 <= old_gi < len(gnames) else f"第 {old_gi + 1} 组"
+                col = GROUP_PALETTE[old_gi % len(GROUP_PALETTE)]
+                # Sync remaining teammates + the student who left
+                rem_oids = _group_members_oids(old_gi)
+                rem_names = self._group_members_names(st, old_gi)
+                for m_oid in rem_oids:
+                    m_ip, _m_nm = _resolve_oid_ip_name(m_oid)
+                    if m_ip:
+                        notify_cmds.append((
+                            "GROUP_SYNC",
+                            [m_ip],
+                            {
+                                "session_id": sid,
+                                "group_index": old_gi,
+                                "group_name": gn,
+                                "group_color": col,
+                                "members": rem_names,
+                                "mode": "free_team",
+                            },
+                        ))
+                notify_cmds.append((
+                    "GROUP_SYNC",
+                    [ip],
+                    {"session_id": sid, "group_index": -1, "group_name": "", "group_color": "", "members": [], "mode": "free_team"},
+                ))
+                notify_cmds.append(("GROUP_STATE_CHANGED", ["ALL"], {"session_id": sid}))
+                emit_event = {"event": "team_left", "log": f"[自由组队] {my_name} 退出了【{gn}】", "group_index": old_gi}
+                res = {"ok": True, "state": self._build_group_state_payload_locked(my_oid=my_oid)}
+            else:
+                return {"ok": False, "error": f"不支持的组队操作：{action}"}
+
+        for cmd_name, targets, kwargs in notify_cmds:
+            try:
+                self.ctrl_sender.send(cmd_name, targets, repeat=2, **kwargs)
+            except Exception:
+                pass
+        if emit_event is not None:
+            self.sig.group_state_changed.emit(emit_event)
+        return res
+
+    def _handle_http_group_chat(self, req: dict) -> dict:
+        """Relay and persist teammate group chat messages (works across ALL grouping modes)."""
+        ip = str(req.get("ip") or "").strip()
+        raw_name = str(req.get("name") or ip).strip()
+        mac = normalize_mac(str(req.get("mac") or ""))
+        text = str(req.get("text") or "").strip()
+        if not text:
+            return {"ok": False, "error": "消息不能为空"}
+        if len(text) > 1000:
+            text = text[:1000]
+        my_oid = self._student_peer_key(ip, mac=mac, raw_name=raw_name)
+        my_name = self._resolve_student_name(ip, raw_name)
+        ts_val = float(req.get("ts") or time.time())
+        msg_id = str(req.get("msg_id") or uuid.uuid4().hex[:12])
+
+        target_ips: list[str] = []
+        with self._group_lock:
+            st = self.cfg.get("active_grouping") or {}
+            if not st.get("active"):
+                return {"ok": False, "error": "当前未开启分组"}
+            sid = str(st.get("session_id") or "")
+            assignments = st.get("assignments") or {}
+            if my_oid not in assignments:
+                return {"ok": False, "error": "请先加入小组后再和队友聊天"}
+            gi = int(assignments[my_oid])
+            gnames = list(st.get("group_names") or [])
+            gn = gnames[gi] if 0 <= gi < len(gnames) else f"第 {gi + 1} 组"
+            entry = self.group_chat_store.append(
+                f"grp:{sid}:{gi}",
+                my_oid,
+                text,
+                ts=ts_val,
+                sender_name=my_name,
+                msg_id=msg_id,
+            )
+            online_dir = self._online_student_directory()
+            meta = st.get("student_meta") or {}
+            for m_oid, m_gi in assignments.items():
+                if int(m_gi) == gi and m_oid != my_oid:
+                    m_ip = online_dir[m_oid][0] if m_oid in online_dir else str((meta.get(m_oid) or {}).get("ip") or "")
+                    if m_ip and m_ip != ip:
+                        target_ips.append(m_ip)
+
+        if target_ips:
+            self.ctrl_sender.send(
+                "GROUP_CHAT_MSG",
+                target_ips,
+                repeat=2,
+                session_id=sid,
+                group_index=gi,
+                group_name=gn,
+                sender_oid=my_oid,
+                sender_name=my_name,
+                text=text,
+                ts=ts_val,
+                msg_id=msg_id,
+            )
+        return {"ok": True, "message": entry}
+
+    def _on_group_state_changed(self, evt: dict):
+        self._refresh_group_ui()
+        log_line = str(evt.get("log") or "").strip()
+        if log_line:
+            self._log(log_line)
+        if self._group_dlg is not None and self._group_dlg.isVisible():
+            self._group_dlg.refresh_from_state(initial_reveal=False)
+            gi = int(evt.get("group_index", -1))
+            if evt.get("event") == "team_formed" and 0 <= gi < len(self._group_dlg.flip_cards):
+                card = self._group_dlg.flip_cards[gi]
+                if not card.is_flipped:
+                    card.flip_to(True, duration_sec=0.62)
 
     def _handle_http_group_draw(self, req: dict) -> dict:
         """Thread-safe balanced random group assignment endpoint for Student wheel draw."""
@@ -2824,6 +3338,7 @@ class TeacherMainWindow(QMainWindow):
                         group_name=gn,
                         group_color=col,
                         members=self._group_members_names(grp_st, gi),
+                        mode=str(grp_st.get("mode") or "teacher_auto"),
                     )
             elif grp_st.get("mode") == "student_draw" and ip not in self._group_synced_ips:
                 self._group_synced_ips.add(ip)
@@ -2835,6 +3350,22 @@ class TeacherMainWindow(QMainWindow):
                     group_names=gnames,
                     group_colors=colors,
                     draw_url=f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/group_draw",
+                )
+            elif grp_st.get("mode") == "free_team" and ip not in self._group_synced_ips:
+                self._group_synced_ips.add(ip)
+                base = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
+                self.ctrl_sender.send(
+                    "GROUP_FREE_TEAM_OPEN",
+                    [ip],
+                    repeat=2,
+                    session_id=sid,
+                    team_size_mode=str(grp_st.get("team_size_mode") or "fixed"),
+                    team_min_size=int(grp_st.get("team_min_size", 2)),
+                    team_max_size=int(grp_st.get("team_max_size", 0)),
+                    state_url=f"{base}/api/group_state",
+                    action_url=f"{base}/api/group_team_action",
+                    chat_url=f"{base}/api/group_chat",
+                    auto_popup=False,
                 )
         else:
             self.cards[ip].set_group_badge("", "")

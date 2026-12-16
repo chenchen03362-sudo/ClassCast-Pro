@@ -1749,11 +1749,15 @@ def _fmt_chat_time(ts: float) -> str:
 
 
 class FloatingStudentMsgPopup(QFrame):
-    """Apple-style floating notification toast on Teacher desktop: click body to open full 24h chat, or reply inline."""
+    """Apple-style translucent floating notification toast on Teacher desktop (zero black corners):
+    click body to open full 24h chat, or reply inline.
+    """
 
     open_chat_requested = Signal(str, str)  # peer_key, ip
     reply_submitted = Signal(str, str, str)  # peer_key, ip, reply_text
     dismissed = Signal(str)  # peer_key
+
+    SHADOW_PAD = 12
 
     def __init__(self, peer_key: str, ip: str, student_name: str, text: str, ts: float, parent=None):
         super().__init__(parent)
@@ -1762,14 +1766,16 @@ class FloatingStudentMsgPopup(QFrame):
         self.student_name = student_name
         self.setObjectName("FloatingMsgCard")
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
-        self.setFixedWidth(366)
+        self.setAutoFillBackground(False)
+        self.setFixedWidth(366 + self.SHADOW_PAD * 2)
 
         self.setStyleSheet(
             "QFrame#FloatingMsgCard {"
-            "  background: #FFFFFF;"
-            "  border: 1px solid #D1D1D6;"
-            "  border-radius: 14px;"
+            "  background: transparent;"
+            "  border: none;"
             "  font-family: 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI';"
             "}"
             "QLabel { background: transparent; color: #1D1D1F; }"
@@ -1790,18 +1796,14 @@ class FloatingStudentMsgPopup(QFrame):
             "QPushButton#CloseBtn:hover { background: #F2F2F7; color: #1D1D1F; }"
         )
 
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(26)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 48))
-        self.setGraphicsEffect(shadow)
-
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
+        pad = self.SHADOW_PAD
+        root.setContentsMargins(pad + 14, pad + 12, pad + 14, pad + 12)
         root.setSpacing(8)
 
         # Clickable header + message body area -> opens full 24h chat dialog
         self.click_area = QWidget(self)
+        self.click_area.setStyleSheet("background: transparent;")
         self.click_area.setCursor(Qt.PointingHandCursor)
         ca_lay = QVBoxLayout(self.click_area)
         ca_lay.setContentsMargins(0, 0, 0, 0)
@@ -1864,6 +1866,23 @@ class FloatingStudentMsgPopup(QFrame):
             orig_ed_press(ev)
         self.ed_reply.mousePressEvent = _ed_press
         self.adjustSize()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2.0), max(20.0, self.height() - pad * 2.0))
+        radius = 14.0
+        # Soft translucent multi-layer Apple ambient shadow (never clips to black corners!)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 10))
+        p.drawRoundedRect(rect.adjusted(-3.0, 1.5, 3.0, 6.0), radius + 3.0, radius + 3.0)
+        p.setBrush(QColor(15, 23, 42, 18))
+        p.drawRoundedRect(rect.adjusted(-1.0, 0.5, 1.0, 3.0), radius + 1.0, radius + 1.0)
+        # Crisp white rounded card
+        p.setBrush(QColor(255, 255, 255, 252))
+        p.setPen(QPen(QColor(209, 209, 214, 235), 1.0))
+        p.drawRoundedRect(rect, radius, radius)
 
     def update_message(self, ip: str, student_name: str, text: str, ts: float):
         self.ip = ip
@@ -2202,7 +2221,7 @@ class GroupingDialog(QDialog):
     """Minimalist 21st.dev 3D FlipCard temporary grouping console for Teacher PC:
     - Uses the exact same FlipCardWidget component as Student PC
     - Every group card supports 3D mouse hover tilt (±15 deg) and click-to-flip (0 <-> 180 deg)
-    - Supports staggered 3D wave flip on auto-grouping, flip-all/unflip-all, live student draws, restart persistence & disband.
+    - Supports 3 modes: Teacher Auto-Grouping, Student FlipCard Draw, and Student Free Teaming (fixed or custom size).
     """
 
     def __init__(
@@ -2213,6 +2232,7 @@ class GroupingDialog(QDialog):
         on_start_student_draw,
         on_fill_remaining,
         on_disband,
+        on_start_free_team=None,
         parent=None,
     ):
         super().__init__(parent)
@@ -2220,19 +2240,20 @@ class GroupingDialog(QDialog):
         self.get_participants = get_participants
         self.on_auto_group = on_auto_group
         self.on_start_student_draw = on_start_student_draw
+        self.on_start_free_team = on_start_free_team
         self.on_fill_remaining = on_fill_remaining
         self.on_disband = on_disband
         self._custom_names_touched = False
         self.flip_cards: list[FlipCardWidget] = []
 
-        self.setWindowTitle("课堂临时随机分组")
-        self.resize(940, 680)
+        self.setWindowTitle("课堂临时分组与自由组队")
+        self.resize(960, 700)
         self.setStyleSheet(
             "QDialog { background: #FAFAFA; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
             "QFrame#CtrlBar { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 14px; }"
             "QLabel { color: #18181B; background: transparent; }"
-            "QSpinBox, QLineEdit { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 5px 10px; font-size: 12px; }"
-            "QSpinBox:focus, QLineEdit:focus { border: 1px solid #18181B; background: #FFFFFF; }"
+            "QSpinBox, QLineEdit, QComboBox { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 5px 10px; font-size: 12px; }"
+            "QSpinBox:focus, QLineEdit:focus, QComboBox:focus { border: 1px solid #18181B; background: #FFFFFF; }"
             "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 9px; padding: 7px 14px; font-size: 12px; font-weight: 600; }"
             "QPushButton:hover { background: #E4E4E7; }"
             "QPushButton:disabled { color: #A1A1AA; background: #F4F4F5; }"
@@ -2255,7 +2276,7 @@ class GroupingDialog(QDialog):
 
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        row1.addWidget(QLabel("组数"))
+        row1.addWidget(QLabel("随机组数"))
         self.spn_groups = QSpinBox()
         self.spn_groups.setRange(2, 12)
         self.spn_groups.setValue(4)
@@ -2273,6 +2294,43 @@ class GroupingDialog(QDialog):
         row1.addWidget(self.lbl_scope)
         clay.addLayout(row1)
 
+        # Free Teaming size rule row (fixed exact size OR custom range OR unlimited)
+        row_ft = QHBoxLayout()
+        row_ft.setSpacing(8)
+        row_ft.addWidget(QLabel("自由组队人数"))
+        self.cmb_team_rule = QComboBox()
+        self.cmb_team_rule.addItem("限制固定人数", "fixed")
+        self.cmb_team_rule.addItem("自定义人数范围", "custom_range")
+        self.cmb_team_rule.addItem("自由人数（不限上限）", "unlimited")
+        self.cmb_team_rule.currentIndexChanged.connect(self._on_team_rule_changed)
+        row_ft.addWidget(self.cmb_team_rule)
+
+        self.spn_team_min = QSpinBox()
+        self.spn_team_min.setRange(1, 12)
+        self.spn_team_min.setValue(2)
+        self.spn_team_min.setPrefix("最少 ")
+        self.spn_team_min.setSuffix(" 人")
+        row_ft.addWidget(self.spn_team_min)
+
+        self.lbl_team_sep = QLabel("~")
+        self.lbl_team_sep.setStyleSheet("color: #71717A; font-weight: 600;")
+        row_ft.addWidget(self.lbl_team_sep)
+
+        self.spn_team_max = QSpinBox()
+        self.spn_team_max.setRange(2, 12)
+        self.spn_team_max.setValue(3)
+        self.spn_team_max.setPrefix("每组 ")
+        self.spn_team_max.setSuffix(" 人")
+        row_ft.addWidget(self.spn_team_max)
+
+        self.lbl_team_unlim = QLabel("（不限制上限，学生可自由互邀组队）")
+        self.lbl_team_unlim.setStyleSheet("color: #71717A; font-size: 12px;")
+        row_ft.addWidget(self.lbl_team_unlim)
+
+        row_ft.addStretch()
+        clay.addLayout(row_ft)
+        self._on_team_rule_changed()
+
         row2 = QHBoxLayout()
         row2.setSpacing(8)
         self.btn_auto = QPushButton("一键自动分组")
@@ -2283,6 +2341,10 @@ class GroupingDialog(QDialog):
         self.btn_stu_draw = QPushButton("学生翻牌抽组")
         self.btn_stu_draw.clicked.connect(self._on_student_draw_clicked)
         row2.addWidget(self.btn_stu_draw)
+
+        self.btn_free_team = QPushButton("发起学生自由组队")
+        self.btn_free_team.clicked.connect(self._on_free_team_clicked)
+        row2.addWidget(self.btn_free_team)
 
         self.btn_flip_open = QPushButton("全部翻开")
         self.btn_flip_open.clicked.connect(lambda: self.flip_all(True))
@@ -2312,6 +2374,7 @@ class GroupingDialog(QDialog):
 
         self.lbl_progress = QLabel("")
         self.lbl_progress.setStyleSheet("color: #71717A; font-size: 12px; padding-left: 4px;")
+        self.lbl_progress.setWordWrap(True)
         root.addWidget(self.lbl_progress)
 
         # Clean #FAFAFA 3D FlipCard gallery canvas
@@ -2328,6 +2391,28 @@ class GroupingDialog(QDialog):
         root.addWidget(self.scroll, 1)
 
         self.refresh_from_state(initial_reveal=True)
+
+    def _on_team_rule_changed(self):
+        rule = str(self.cmb_team_rule.currentData() or "fixed")
+        if rule == "fixed":
+            self.spn_team_min.setVisible(False)
+            self.lbl_team_sep.setVisible(False)
+            self.spn_team_max.setVisible(True)
+            self.spn_team_max.setPrefix("每组 ")
+            self.lbl_team_unlim.setVisible(False)
+        elif rule == "custom_range":
+            self.spn_team_min.setVisible(True)
+            self.spn_team_min.setPrefix("最少 ")
+            self.lbl_team_sep.setVisible(True)
+            self.spn_team_max.setVisible(True)
+            self.spn_team_max.setPrefix("最多 ")
+            self.lbl_team_unlim.setVisible(False)
+        else:  # unlimited
+            self.spn_team_min.setVisible(True)
+            self.spn_team_min.setPrefix("至少 ")
+            self.lbl_team_sep.setVisible(False)
+            self.spn_team_max.setVisible(False)
+            self.lbl_team_unlim.setVisible(True)
 
     def _on_group_count_changed(self, n: int):
         if not self._custom_names_touched:
@@ -2374,6 +2459,27 @@ class GroupingDialog(QDialog):
         for c in self.flip_cards:
             c.set_flipped_instant(False)
 
+    def _on_free_team_clicked(self):
+        parts = self.get_participants()
+        if not parts:
+            QMessageBox.information(self, "暂无在线学生", "当前没有在线学生机可以发起自由组队。")
+            return
+        if self.on_start_free_team is None:
+            return
+        rule = str(self.cmb_team_rule.currentData() or "fixed")
+        if rule == "fixed":
+            sz = int(self.spn_team_max.value())
+            self.on_start_free_team("fixed", sz, sz)
+        elif rule == "custom_range":
+            mn = int(self.spn_team_min.value())
+            mx = max(mn, int(self.spn_team_max.value()))
+            self.spn_team_max.setValue(mx)
+            self.on_start_free_team("custom", mn, mx)
+        else:
+            mn = int(self.spn_team_min.value())
+            self.on_start_free_team("custom", mn, 0)
+        self.refresh_from_state(initial_reveal=True)
+
     def _on_fill_clicked(self):
         self.on_fill_remaining()
         self.refresh_from_state(initial_reveal=False)
@@ -2386,7 +2492,7 @@ class GroupingDialog(QDialog):
         ans = QMessageBox.question(
             self,
             "解除临时分组",
-            "确定要解除当前的临时随机分组吗？\n解除后教师端和所有学生端的分组显示都会同步清除。",
+            "确定要解除当前的临时分组吗？\n解除后教师端和所有学生端的分组显示都会同步清除。",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
@@ -2416,7 +2522,7 @@ class GroupingDialog(QDialog):
 
         compact = gcount > 4
         cw, ch = (176, 242) if compact else (196, 272)
-        cols = min(4, gcount) if gcount <= 4 else (3 if gcount <= 6 else 4)
+        cols = min(4, max(1, gcount)) if gcount <= 4 else (3 if gcount <= 6 else 4)
         for gi in range(gcount):
             c = FlipCardWidget(
                 card_index=gi,
@@ -2444,19 +2550,70 @@ class GroupingDialog(QDialog):
             gcount = int(self.spn_groups.value())
             gnames = self._parse_group_names()
             self.btn_fill.setVisible(False)
-            self.lbl_progress.setText("未分组 · 点击任意卡片可翻牌预览")
+            self.lbl_progress.setText("未分组 · 可发起随机分组、翻牌抽组或学生自由组队（点击任意卡片可翻牌预览）")
             self._ensure_card_count(gcount, preserve_flipped=True)
             for gi, card in enumerate(self.flip_cards):
                 card.set_back_data(title=gnames[gi], content="待分配", badge_num=f"{gi + 1:02d}")
             return
 
         gnames = list(st.get("group_names") or [])
-        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
-        while len(gnames) < gcount:
-            gnames.append(f"第 {len(gnames) + 1} 组")
         assignments: dict[str, int] = dict(st.get("assignments") or {})
         meta: dict[str, dict] = dict(st.get("student_meta") or {})
         mode = str(st.get("mode") or "teacher_auto")
+        online_by_oid = {oid: disp for oid, _ip, disp in parts}
+
+        if mode == "free_team":
+            self.btn_fill.setVisible(False)
+            t_mode = str(st.get("team_size_mode") or "fixed")
+            t_min = int(st.get("team_min_size", 2))
+            t_max = int(st.get("team_max_size", 0))
+            rule_txt = (
+                f"固定每组 {t_max} 人"
+                if t_mode == "fixed"
+                else (f"每组 {t_min}~{t_max} 人" if t_max > 0 else f"每组至少 {t_min} 人 · 不限上限")
+            )
+            max_idx = max([int(g) for g in assignments.values()], default=-1)
+            raw_count = max(len(gnames), max_idx + 1)
+            while len(gnames) < raw_count:
+                gnames.append(f"第 {len(gnames) + 1} 组")
+            buckets_map: dict[int, list[str]] = {}
+            for oid, gi_raw in assignments.items():
+                gi = int(gi_raw)
+                nm = online_by_oid.get(oid) or f"{str((meta.get(oid) or {}).get('name') or oid)}(离线)"
+                buckets_map.setdefault(gi, []).append(nm)
+            formed_gis = sorted(buckets_map.keys())
+            ungrouped = [disp for oid, _ip, disp in parts if oid not in assignments]
+            ung_preview = "、".join(ungrouped[:8]) + (" 等" if len(ungrouped) > 8 else "")
+            ung_txt = f" · 未组队 {len(ungrouped)} 人（{ung_preview}）" if ungrouped else " · 全员已组队"
+            self.lbl_progress.setText(
+                f"自由组队中（{rule_txt}）· 已成 {len(formed_gis)} 组（{len(assignments)} 人）{ung_txt}"
+            )
+            if not formed_gis:
+                self._ensure_card_count(1, preserve_flipped=False)
+                self.flip_cards[0].set_back_data(
+                    title="等待学生自由组队",
+                    content=f"规则：{rule_txt}\n学生可在顶部快捷栏「去组队」互相申请",
+                    badge_num="00",
+                )
+                self.flip_cards[0].set_flipped_instant(True)
+                return
+
+            self._ensure_card_count(len(formed_gis), preserve_flipped=not initial_reveal)
+            for idx, gi in enumerate(formed_gis):
+                mems = buckets_map[gi]
+                cap_suffix = f"/{t_max}人" if t_max > 0 else "人"
+                title = f"{gnames[gi]} · {len(mems)}{cap_suffix}"
+                content = " · ".join(mems)
+                card = self.flip_cards[idx]
+                card.card_number = gi + 1
+                card.set_back_data(title=title, content=content, badge_num=f"{gi + 1:02d}")
+                if initial_reveal or not card.is_flipped:
+                    card.set_flipped_instant(True)
+            return
+
+        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+        while len(gnames) < gcount:
+            gnames.append(f"第 {len(gnames) + 1} 组")
 
         self.spn_groups.blockSignals(True)
         self.spn_groups.setValue(gcount)
@@ -2464,7 +2621,6 @@ class GroupingDialog(QDialog):
         self.ed_names.setText(", ".join(gnames[:gcount]))
 
         buckets: list[list[str]] = [[] for _ in range(gcount)]
-        online_by_oid = {oid: disp for oid, _ip, disp in parts}
         for oid, gi in assignments.items():
             if 0 <= int(gi) < gcount:
                 if oid in online_by_oid:
@@ -2492,14 +2648,26 @@ class GroupingDialog(QDialog):
         if not st.get("active"):
             return
         gnames = list(st.get("group_names") or [])
-        gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
         assignments = dict(st.get("assignments") or {})
         meta = dict(st.get("student_meta") or {})
+        mode = str(st.get("mode") or "teacher_auto")
         parts = {oid: disp for oid, _ip, disp in self.get_participants()}
-        lines = [f"【课堂临时分组名单（共 {gcount} 组）】"]
-        for gi in range(gcount):
-            gn = gnames[gi] if gi < len(gnames) else f"第 {gi + 1} 组"
-            mems = [parts.get(oid) or str((meta.get(oid) or {}).get("name") or oid) for oid, idx in assignments.items() if int(idx) == gi]
-            lines.append(f"{gn} ({len(mems)}人)：" + ("、".join(mems) if mems else "无"))
+        if mode == "free_team":
+            used_gis = sorted({int(v) for v in assignments.values()})
+            lines = [f"【课堂自由组队名单（已成 {len(used_gis)} 组）】"]
+            for gi in used_gis:
+                gn = gnames[gi] if gi < len(gnames) else f"第 {gi + 1} 组"
+                mems = [parts.get(oid) or str((meta.get(oid) or {}).get("name") or oid) for oid, idx in assignments.items() if int(idx) == gi]
+                lines.append(f"{gn} ({len(mems)}人)：" + ("、".join(mems) if mems else "无"))
+            ung = [disp for oid, disp in parts.items() if oid not in assignments]
+            if ung:
+                lines.append(f"未组队 ({len(ung)}人)：" + "、".join(ung))
+        else:
+            gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
+            lines = [f"【课堂临时分组名单（共 {gcount} 组）】"]
+            for gi in range(gcount):
+                gn = gnames[gi] if gi < len(gnames) else f"第 {gi + 1} 组"
+                mems = [parts.get(oid) or str((meta.get(oid) or {}).get("name") or oid) for oid, idx in assignments.items() if int(idx) == gi]
+                lines.append(f"{gn} ({len(mems)}人)：" + ("、".join(mems) if mems else "无"))
         QGuiApplication.clipboard().setText("\n".join(lines))
         QMessageBox.information(self, "已复制", "分组名单已复制到剪贴板。")

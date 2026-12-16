@@ -53,8 +53,8 @@ def _write_version_file(path: Path, internal_name: str, orig_filename: str, desc
     content = f"""# UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(7, 10, 0, 0),
-    prodvers=(7, 10, 0, 0),
+    filevers=(7, 11, 0, 0),
+    prodvers=(7, 11, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -69,12 +69,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'ClassCast Classroom Systems'),
         StringStruct('FileDescription', '{description}'),
-        StringStruct('FileVersion', '7.10.0.0'),
+        StringStruct('FileVersion', '7.11.0.0'),
         StringStruct('InternalName', '{internal_name}'),
         StringStruct('LegalCopyright', 'Copyright (C) 2026 ClassCast Classroom Systems'),
         StringStruct('OriginalFilename', '{orig_filename}'),
         StringStruct('ProductName', 'ClassCast Pro 高清多媒体电子教室系统'),
-        StringStruct('ProductVersion', '7.10.0.0')])
+        StringStruct('ProductVersion', '7.11.0.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]
@@ -114,13 +114,13 @@ def main():
     _write_version_file(
         ASSETS / "version_setup_teacher.txt",
         "ClassCastTeacherSetup",
-        "ClassCastPro_教师端安装程序_v7.10.exe",
+        "ClassCastPro_教师端安装程序_v7.11.exe",
         "ClassCast Pro 电子教室教师端安装向导",
     )
     _write_version_file(
         ASSETS / "version_setup_student.txt",
         "ClassCastStudentSetup",
-        "ClassCastPro_学生端安装程序_v7.10.exe",
+        "ClassCastPro_学生端安装程序_v7.11.exe",
         "ClassCast Pro 电子教室学生端安装与静默部署程序",
     )
     print("Generated icons & PE version files in:", ASSETS)

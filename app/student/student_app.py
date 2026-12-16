@@ -29,7 +29,7 @@ if str(APP_DIR) not in sys.path:
 import mss
 import numpy as np
 from PIL import Image, ImageDraw, ImageGrab
-from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, Signal, QObject
 
 # Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSystemTrayIcon,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -1580,11 +1581,17 @@ class HomeworkSubmitDialog(QDialog):
         # One group of (rel_path, full_path) entries per QListWidget row so removing a folder removes ALL its files!
         self.item_groups: list[list[tuple[str, str]]] = []
         self._uploading = False
+        self._cancel_event = threading.Event()
         self.setWindowTitle("提交作业给老师")
-        self.resize(520, 390)
-        # Do NOT keep permanent WindowStaysOnTopHint: on Windows a topmost QDialog traps native
-        # QFileDialog/QMessageBox behind itself, leaving the submit popup completely unclickable!
-        self.setWindowFlags(self.windowFlags() & ~Qt.WindowStaysOnTopHint)
+        self.resize(520, 400)
+        # Explicit standard window chrome with Close & Minimize buttons, NO permanent topmost trap!
+        self.setWindowFlags(
+            Qt.Window
+            | Qt.WindowTitleHint
+            | Qt.WindowSystemMenuHint
+            | Qt.WindowCloseButtonHint
+            | Qt.WindowMinimizeButtonHint
+        )
         self.setAcceptDrops(True)
         self.setStyleSheet(
             "QDialog { background: #0f172a; color: #f8fafc; font-family: 'PingFang SC', 'Microsoft YaHei UI', sans-serif; }"
@@ -1631,6 +1638,18 @@ class HomeworkSubmitDialog(QDialog):
         )
         lay.addWidget(self.prog)
 
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: #334155; color: #e2e8f0; border: 1px solid #475569; font-weight: 600; padding: 10px 20px; border-radius: 6px; font-size: 13px; }"
+            "QPushButton:hover { background: #475569; color: #ffffff; }"
+            "QPushButton:pressed { background: #1e293b; }"
+        )
+        self.btn_close.clicked.connect(self.close)
+        btn_row.addWidget(self.btn_close)
+
         self.btn_send = QPushButton("一键提交给老师")
         self.btn_send.setCursor(Qt.PointingHandCursor)
         self.btn_send.setStyleSheet(
@@ -1640,10 +1659,27 @@ class HomeworkSubmitDialog(QDialog):
             "QPushButton:disabled { background: #334155; color: #94a3b8; }"
         )
         self.btn_send.clicked.connect(self._upload_all)
-        lay.addWidget(self.btn_send)
+        btn_row.addWidget(self.btn_send, 1)
+        lay.addLayout(btn_row)
 
         self.progress_changed.connect(self._on_progress)
         self.upload_finished.connect(self._on_finished)
+
+    def closeEvent(self, event):
+        if self._uploading:
+            ans = QMessageBox.question(
+                self,
+                "取消上传并关闭",
+                "作业正在上传中，确定要取消上传并关闭窗口吗？",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                event.ignore()
+                return
+            self._cancel_event.set()
+            self._uploading = False
+        event.accept()
 
     def dragEnterEvent(self, event):
         if not self._uploading and event.mimeData().hasUrls():
@@ -1747,6 +1783,8 @@ class HomeworkSubmitDialog(QDialog):
 
     def _on_finished(self, ok_cnt: int, errs: list):
         self._uploading = False
+        if self._cancel_event.is_set() or not self.isVisible():
+            return
         self.btn_add.setEnabled(True)
         self.btn_add_dir.setEnabled(True)
         self.btn_rm.setEnabled(True)
@@ -1763,6 +1801,7 @@ class HomeworkSubmitDialog(QDialog):
         if not self.files:
             QMessageBox.information(self, "提示", "请先选择文件或文件夹。")
             return
+        self._cancel_event.clear()
         self._uploading = True
         self.btn_add.setEnabled(False)
         self.btn_add_dir.setEnabled(False)
@@ -1783,6 +1822,8 @@ class HomeworkSubmitDialog(QDialog):
         base_path = parsed.path or "/api/upload"
 
         for idx, (rel_path, f) in enumerate(files, 1):
+            if self._cancel_event.is_set():
+                break
             p = Path(f)
             if not p.exists():
                 errs.append(f"{rel_path}: 文件不存在")
@@ -1797,7 +1838,7 @@ class HomeworkSubmitDialog(QDialog):
                 conn.putheader("Content-Type", "application/octet-stream")
                 conn.endheaders()
                 with open(p, "rb") as fp:
-                    while True:
+                    while not self._cancel_event.is_set():
                         chunk = fp.read(1048576)
                         if not chunk:
                             break
@@ -1807,6 +1848,8 @@ class HomeworkSubmitDialog(QDialog):
                         spd = (sent_total / (1024 * 1024)) / elapsed
                         pct = min(99, int(sent_total * 100 / max(1, total_bytes)))
                         self.progress_changed.emit(pct, f"正在上传 ({idx}/{len(files)}) {p.name} - {pct}% ({spd:.1f} MB/s)")
+                if self._cancel_event.is_set():
+                    break
                 resp = conn.getresponse()
                 resp.read()
                 if resp.status == 200:
@@ -2656,6 +2699,672 @@ class StudentGroupDrawDialog(QDialog):
             self.on_assigned(info)
 
 
+class TeamInvitePopup(QWidget):
+    """Translucent Apple-style floating team-up invitation toast on Student desktop (zero black corners)."""
+
+    responded = Signal(str, bool)  # invite_id, accept
+    open_hub_requested = Signal()
+    dismissed = Signal(str)  # invite_id
+
+    SHADOW_PAD = 12
+
+    def __init__(self, invite_id: str, from_name: str, from_group_name: str = "", parent=None):
+        super().__init__(parent)
+        self.invite_id = invite_id
+        self.from_name = from_name
+        self.from_group_name = from_group_name
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAutoFillBackground(False)
+        self.setFixedWidth(346 + self.SHADOW_PAD * 2)
+
+        self.setStyleSheet(
+            "QLabel { background: transparent; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #E4E4E7; }"
+            "QPushButton#AcceptBtn { background: #18181B; color: #FFFFFF; border: none; }"
+            "QPushButton#AcceptBtn:hover { background: #27272A; }"
+            "QPushButton#CloseBtn { background: transparent; color: #71717A; border: none; font-size: 13px; padding: 0px; }"
+            "QPushButton#CloseBtn:hover { background: #F4F4F5; color: #18181B; }"
+        )
+
+        pad = self.SHADOW_PAD
+        root = QVBoxLayout(self)
+        root.setContentsMargins(pad + 14, pad + 12, pad + 14, pad + 12)
+        root.setSpacing(8)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        dot = QFrame()
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet("background: #18181B; border-radius: 4px; border: none;")
+        hdr.addWidget(dot)
+        lbl_t = QLabel("收到组队申请")
+        lbl_t.setStyleSheet("font-size: 12px; font-weight: 700; color: #71717A;")
+        hdr.addWidget(lbl_t, 1)
+        btn_x = QPushButton("x")
+        btn_x.setObjectName("CloseBtn")
+        btn_x.setFixedSize(20, 20)
+        btn_x.clicked.connect(self._on_dismiss)
+        hdr.addWidget(btn_x)
+        root.addLayout(hdr)
+
+        body_txt = (
+            f"{from_name} 邀请你加入【{from_group_name}】"
+            if from_group_name
+            else f"{from_name} 申请与你自由组队"
+        )
+        lbl_body = QLabel(body_txt)
+        lbl_body.setWordWrap(True)
+        lbl_body.setStyleSheet("font-size: 14px; font-weight: 600; color: #18181B;")
+        lbl_body.setCursor(Qt.PointingHandCursor)
+        lbl_body.mousePressEvent = lambda ev: self.open_hub_requested.emit() if ev.button() == Qt.LeftButton else None
+        root.addWidget(lbl_body)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_accept = QPushButton("同意组队")
+        self.btn_accept.setObjectName("AcceptBtn")
+        self.btn_accept.setCursor(Qt.PointingHandCursor)
+        self.btn_accept.clicked.connect(lambda: self._emit_response(True))
+        btn_row.addWidget(self.btn_accept, 1)
+
+        self.btn_decline = QPushButton("婉拒")
+        self.btn_decline.setCursor(Qt.PointingHandCursor)
+        self.btn_decline.clicked.connect(lambda: self._emit_response(False))
+        btn_row.addWidget(self.btn_decline)
+        root.addLayout(btn_row)
+        self.adjustSize()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2.0), max(20.0, self.height() - pad * 2.0))
+        r = 14.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 10))
+        p.drawRoundedRect(rect.adjusted(-3.0, 1.5, 3.0, 6.0), r + 3.0, r + 3.0)
+        p.setBrush(QColor(15, 23, 42, 18))
+        p.drawRoundedRect(rect.adjusted(-1.0, 0.5, 1.0, 3.0), r + 1.0, r + 1.0)
+        p.setBrush(QColor(255, 255, 255, 252))
+        p.setPen(QPen(QColor(228, 228, 231, 240), 1.0))
+        p.drawRoundedRect(rect, r, r)
+
+    def _emit_response(self, accept: bool):
+        self.btn_accept.setEnabled(False)
+        self.btn_decline.setEnabled(False)
+        self.responded.emit(self.invite_id, accept)
+        self._on_dismiss()
+
+    def _on_dismiss(self):
+        self.hide()
+        self.dismissed.emit(self.invite_id)
+
+
+class StudentGroupHubDialog(QDialog):
+    """Apple minimalist unified Student Group Hub:
+    - Tab 1: Teammate Chat (real-time chat with teammates in my group)
+    - Tab 2: Class Grouping Overview & Free Teaming (view all groups, invite classmates, accept/decline invites, leave team)
+    """
+
+    state_loaded = Signal(dict)
+    action_finished = Signal(dict)
+    chat_sent = Signal(dict)
+
+    def __init__(
+        self,
+        get_teacher_http,
+        student_name: str,
+        student_ip: str,
+        student_mac: str,
+        on_group_synced=None,
+        initial_tab: int = 0,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.get_teacher_http = get_teacher_http
+        self.student_name = student_name
+        self.student_ip = student_ip
+        self.student_mac = student_mac
+        self.on_group_synced = on_group_synced
+        self._state: dict = {}
+        self._seen_chat_ids: set[str] = set()
+        self._busy_action = False
+
+        self.setWindowTitle("我的小组与队友互动")
+        self.resize(620, 560)
+        self.setWindowFlags(
+            Qt.Window
+            | Qt.WindowTitleHint
+            | Qt.WindowSystemMenuHint
+            | Qt.WindowCloseButtonHint
+            | Qt.WindowMinimizeButtonHint
+        )
+        self.setStyleSheet(
+            "QDialog { background: #FAFAFA; color: #18181B; font-family: 'Microsoft YaHei UI'; }"
+            "QFrame#HeaderCard, QFrame#SectionCard { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px; }"
+            "QLabel { color: #18181B; background: transparent; }"
+            "QTabWidget::pane { border: none; background: transparent; }"
+            "QTabBar::tab { background: #F4F4F5; color: #71717A; border: 1px solid #E4E4E7; border-radius: 9px; "
+            "  padding: 7px 18px; margin-right: 6px; font-size: 12px; font-weight: 600; }"
+            "QTabBar::tab:selected { background: #18181B; color: #FFFFFF; border-color: #18181B; }"
+            "QLineEdit { background: #FFFFFF; color: #18181B; border: 1px solid #D4D4D8; border-radius: 10px; padding: 8px 12px; font-size: 13px; }"
+            "QLineEdit:focus { border: 1.5px solid #18181B; }"
+            "QPushButton { background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 13px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #E4E4E7; }"
+            "QPushButton:disabled { color: #A1A1AA; background: #F4F4F5; }"
+            "QPushButton#PrimaryBtn { background: #18181B; color: #FFFFFF; border: none; }"
+            "QPushButton#PrimaryBtn:hover { background: #27272A; }"
+            "QPushButton#DangerBtn { background: #FFFFFF; color: #DC2626; border: 1px solid #FECACA; }"
+            "QPushButton#DangerBtn:hover { background: #FEF2F2; }"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # Minimalist header strip
+        hdr = QFrame()
+        hdr.setObjectName("HeaderCard")
+        hlay = QHBoxLayout(hdr)
+        hlay.setContentsMargins(14, 10, 14, 10)
+        hlay.setSpacing(10)
+
+        self.lbl_my_group = QLabel("正在同步分组状态...")
+        self.lbl_my_group.setStyleSheet("font-size: 15px; font-weight: 700; color: #18181B;")
+        hlay.addWidget(self.lbl_my_group)
+
+        self.lbl_rule = QLabel("")
+        self.lbl_rule.setStyleSheet("font-size: 12px; color: #71717A;")
+        hlay.addWidget(self.lbl_rule, 1)
+
+        self.btn_refresh = QPushButton("刷新")
+        self.btn_refresh.setCursor(Qt.PointingHandCursor)
+        self.btn_refresh.clicked.connect(self.refresh_async)
+        hlay.addWidget(self.btn_refresh)
+        root.addWidget(hdr)
+
+        self.tabs = QTabWidget()
+        # ---- Tab 0: Teammate Chat ----
+        tab_chat = QWidget()
+        tcl = QVBoxLayout(tab_chat)
+        tcl.setContentsMargins(0, 8, 0, 0)
+        tcl.setSpacing(8)
+
+        self.lbl_teammates = QLabel("我的队友：暂未加入小组")
+        self.lbl_teammates.setWordWrap(True)
+        self.lbl_teammates.setStyleSheet(
+            "background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 10px; padding: 8px 12px; font-size: 12px; color: #52525B;"
+        )
+        tcl.addWidget(self.lbl_teammates)
+
+        self.chat_scroll = QScrollArea()
+        self.chat_scroll.setWidgetResizable(True)
+        self.chat_scroll.setStyleSheet("QScrollArea { background: #FFFFFF; border: 1px solid #E4E4E7; border-radius: 12px; }")
+        self.chat_host = QWidget()
+        self.chat_host.setStyleSheet("background: #FFFFFF;")
+        self.chat_lay = QVBoxLayout(self.chat_host)
+        self.chat_lay.setContentsMargins(12, 12, 12, 12)
+        self.chat_lay.setSpacing(8)
+        self.chat_lay.addStretch()
+        self.chat_scroll.setWidget(self.chat_host)
+        tcl.addWidget(self.chat_scroll, 1)
+
+        inp_row = QHBoxLayout()
+        inp_row.setSpacing(8)
+        self.ed_chat = QLineEdit()
+        self.ed_chat.setPlaceholderText("给队友发消息 (Enter 发送)...")
+        self.ed_chat.returnPressed.connect(self._send_chat)
+        inp_row.addWidget(self.ed_chat, 1)
+
+        self.btn_send_chat = QPushButton("发送")
+        self.btn_send_chat.setObjectName("PrimaryBtn")
+        self.btn_send_chat.setCursor(Qt.PointingHandCursor)
+        self.btn_send_chat.clicked.connect(self._send_chat)
+        inp_row.addWidget(self.btn_send_chat)
+        tcl.addLayout(inp_row)
+
+        self.tabs.addTab(tab_chat, "队友聊天")
+
+        # ---- Tab 1: Class Grouping & Free Teaming ----
+        tab_grp = QWidget()
+        tgl = QVBoxLayout(tab_grp)
+        tgl.setContentsMargins(0, 8, 0, 0)
+        tgl.setSpacing(8)
+
+        self.lbl_action_msg = QLabel("")
+        self.lbl_action_msg.setVisible(False)
+        self.lbl_action_msg.setStyleSheet(
+            "background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 10px; font-size: 12px;"
+        )
+        tgl.addWidget(self.lbl_action_msg)
+
+        self.grp_scroll = QScrollArea()
+        self.grp_scroll.setWidgetResizable(True)
+        self.grp_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self.grp_host = QWidget()
+        self.grp_host.setStyleSheet("background: transparent;")
+        self.grp_lay = QVBoxLayout(self.grp_host)
+        self.grp_lay.setContentsMargins(0, 0, 4, 0)
+        self.grp_lay.setSpacing(10)
+        self.grp_lay.addStretch()
+        self.grp_scroll.setWidget(self.grp_host)
+        tgl.addWidget(self.grp_scroll, 1)
+
+        self.tabs.addTab(tab_grp, "全班分组与自由组队")
+        self.tabs.setCurrentIndex(max(0, min(1, int(initial_tab))))
+        root.addWidget(self.tabs, 1)
+
+        self.state_loaded.connect(self._apply_state)
+        self.action_finished.connect(self._on_action_finished)
+        self.chat_sent.connect(self._on_chat_sent)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(4000)
+        self._poll_timer.timeout.connect(self.refresh_async)
+        self._poll_timer.start()
+        self.refresh_async()
+
+    def closeEvent(self, event):
+        self._poll_timer.stop()
+        super().closeEvent(event)
+
+    def refresh_async(self):
+        base = self.get_teacher_http()
+        qs = urllib.parse.urlencode({"ip": self.student_ip, "mac": self.student_mac, "name": self.student_name})
+        url = f"{base}/api/group_state?{qs}"
+
+        def _worker():
+            try:
+                req = urllib.request.Request(url, method="GET")
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    self.state_loaded.emit(data)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _post_team_action(self, payload: dict):
+        if self._busy_action:
+            return
+        self._busy_action = True
+        base = self.get_teacher_http()
+        url = f"{base}/api/group_team_action"
+        body = {
+            "ip": self.student_ip,
+            "mac": self.student_mac,
+            "name": self.student_name,
+            **payload,
+        }
+
+        def _worker():
+            try:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                self.action_finished.emit(res if isinstance(res, dict) else {"ok": False, "error": "响应异常"})
+            except Exception as e:
+                self.action_finished.emit({"ok": False, "error": f"网络异常：{e}"})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_action_finished(self, res: dict):
+        self._busy_action = False
+        if res.get("ok"):
+            msg = str(res.get("message") or "").strip()
+            if msg:
+                self.lbl_action_msg.setText(msg)
+                self.lbl_action_msg.setStyleSheet(
+                    "background: #F4F4F5; color: #18181B; border: 1px solid #E4E4E7; border-radius: 8px; padding: 6px 10px; font-size: 12px;"
+                )
+                self.lbl_action_msg.setVisible(True)
+            if isinstance(res.get("state"), dict):
+                self._apply_state(res["state"])
+            else:
+                self.refresh_async()
+        else:
+            err = str(res.get("error") or "操作失败")
+            self.lbl_action_msg.setText(err)
+            self.lbl_action_msg.setStyleSheet(
+                "background: #FEF2F2; color: #DC2626; border: 1px solid #FECACA; border-radius: 8px; padding: 6px 10px; font-size: 12px;"
+            )
+            self.lbl_action_msg.setVisible(True)
+
+    def _send_chat(self):
+        txt = self.ed_chat.text().strip()
+        if not txt:
+            return
+        if int(self._state.get("my_group_index", -1)) < 0:
+            QMessageBox.information(self, "尚未加入小组", "请先在「全班分组与自由组队」页加入小组后再和队友聊天。")
+            self.tabs.setCurrentIndex(1)
+            return
+        self.ed_chat.clear()
+        base = self.get_teacher_http()
+        url = f"{base}/api/group_chat"
+        msg_id = f"gc_{int(time.time() * 1000)}_{os.getpid()}"
+        payload = {
+            "ip": self.student_ip,
+            "mac": self.student_mac,
+            "name": self.student_name,
+            "text": txt,
+            "ts": time.time(),
+            "msg_id": msg_id,
+        }
+
+        def _worker():
+            try:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                self.chat_sent.emit(res if isinstance(res, dict) else {"ok": False})
+            except Exception as e:
+                self.chat_sent.emit({"ok": False, "error": str(e)})
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_chat_sent(self, res: dict):
+        if res.get("ok") and isinstance(res.get("message"), dict):
+            self.append_chat_message(res["message"])
+        elif not res.get("ok") and res.get("error"):
+            QMessageBox.warning(self, "发送失败", str(res.get("error")))
+
+    def append_chat_message(self, entry: dict):
+        mid = str(entry.get("msg_id") or "")
+        if mid and mid in self._seen_chat_ids:
+            return
+        if mid:
+            self._seen_chat_ids.add(mid)
+        my_oid = str(self._state.get("my_oid") or "")
+        sender_oid = str(entry.get("sender_oid") or entry.get("sender") or "")
+        sender_name = str(entry.get("sender_name") or sender_oid or "队友")
+        is_me = bool(my_oid and sender_oid == my_oid) or (not my_oid and sender_name == self.student_name)
+        ts_val = float(entry.get("ts") or time.time())
+        t_str = datetime.fromtimestamp(ts_val).strftime("%H:%M")
+
+        row_w = QWidget()
+        row_w.setStyleSheet("background: transparent;")
+        rlay = QHBoxLayout(row_w)
+        rlay.setContentsMargins(0, 0, 0, 0)
+
+        bubble = QFrame()
+        blay = QVBoxLayout(bubble)
+        blay.setContentsMargins(11, 7, 11, 7)
+        blay.setSpacing(3)
+
+        meta_lbl = QLabel(f"{'我' if is_me else sender_name} · {t_str}")
+        meta_lbl.setStyleSheet(
+            "font-size: 10px; color: rgba(255,255,255,0.68);" if is_me else "font-size: 10px; color: #71717A;"
+        )
+        blay.addWidget(meta_lbl)
+
+        txt_lbl = QLabel(str(entry.get("text") or ""))
+        txt_lbl.setWordWrap(True)
+        txt_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        txt_lbl.setStyleSheet("font-size: 13px; color: #FFFFFF;" if is_me else "font-size: 13px; color: #18181B;")
+        blay.addWidget(txt_lbl)
+
+        if is_me:
+            bubble.setStyleSheet("QFrame { background: #18181B; border: none; border-radius: 12px; }")
+            rlay.addStretch()
+            rlay.addWidget(bubble)
+        else:
+            bubble.setStyleSheet("QFrame { background: #F4F4F5; border: 1px solid #E4E4E7; border-radius: 12px; }")
+            rlay.addWidget(bubble)
+            rlay.addStretch()
+        bubble.setMaximumWidth(400)
+
+        idx = max(0, self.chat_lay.count() - 1)
+        self.chat_lay.insertWidget(idx, row_w)
+        QTimer.singleShot(25, lambda: self.chat_scroll.verticalScrollBar().setValue(self.chat_scroll.verticalScrollBar().maximum()))
+
+    def _clear_chat_ui(self):
+        self._seen_chat_ids.clear()
+        while self.chat_lay.count() > 1:
+            item = self.chat_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+    def _apply_state(self, data: dict):
+        self._state = dict(data or {})
+        active = bool(data.get("active"))
+        if not active:
+            self.lbl_my_group.setText("当前未开启分组")
+            self.lbl_rule.setText("等待老师发起分组或自由组队")
+            self.lbl_teammates.setText("当前未开启临时分组")
+            self.ed_chat.setEnabled(False)
+            self.btn_send_chat.setEnabled(False)
+            self._rebuild_groups_view(data)
+            return
+
+        mode = str(data.get("mode") or "teacher_auto")
+        t_mode = str(data.get("team_size_mode") or "fixed")
+        t_min = int(data.get("team_min_size", 2))
+        t_max = int(data.get("team_max_size", 0))
+        my_gi = int(data.get("my_group_index", -1))
+        my_gn = str(data.get("my_group_name") or "")
+        my_mems = list(data.get("my_members") or [])
+
+        if mode == "free_team":
+            rule_txt = (
+                f"自由组队 · 固定每组 {t_max} 人"
+                if t_mode == "fixed"
+                else (f"自由组队 · 每组 {t_min}~{t_max} 人" if t_max > 0 else f"自由组队 · 至少 {t_min} 人（不限上限）")
+            )
+        elif mode == "student_draw":
+            rule_txt = "翻牌抽组"
+        else:
+            rule_txt = "课堂随机分组"
+        self.lbl_rule.setText(rule_txt)
+
+        if my_gi >= 0 and my_gn:
+            cap_str = f"/{t_max}人" if (mode == "free_team" and t_max > 0) else "人"
+            self.lbl_my_group.setText(f"{my_gn}（{len(my_mems)}{cap_str}）")
+            self.lbl_teammates.setText(f"我的队友（{len(my_mems)}人）：" + (" · ".join(my_mems) if my_mems else "暂无"))
+            self.ed_chat.setEnabled(True)
+            self.btn_send_chat.setEnabled(True)
+            if callable(self.on_group_synced):
+                self.on_group_synced({
+                    "session_id": str(data.get("session_id") or ""),
+                    "group_index": my_gi,
+                    "group_name": my_gn,
+                    "group_color": "#18181B",
+                    "members": my_mems,
+                    "mode": mode,
+                })
+        else:
+            self.lbl_my_group.setText("尚未入组")
+            self.lbl_teammates.setText("你还没有加入小组，请切换到「全班分组与自由组队」向同学发起或同意组队申请。")
+            self.ed_chat.setEnabled(False)
+            self.btn_send_chat.setEnabled(False)
+            if callable(self.on_group_synced) and mode == "free_team":
+                self.on_group_synced({
+                    "session_id": str(data.get("session_id") or ""),
+                    "group_index": -1,
+                    "group_name": "",
+                    "group_color": "#18181B",
+                    "members": [],
+                    "mode": "free_team",
+                })
+
+        # Sync chat history incrementally
+        msgs = list(data.get("chat_messages") or [])
+        if my_gi < 0:
+            self._clear_chat_ui()
+        else:
+            for m in msgs:
+                self.append_chat_message(m)
+
+        inc_cnt = len(data.get("incoming_invites") or [])
+        self.tabs.setTabText(1, f"全班分组与自由组队 ({inc_cnt}条申请)" if inc_cnt > 0 else "全班分组与自由组队")
+        self._rebuild_groups_view(data)
+
+    def _rebuild_groups_view(self, data: dict):
+        while self.grp_lay.count() > 1:
+            item = self.grp_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+
+        if not data.get("active"):
+            empty = QLabel("老师当前尚未开启课堂分组。")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet("color: #71717A; padding: 36px; font-size: 13px;")
+            self.grp_lay.insertWidget(0, empty)
+            return
+
+        mode = str(data.get("mode") or "teacher_auto")
+        t_max = int(data.get("team_max_size", 0))
+        my_oid = str(data.get("my_oid") or "")
+        my_gi = int(data.get("my_group_index", -1))
+        groups = list(data.get("groups") or [])
+        ungrouped = list(data.get("ungrouped") or [])
+        inc_invs = list(data.get("incoming_invites") or [])
+        out_to_oids = {str(x.get("to_oid") or "") for x in (data.get("outgoing_invites") or [])}
+
+        my_group_size = 0
+        for g in groups:
+            if int(g.get("index", -1)) == my_gi:
+                my_group_size = len(g.get("members") or [])
+                break
+        my_group_full = (my_gi >= 0 and t_max > 0 and my_group_size >= t_max)
+
+        pos = 0
+        # 1. Incoming Free-Team Invites
+        if mode == "free_team" and inc_invs:
+            card = QFrame()
+            card.setObjectName("SectionCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(14, 12, 14, 12)
+            cl.setSpacing(8)
+            hdr = QLabel(f"收到的组队申请（{len(inc_invs)}）")
+            hdr.setStyleSheet("font-size: 13px; font-weight: 700; color: #18181B;")
+            cl.addWidget(hdr)
+            for inv in inc_invs:
+                row = QHBoxLayout()
+                row.setSpacing(8)
+                fn = str(inv.get("from_name") or "同学")
+                fgn = str(inv.get("from_group_name") or "")
+                txt = f"{fn} 邀请你加入【{fgn}】" if fgn else f"{fn} 申请与你组队"
+                row.addWidget(QLabel(txt), 1)
+                iid = str(inv.get("invite_id") or "")
+                b_ok = QPushButton("同意")
+                b_ok.setObjectName("PrimaryBtn")
+                b_ok.setCursor(Qt.PointingHandCursor)
+                b_ok.clicked.connect(lambda _=False, x=iid: self._post_team_action({"action": "respond", "invite_id": x, "accept": True}))
+                row.addWidget(b_ok)
+                b_no = QPushButton("拒绝")
+                b_no.setCursor(Qt.PointingHandCursor)
+                b_no.clicked.connect(lambda _=False, x=iid: self._post_team_action({"action": "respond", "invite_id": x, "accept": False}))
+                row.addWidget(b_no)
+                cl.addLayout(row)
+            self.grp_lay.insertWidget(pos, card)
+            pos += 1
+
+        # 2. All Formed Groups in Class
+        g_card = QFrame()
+        g_card.setObjectName("SectionCard")
+        gl = QVBoxLayout(g_card)
+        gl.setContentsMargins(14, 12, 14, 12)
+        gl.setSpacing(8)
+        gl.addWidget(QLabel(f"<b>全班当前分组情况（{len(groups)} 组）</b>"))
+        if not groups:
+            lbl_e = QLabel("目前还没有成立的小组，可以在下方邀请未分组同学组队。" if mode == "free_team" else "等待分配中...")
+            lbl_e.setStyleSheet("color: #71717A; font-size: 12px;")
+            gl.addWidget(lbl_e)
+        else:
+            for g in groups:
+                gi = int(g.get("index", 0))
+                gn = str(g.get("name") or f"第 {gi + 1} 组")
+                mems = list(g.get("members") or [])
+                is_mine = (gi == my_gi)
+                cap_s = f"/{t_max}人" if (mode == "free_team" and t_max > 0) else "人"
+                item_box = QFrame()
+                item_box.setStyleSheet(
+                    "QFrame { background: #F4F4F5; border: 1.5px solid #18181B; border-radius: 10px; }"
+                    if is_mine
+                    else "QFrame { background: #FAFAFA; border: 1px solid #E4E4E7; border-radius: 10px; }"
+                )
+                il = QHBoxLayout(item_box)
+                il.setContentsMargins(12, 8, 12, 8)
+                il.setSpacing(8)
+
+                left_v = QVBoxLayout()
+                left_v.setSpacing(2)
+                tag = " · 我的小组" if is_mine else ""
+                l1 = QLabel(f"{gn}（{len(mems)}{cap_s}{tag}）")
+                l1.setStyleSheet("font-size: 13px; font-weight: 700; color: #18181B;")
+                left_v.addWidget(l1)
+                mem_names = [f"{m['name']}{'' if m.get('online', True) else '(离线)'}" for m in mems]
+                l2 = QLabel(" · ".join(mem_names) if mem_names else "暂无成员")
+                l2.setWordWrap(True)
+                l2.setStyleSheet("font-size: 12px; color: #52525B;")
+                left_v.addWidget(l2)
+                il.addLayout(left_v, 1)
+
+                if mode == "free_team":
+                    if is_mine:
+                        b_lv = QPushButton("退出本组")
+                        b_lv.setObjectName("DangerBtn")
+                        b_lv.setCursor(Qt.PointingHandCursor)
+                        b_lv.clicked.connect(lambda _=False: self._post_team_action({"action": "leave"}))
+                        il.addWidget(b_lv)
+                    elif my_gi < 0 and (t_max <= 0 or len(mems) < t_max):
+                        # Invite first online member of that team to join their team
+                        target_m = next((m for m in mems if m.get("online", True) and m.get("oid") != my_oid), None)
+                        if target_m is not None:
+                            toid = str(target_m["oid"])
+                            already = toid in out_to_oids
+                            b_join = QPushButton("已发申请" if already else "申请加入")
+                            b_join.setEnabled(not already)
+                            b_join.setCursor(Qt.PointingHandCursor)
+                            b_join.clicked.connect(lambda _=False, x=toid: self._post_team_action({"action": "invite", "target_oid": x}))
+                            il.addWidget(b_join)
+                gl.addWidget(item_box)
+        self.grp_lay.insertWidget(pos, g_card)
+        pos += 1
+
+        # 3. Ungrouped Classmates (with Free Team Invite buttons)
+        u_card = QFrame()
+        u_card.setObjectName("SectionCard")
+        ul = QVBoxLayout(u_card)
+        ul.setContentsMargins(14, 12, 14, 12)
+        ul.setSpacing(6)
+        ul.addWidget(QLabel(f"<b>未分组在线同学（{len(ungrouped)} 人）</b>"))
+        if not ungrouped:
+            lu = QLabel("全班在线同学均已完成分组。")
+            lu.setStyleSheet("color: #71717A; font-size: 12px;")
+            ul.addWidget(lu)
+        else:
+            for u in ungrouped:
+                uoid = str(u.get("oid") or "")
+                uname = str(u.get("name") or uoid)
+                row = QHBoxLayout()
+                row.setSpacing(8)
+                suffix = "（我）" if uoid == my_oid else ""
+                row.addWidget(QLabel(f"{uname}{suffix}"), 1)
+                if mode == "free_team" and uoid != my_oid:
+                    if my_group_full:
+                        b_inv = QPushButton("本组已满")
+                        b_inv.setEnabled(False)
+                    elif uoid in out_to_oids:
+                        b_inv = QPushButton("已发申请")
+                        b_inv.setEnabled(False)
+                    else:
+                        b_inv = QPushButton("申请组队")
+                        b_inv.setObjectName("PrimaryBtn")
+                        b_inv.setCursor(Qt.PointingHandCursor)
+                        b_inv.clicked.connect(lambda _=False, x=uoid: self._post_team_action({"action": "invite", "target_oid": x}))
+                    row.addWidget(b_inv)
+                ul.addLayout(row)
+        self.grp_lay.insertWidget(pos, u_card)
+
+
 def _make_dock_vector_icon(kind: str, color_hex: str = "#1D1D1F", size: int = 16, badge_dot: bool = False) -> QIcon:
     """Render crisp 2x HiDPI Apple-style minimalist monochrome line icons via QPainter."""
     dpr = 2
@@ -2718,6 +3427,22 @@ def _make_dock_vector_icon(kind: str, color_hex: str = "#1D1D1F", size: int = 16
         p.drawLine(QPointF(s * 0.50, s * 0.72), QPointF(s * 0.50, s * 0.44))
         p.drawLine(QPointF(s * 0.38, s * 0.55), QPointF(s * 0.50, s * 0.43))
         p.drawLine(QPointF(s * 0.62, s * 0.55), QPointF(s * 0.50, s * 0.43))
+    elif kind == "group":
+        # Minimal two-person team icon
+        p.drawEllipse(QRectF(s * 0.22, s * 0.18, s * 0.26, s * 0.26))
+        arc1 = QPainterPath()
+        arc1.moveTo(s * 0.12, s * 0.80)
+        arc1.quadTo(s * 0.35, s * 0.50, s * 0.58, s * 0.80)
+        p.drawPath(arc1)
+        p.drawEllipse(QRectF(s * 0.56, s * 0.22, s * 0.22, s * 0.22))
+        arc2 = QPainterPath()
+        arc2.moveTo(s * 0.58, s * 0.56)
+        arc2.quadTo(s * 0.74, s * 0.56, s * 0.88, s * 0.78)
+        p.drawPath(arc2)
+        if badge_dot:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#FF3B30"))
+            p.drawEllipse(QRectF(s * 0.68, s * 0.06, s * 0.28, s * 0.28))
     elif kind == "dock":
         # Minimal rounded window with top header bar
         p.drawRoundedRect(QRectF(s * 0.16, s * 0.18, s * 0.68, s * 0.64), 3.0, 3.0)
@@ -2949,10 +3674,17 @@ class StudentEdgeDockBar(QWidget):
         self._edge_hidden: bool = False
         self._hand_raised: bool = False
         self._unread_count: int = 0
+        self._group_unread_count: int = 0
         self._group_name: str = ""
         self._group_color: str = "#1D1D1F"
+        self._free_team_active: bool = False
         self._saved_x: int = int(saved_x)
         self._saved_y: int = int(saved_y)
+        # Immutable anchor center along the docked border (ONLY updated on init or user drag -> ZERO tuck/reveal drift!)
+        self._anchor_cx: int = -1
+        self._anchor_cy: int = -1
+        self._target_w: int = 0
+        self._target_h: int = 0
 
         # Drag & hover animation state
         self._dragging: bool = False
@@ -3020,7 +3752,7 @@ class StudentEdgeDockBar(QWidget):
             p.drawRoundedRect(rect, r, r)
             # Subtle inner grip line
             p.setPen(Qt.NoPen)
-            if self._unread_count > 0:
+            if (self._unread_count + self._group_unread_count) > 0:
                 p.setBrush(QColor("#FF3B30"))
             elif self._hand_raised:
                 p.setBrush(QColor("#1D1D1F"))
@@ -3068,9 +3800,12 @@ class StudentEdgeDockBar(QWidget):
 
     def _rebuild_contents(self):
         if self._container is not None:
-            self._root_lay.removeWidget(self._container)
-            self._container.deleteLater()
+            old = self._container
             self._container = None
+            self._root_lay.removeWidget(old)
+            old.hide()
+            old.setParent(None)
+            old.deleteLater()
 
         w = QWidget(self)
         w.setStyleSheet("background: transparent;")
@@ -3090,7 +3825,16 @@ class StudentEdgeDockBar(QWidget):
             self.btn_fold = None
             self._container = w
             self._root_lay.addWidget(w)
-            self.adjustSize()
+            w.show()
+            self._root_lay.invalidate()
+            self._root_lay.activate()
+            sz = self._root_lay.sizeHint()
+            if sz.isValid():
+                self._target_w, self._target_h = sz.width(), sz.height()
+                self.setFixedSize(sz)
+            else:
+                self.adjustSize()
+                self._target_w, self._target_h = self.width(), self.height()
             self.update()
             return
 
@@ -3100,10 +3844,10 @@ class StudentEdgeDockBar(QWidget):
         lay.setSpacing(3)
 
         if self.collapsed:
-            lbl = self._group_name or ("已举手" if self._hand_raised else ("展开" if is_horiz else "展\n开"))
+            lbl = self._group_name or ("去组队" if self._free_team_active else ("已举手" if self._hand_raised else ("展开" if is_horiz else "展\n开")))
             btn_exp = _DragFriendlyButton(lbl, w, dock_owner=self)
             btn_exp.setStyleSheet(self._btn_qss(active=self._hand_raised))
-            if self._unread_count > 0:
+            if (self._unread_count + self._group_unread_count) > 0:
                 btn_exp.setIcon(_make_dock_vector_icon("chat", "#FFFFFF" if self._hand_raised else "#1D1D1F", 15, badge_dot=True))
                 btn_exp.setIconSize(QSize(15, 15))
             btn_exp.setToolTip("展开学生悬浮快捷栏（可自由拖动）")
@@ -3121,16 +3865,24 @@ class StudentEdgeDockBar(QWidget):
             grip.setToolTip("按住自由拖动位置，拖到屏幕边缘自动吸附收起")
             lay.addWidget(grip, 0, Qt.AlignCenter)
 
-            # Optional monochrome group badge (only when temporary grouping active)
-            if self._group_name:
-                self.btn_group = _DragFriendlyButton(self._group_name, w, dock_owner=self)
+            # Group & Teammate Chat / Free Teaming pill (shown whenever grouped OR free teaming is active)
+            if self._group_name or self._free_team_active:
+                base_lbl = self._group_name if self._group_name else "去组队"
+                grp_txt = f"{base_lbl}({self._group_unread_count})" if self._group_unread_count > 0 else base_lbl
+                self.btn_group = _DragFriendlyButton(grp_txt, w, dock_owner=self)
+                self.btn_group.setIcon(
+                    _make_dock_vector_icon("group", "#1D1D1F", 15, badge_dot=(self._group_unread_count > 0))
+                )
+                self.btn_group.setIconSize(QSize(15, 15))
                 self.btn_group.setStyleSheet(
                     "QPushButton { background: rgba(0, 0, 0, 0.055); color: #1D1D1F; border: none; "
-                    "border-radius: 13px; padding: 5px 10px; font-family: 'Microsoft YaHei UI'; "
+                    "border-radius: 14px; padding: 6px 11px; font-family: 'Microsoft YaHei UI'; "
                     "font-size: 12px; font-weight: 600; }"
                     "QPushButton:hover { background: rgba(0, 0, 0, 0.095); }"
                 )
-                self.btn_group.setToolTip(f"当前临时分组：{self._group_name}（点击查看队友）")
+                self.btn_group.setToolTip(
+                    f"小组与队友互动（{base_lbl} · 点击查看全班分组、自由组队或与队友聊天）"
+                )
                 self.btn_group.clicked.connect(self.group_clicked.emit)
                 lay.addWidget(self.btn_group)
             else:
@@ -3196,7 +3948,18 @@ class StudentEdgeDockBar(QWidget):
 
         self._container = w
         self._root_lay.addWidget(w)
-        self.adjustSize()
+        w.show()
+        if w.layout() is not None:
+            w.layout().activate()
+        self._root_lay.invalidate()
+        self._root_lay.activate()
+        sz = self._root_lay.sizeHint()
+        if sz.isValid():
+            self._target_w, self._target_h = sz.width(), sz.height()
+            self.setFixedSize(sz)
+        else:
+            self.adjustSize()
+            self._target_w, self._target_h = self.width(), self.height()
         self.update()
 
     def _on_fold_clicked(self):
@@ -3266,7 +4029,8 @@ class StudentEdgeDockBar(QWidget):
             self._rebuild_contents()
 
         # Align smoothly to snapped border while preserving user's chosen position along that border!
-        w, h = self.width(), self.height()
+        w = self._target_w if self._target_w > 0 else self.width()
+        h = self._target_h if self._target_h > 0 else self.height()
         if new_pos == "top":
             tx = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, self.x()))
             ty = avail.top() - pad + 4
@@ -3282,6 +4046,8 @@ class StudentEdgeDockBar(QWidget):
 
         self._saved_x = tx
         self._saved_y = ty
+        self._anchor_cx = tx + w // 2
+        self._anchor_cy = ty + h // 2
         self._animate_move(QPoint(tx, ty), 180)
 
         if self.is_edge_docked and self.auto_hide_edge:
@@ -3367,67 +4133,86 @@ class StudentEdgeDockBar(QWidget):
         self._slide_anim = anim
         anim.start()
 
+    def _resolve_anchor_screen(self):
+        if self._anchor_cx >= 0 and self._anchor_cy >= 0:
+            scr = QGuiApplication.screenAt(QPoint(self._anchor_cx, self._anchor_cy))
+            if scr is not None:
+                return scr
+        return QGuiApplication.screenAt(self.geometry().center()) or QGuiApplication.primaryScreen()
+
+    def _compute_anchored_pos(self, tucked: bool) -> tuple[int, int, QRect]:
+        screen = self._resolve_anchor_screen()
+        avail = screen.availableGeometry() if screen else QRect(0, 0, 1920, 1080)
+        pad = self.SHADOW_PAD
+        w = self._target_w if self._target_w > 0 else self.width()
+        h = self._target_h if self._target_h > 0 else self.height()
+        cx = self._anchor_cx if self._anchor_cx >= 0 else (avail.left() + avail.width() // 2)
+        cy = self._anchor_cy if self._anchor_cy >= 0 else (avail.top() + avail.height() // 2)
+        margin = 12 if tucked else 4
+        if self.dock_pos == "top":
+            tx = max(avail.left() - pad + margin, min(avail.right() - w + pad - margin, cx - w // 2))
+            ty = (avail.top() - pad + 1) if tucked else (avail.top() - pad + 4)
+        elif self.dock_pos == "left":
+            tx = (avail.left() - pad + 1) if tucked else (avail.left() - pad + 4)
+            ty = max(avail.top() - pad + margin, min(avail.bottom() - h + pad - margin, cy - h // 2))
+        elif self.dock_pos == "right":
+            tx = (avail.right() - w + pad - 1) if tucked else (avail.right() - w + pad - 4)
+            ty = max(avail.top() - pad + margin, min(avail.bottom() - h + pad - margin, cy - h // 2))
+        else:  # float
+            tx = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, cx - w // 2))
+            ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, cy - h // 2))
+        return tx, ty, avail
+
     def _tuck_to_edge(self, animate: bool = True):
         if not self.is_edge_docked or self._edge_hidden:
             return
-        center = self.geometry().center()
+        if self._slide_anim is not None:
+            self._slide_anim.stop()
+        if self._anchor_cx < 0 or self._anchor_cy < 0:
+            self._anchor_cx = self.x() + self.width() // 2
+            self._anchor_cy = self.y() + self.height() // 2
         self._edge_hidden = True
         self._rebuild_contents()
-        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            pad = self.SHADOW_PAD
-            w, h = self.width(), self.height()
-            if self.dock_pos == "top":
-                tx = max(avail.left() - pad + 12, min(avail.right() - w + pad - 12, center.x() - w // 2))
-                ty = avail.top() - pad + 1
-                start_pt = QPoint(tx, ty + 14)
-            elif self.dock_pos == "left":
-                tx = avail.left() - pad + 1
-                ty = max(avail.top() - pad + 12, min(avail.bottom() - h + pad - 12, center.y() - h // 2))
-                start_pt = QPoint(tx + 14, ty)
-            else:  # right
-                tx = avail.right() - w + pad - 1
-                ty = max(avail.top() - pad + 12, min(avail.bottom() - h + pad - 12, center.y() - h // 2))
-                start_pt = QPoint(tx - 14, ty)
-            if animate and self.isVisible():
-                self.move(start_pt)
-                self._animate_move(QPoint(tx, ty), 200)
-            else:
-                self.move(tx, ty)
+        tx, ty, _avail = self._compute_anchored_pos(tucked=True)
+        if self.dock_pos == "top":
+            start_pt = QPoint(tx, ty + 14)
+        elif self.dock_pos == "left":
+            start_pt = QPoint(tx + 14, ty)
+        else:
+            start_pt = QPoint(tx - 14, ty)
+        if animate and self.isVisible():
+            self.move(start_pt)
+            self._animate_move(QPoint(tx, ty), 180)
+        else:
+            self.move(tx, ty)
         self._peek_timer.start()
 
     def _reveal_from_edge(self, animate: bool = True):
         if not self._edge_hidden:
             return
-        center = self.geometry().center()
+        if self._slide_anim is not None:
+            self._slide_anim.stop()
         self._peek_timer.stop()
         self._edge_hidden = False
         self._rebuild_contents()
-        screen = QGuiApplication.screenAt(center) or QGuiApplication.primaryScreen()
-        if screen:
-            avail = screen.availableGeometry()
-            pad = self.SHADOW_PAD
-            w, h = self.width(), self.height()
-            if self.dock_pos == "top":
-                tx = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, center.x() - w // 2))
-                ty = avail.top() - pad + 4
-                start_pt = QPoint(tx, avail.top() - h + pad)
-            elif self.dock_pos == "left":
-                tx = avail.left() - pad + 4
-                ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, center.y() - h // 2))
-                start_pt = QPoint(avail.left() - w + pad, ty)
-            else:  # right
-                tx = avail.right() - w + pad - 4
-                ty = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, center.y() - h // 2))
-                start_pt = QPoint(avail.right() - pad, ty)
-            self._saved_x = tx
-            self._saved_y = ty
-            if animate and self.isVisible():
-                self.move(start_pt)
-                self._animate_move(QPoint(tx, ty), 220)
-            else:
-                self.move(tx, ty)
+        tx, ty, avail = self._compute_anchored_pos(tucked=False)
+        pad = self.SHADOW_PAD
+        w = self._target_w if self._target_w > 0 else self.width()
+        h = self._target_h if self._target_h > 0 else self.height()
+        if self.dock_pos == "top":
+            start_pt = QPoint(tx, avail.top() - h + pad)
+        elif self.dock_pos == "left":
+            start_pt = QPoint(avail.left() - w + pad, ty)
+        else:
+            start_pt = QPoint(avail.right() - pad, ty)
+        # Never mutate _anchor_cx/_anchor_cy during tuck/reveal -> ZERO cumulative drift!
+        self._saved_x = tx
+        self._saved_y = ty
+        if animate and self.isVisible():
+            self.move(start_pt)
+            self._animate_move(QPoint(tx, ty), 200)
+        else:
+            self.move(tx, ty)
 
     def _open_pos_menu(self):
         self._menu_open = True
@@ -3515,6 +4300,8 @@ class StudentEdgeDockBar(QWidget):
         if reset_xy:
             self._saved_x = -1
             self._saved_y = -1
+            self._anchor_cx = -1
+            self._anchor_cy = -1
         self._rebuild_contents()
         self._apply_visibility_and_geometry(initial=False)
         if emit_signal:
@@ -3540,36 +4327,58 @@ class StudentEdgeDockBar(QWidget):
             self._peek_timer.stop()
         self._apply_visibility_and_geometry(initial=False)
 
+    def _realign_to_anchor_if_visible(self):
+        if not self.isVisible() or self._dragging:
+            return
+        if self._anchor_cx >= 0 and self._anchor_cy >= 0:
+            tx, ty, _avail = self._compute_anchored_pos(tucked=self._edge_hidden)
+            self.move(tx, ty)
+        self.update()
+
     def set_hand_state(self, raised: bool):
         self._hand_raised = bool(raised)
         self._rebuild_contents()
-        if self.isVisible():
-            self.update()
+        self._realign_to_anchor_if_visible()
 
     def set_unread_count(self, count: int):
         self._unread_count = max(0, int(count))
         self._rebuild_contents()
-        if self.isVisible():
-            self.update()
+        self._realign_to_anchor_if_visible()
 
-    def set_group_info(self, group_name: str, group_color: str = "#1D1D1F"):
+    def set_group_unread_count(self, count: int):
+        self._group_unread_count = max(0, int(count))
+        self._rebuild_contents()
+        self._realign_to_anchor_if_visible()
+
+    def set_group_info(self, group_name: str, group_color: str = "#1D1D1F", free_team_active: bool = False):
         self._group_name = str(group_name or "").strip()
         self._group_color = str(group_color or "#1D1D1F")
+        self._free_team_active = bool(free_team_active)
         self._rebuild_contents()
-        if self.isVisible():
-            self.update()
+        self._realign_to_anchor_if_visible()
 
     def _apply_visibility_and_geometry(self, initial: bool = False):
         if self.suppressed or not self.enabled_by_user:
             self.hide()
             return
-        self.adjustSize()
+        self._root_lay.activate()
+        sz = self._root_lay.sizeHint()
+        if sz.isValid():
+            self._target_w, self._target_h = sz.width(), sz.height()
+            self.setFixedSize(sz)
+        else:
+            self.adjustSize()
+            self._target_w, self._target_h = self.width(), self.height()
         screen = QGuiApplication.primaryScreen()
         if screen:
             avail = screen.availableGeometry()
             pad = self.SHADOW_PAD
-            w, h = self.width(), self.height()
-            has_saved = (self._saved_x >= avail.left() - pad and self._saved_y >= avail.top() - pad)
+            w, h = self._target_w, self._target_h
+            has_saved = (
+                not (self._saved_x == -1 and self._saved_y == -1)
+                and self._saved_x >= avail.left() - pad
+                and self._saved_y >= avail.top() - pad
+            )
             if self.dock_pos == "top":
                 x = self._saved_x if has_saved else (avail.left() + max(0, (avail.width() - w) // 2))
                 x = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, x))
@@ -3587,6 +4396,8 @@ class StudentEdgeDockBar(QWidget):
                 y = self._saved_y if has_saved else (avail.top() + 64)
                 x = max(avail.left() - pad + 4, min(avail.right() - w + pad - 4, x))
                 y = max(avail.top() - pad + 4, min(avail.bottom() - h + pad - 4, y))
+            self._anchor_cx = x + w // 2
+            self._anchor_cy = y + h // 2
             self.move(x, y)
         self.show()
         if self.is_edge_docked and self.auto_hide_edge and not self._dragging and not self._hover_active:
@@ -3792,13 +4603,20 @@ class StudentAgent:
         self._poll_dlg: PollVoteDialog | None = None
         self._chat_dlg: StudentChatDialog | None = None
         self._group_dlg: StudentGroupDrawDialog | None = None
+        self._group_hub_dlg: StudentGroupHubDialog | None = None
+        self._team_invite_popups: dict[str, TeamInvitePopup] = {}
         self._settings_dlg: StudentSettingsDialog | None = None
         self._msg_dlgs: list[MessagePopupDialog] = []
         self._recv_dlgs: dict[str, StudentReceiveProgressDialog] = {}
         self.chat_store = ChatHistoryStore("student_chat_history.json")
         self._unread_chat_count: int = 0
+        self._group_unread_count: int = 0
         raw_grp = self.cfg.get("active_group_info")
-        self.active_group_info: dict = dict(raw_grp) if isinstance(raw_grp, dict) and raw_grp.get("group_name") else {}
+        self.active_group_info: dict = (
+            dict(raw_grp)
+            if isinstance(raw_grp, dict) and (raw_grp.get("group_name") or raw_grp.get("mode") == "free_team")
+            else {}
+        )
         self.hand_raised = False
         self.hand_msg = ""
         self.state_text = "在线"
@@ -4039,40 +4857,108 @@ class StudentAgent:
         self.dock_bar.auto_hide_changed.connect(self._on_dock_auto_hide_changed)
         self.dock_bar.geometry_saved.connect(self._on_dock_geometry_saved)
         self.dock_bar.channel_clicked.connect(self._switch_channel_ui)
-        if self.active_group_info.get("group_name"):
+        if self.active_group_info.get("group_name") or self.active_group_info.get("mode") == "free_team":
             self.dock_bar.set_group_info(
                 str(self.active_group_info.get("group_name", "")),
                 str(self.active_group_info.get("group_color", "#1D1D1F")),
+                free_team_active=(self.active_group_info.get("mode") == "free_team"),
             )
 
     def _save_student_group_info(self, info: dict):
-        if info and info.get("group_name"):
+        if info and (info.get("group_name") or info.get("mode") == "free_team"):
             self.active_group_info = {
-                "session_id": str(info.get("session_id") or ""),
-                "group_index": int(info.get("group_index", 0)),
+                "session_id": str(info.get("session_id") or self.active_group_info.get("session_id") or ""),
+                "group_index": int(info.get("group_index", -1)),
                 "group_name": str(info.get("group_name") or ""),
-                "group_color": str(info.get("group_color") or "#007AFF"),
+                "group_color": str(info.get("group_color") or "#18181B"),
                 "members": list(info.get("members") or []),
+                "mode": str(info.get("mode") or self.active_group_info.get("mode") or "teacher_auto"),
             }
             self.cfg["active_group_info"] = dict(self.active_group_info)
             save_config(self.cfg)
             if getattr(self, "dock_bar", None) is not None:
-                self.dock_bar.set_group_info(self.active_group_info["group_name"], self.active_group_info["group_color"])
+                self.dock_bar.set_group_info(
+                    self.active_group_info["group_name"],
+                    self.active_group_info["group_color"],
+                    free_team_active=(self.active_group_info.get("mode") == "free_team"),
+                )
         else:
             self.active_group_info = {}
+            self._group_unread_count = 0
             self.cfg["active_group_info"] = {}
             save_config(self.cfg)
             if getattr(self, "dock_bar", None) is not None:
-                self.dock_bar.set_group_info("", "")
+                self.dock_bar.set_group_unread_count(0)
+                self.dock_bar.set_group_info("", "", free_team_active=False)
 
-    def _show_my_group_info(self):
-        if not self.active_group_info.get("group_name"):
-            QMessageBox.information(None, "当前分组", "老师当前尚未开启临时分组。")
+    def _show_my_group_info(self, initial_tab: int | None = None):
+        self._demote_mpv_topmost()
+        self._group_unread_count = 0
+        if getattr(self, "dock_bar", None) is not None:
+            self.dock_bar.set_group_unread_count(0)
+        tab_idx = initial_tab if initial_tab is not None else (0 if self.active_group_info.get("group_name") else 1)
+        if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+            if initial_tab is not None:
+                self._group_hub_dlg.tabs.setCurrentIndex(tab_idx)
+            self._group_hub_dlg.refresh_async()
+            _bring_dialog_to_front(self._group_hub_dlg)
             return
-        gn = self.active_group_info["group_name"]
-        mems = self.active_group_info.get("members") or []
-        mem_txt = f"\n\n同组成员（{len(mems)}人）：\n" + "、".join(mems) if mems else ""
-        QMessageBox.information(None, f"当前临时分组 - {gn}", f"你当前所在的小组是：【{gn}】{mem_txt}")
+        dlg = StudentGroupHubDialog(
+            get_teacher_http=lambda: self.teacher_http,
+            student_name=self.computer_name,
+            student_ip=self.my_ip,
+            student_mac=self.mac_addr,
+            on_group_synced=self._save_student_group_info,
+            initial_tab=tab_idx,
+        )
+        self._group_hub_dlg = dlg
+        dlg.finished.connect(lambda _res, _d=dlg: setattr(self, "_group_hub_dlg", None) if self._group_hub_dlg is _d else None)
+        _bring_dialog_to_front(dlg)
+
+    def _show_team_invite_popup(self, invite_id: str, from_name: str, from_group_name: str = ""):
+        if not invite_id or invite_id in self._team_invite_popups:
+            return
+        pop = TeamInvitePopup(invite_id, from_name, from_group_name)
+        pop.responded.connect(self._respond_team_invite_from_popup)
+        pop.open_hub_requested.connect(lambda: self._show_my_group_info(initial_tab=1))
+        pop.dismissed.connect(lambda iid: self._team_invite_popups.pop(iid, None))
+        self._team_invite_popups[invite_id] = pop
+        screen = QGuiApplication.primaryScreen()
+        if screen:
+            avail = screen.availableGeometry()
+            idx = max(0, len(self._team_invite_popups) - 1)
+            x = avail.right() - pop.width() - 10
+            y = avail.bottom() - pop.height() - 10 - idx * (pop.height() + 6)
+            pop.move(max(avail.left() + 8, x), max(avail.top() + 8, y))
+        pop.show()
+        pop.raise_()
+
+    def _respond_team_invite_from_popup(self, invite_id: str, accept: bool):
+        url = f"{self.teacher_http}/api/group_team_action"
+        payload = {
+            "ip": self.my_ip,
+            "mac": self.mac_addr,
+            "name": self.computer_name,
+            "action": "respond",
+            "invite_id": invite_id,
+            "accept": bool(accept),
+        }
+
+        def _worker():
+            try:
+                raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                req = urllib.request.Request(url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                if res.get("ok") and accept:
+                    gn = str(res.get("group_name") or "")
+                    self.bridge.notify.emit("组队成功", f"你已成功加入【{gn}】，可在顶部快捷栏与队友聊天！")
+                elif not res.get("ok") and res.get("error"):
+                    self.bridge.notify.emit("组队提示", str(res.get("error")))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_dock_pos_changed(self, pos: str):
         if pos == "hidden":
@@ -4210,6 +5096,10 @@ class StudentAgent:
         self.act_hw.triggered.connect(self._open_submit_box_manual)
         menu.addAction(self.act_hw)
 
+        self.act_group = QAction("👥 我的小组与队友聊天...", self.app)
+        self.act_group.triggered.connect(lambda: self._show_my_group_info())
+        menu.addAction(self.act_group)
+
         self.act_dock_toggle = QAction("显示桌面悬浮快捷栏", self.app)
         self.act_dock_toggle.setCheckable(True)
         self.act_dock_toggle.triggered.connect(self._toggle_dock_from_tray)
@@ -4324,6 +5214,8 @@ class StudentAgent:
         if getattr(self, "_chat_dlg", None) is not None and self._chat_dlg.isVisible():
             return True
         if getattr(self, "_group_dlg", None) is not None and self._group_dlg.isVisible():
+            return True
+        if getattr(self, "_group_hub_dlg", None) is not None and self._group_hub_dlg.isVisible():
             return True
         if getattr(self, "_settings_dlg", None) is not None and self._settings_dlg.isVisible():
             return True
@@ -4753,26 +5645,104 @@ class StudentAgent:
                 _bring_dialog_to_front(dlg)
             return
 
+        if cmd == "GROUP_FREE_TEAM_OPEN":
+            sid = str(msg.get("session_id") or "")
+            if sid:
+                prev_same = (self.active_group_info.get("session_id") == sid)
+                info = {
+                    "session_id": sid,
+                    "group_index": int(self.active_group_info.get("group_index", -1)) if prev_same else -1,
+                    "group_name": str(self.active_group_info.get("group_name") or "") if prev_same else "",
+                    "group_color": "#18181B",
+                    "members": list(self.active_group_info.get("members") or []) if prev_same else [],
+                    "mode": "free_team",
+                }
+                self._save_student_group_info(info)
+                if bool(msg.get("auto_popup", True)):
+                    self._show_my_group_info(initial_tab=1)
+            return
+
+        if cmd == "GROUP_TEAM_INVITE":
+            iid = str(msg.get("invite_id") or "")
+            fn = str(msg.get("from_name") or "同学")
+            fgn = str(msg.get("from_group_name") or "")
+            if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                self._group_hub_dlg.refresh_async()
+            else:
+                self._group_unread_count += 1
+                if getattr(self, "dock_bar", None) is not None:
+                    self.dock_bar.set_group_unread_count(self._group_unread_count)
+            self._show_team_invite_popup(iid, fn, fgn)
+            return
+
+        if cmd == "GROUP_TEAM_NOTICE":
+            ntxt = str(msg.get("text") or "").strip()
+            if ntxt:
+                self._show_toast("自由组队通知", ntxt)
+            if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                self._group_hub_dlg.refresh_async()
+            return
+
+        if cmd == "GROUP_STATE_CHANGED":
+            if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                self._group_hub_dlg.refresh_async()
+            return
+
+        if cmd == "GROUP_CHAT_MSG":
+            entry = {
+                "msg_id": str(msg.get("msg_id") or ""),
+                "sender_oid": str(msg.get("sender_oid") or ""),
+                "sender_name": str(msg.get("sender_name") or "队友"),
+                "text": str(msg.get("text") or ""),
+                "ts": float(msg.get("ts") or time.time()),
+            }
+            if entry["text"]:
+                if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                    self._group_hub_dlg.append_chat_message(entry)
+                else:
+                    self._group_unread_count += 1
+                    if getattr(self, "dock_bar", None) is not None:
+                        self.dock_bar.set_group_unread_count(self._group_unread_count)
+                    if not (self.casting and self.cast_locked):
+                        short = entry["text"][:40] + ("…" if len(entry["text"]) > 40 else "")
+                        self._show_toast(f"队友消息 - {entry['sender_name']}", short)
+            return
+
         if cmd == "GROUP_SYNC":
             info = {
                 "session_id": str(msg.get("session_id") or ""),
-                "group_index": int(msg.get("group_index", 0)),
+                "group_index": int(msg.get("group_index", -1)),
                 "group_name": str(msg.get("group_name") or ""),
-                "group_color": str(msg.get("group_color") or "#007AFF"),
+                "group_color": str(msg.get("group_color") or "#18181B"),
                 "members": list(msg.get("members") or []),
+                "mode": str(msg.get("mode") or self.active_group_info.get("mode") or "teacher_auto"),
             }
             self._save_student_group_info(info)
+            if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
+                self._group_hub_dlg.refresh_async()
             return
 
         if cmd == "GROUP_DISBAND":
-            had_group = bool(self.active_group_info.get("group_name"))
+            had_group = bool(self.active_group_info.get("group_name") or self.active_group_info.get("mode") == "free_team")
             self._save_student_group_info({})
+            for pop in list(self._team_invite_popups.values()):
+                try:
+                    pop.close()
+                except Exception:
+                    pass
+            self._team_invite_popups.clear()
             if self._group_dlg is not None:
                 try:
                     self._group_dlg.close()
                 except Exception:
                     pass
                 self._group_dlg = None
+            if self._group_hub_dlg is not None:
+                try:
+                    self._group_hub_dlg.close()
+                except Exception:
+                    pass
+                self._group_hub_dlg = None
             if had_group and msg.get("reason") != "session_mismatch":
                 self._show_toast("临时分组已解除", "老师已解除本次课堂临时分组。")
             return
