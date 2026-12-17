@@ -261,7 +261,7 @@ class NamedPipeReader:
             self._k32.CloseHandle.argtypes = [ctypes.c_void_p]
             PIPE_ACCESS_INBOUND = 0x00000001
             self._handle = self._k32.CreateNamedPipeW(
-                pipe_name, PIPE_ACCESS_INBOUND, 0, 1, 65536, 65536, 0, None
+                pipe_name, PIPE_ACCESS_INBOUND, 0, 1, 524288, 524288, 0, None
             )
             if not self._handle or self._handle == ctypes.c_void_p(-1).value:
                 raise OSError(f"CreateNamedPipeW(INBOUND) failed for {pipe_name}")
@@ -287,7 +287,10 @@ class NamedPipeReader:
                     ok_r = self._k32.ReadFile(self._handle, buf, chunk_size, ctypes.byref(rd), None)
                     if not ok_r or rd.value == 0:
                         break
-                    callback(buf.raw[: rd.value])
+                    try:
+                        callback(buf.raw[: rd.value])
+                    except Exception:
+                        pass
             else:
                 with open(self.pipe_name, "rb", buffering=0) as fp:
                     self._fp = fp
@@ -296,7 +299,10 @@ class NamedPipeReader:
                         data = os.read(fd, chunk_size)
                         if not data:
                             break
-                        callback(data)
+                        try:
+                            callback(data)
+                        except Exception:
+                            pass
         except Exception:
             pass
         finally:
@@ -528,109 +534,157 @@ class WasapiDualAudioFeeder:
                     out = np.concatenate([out, pad], axis=0)
                 return out
 
-            # Open audio input devices FIRST so audio starts aligned with video frame 0!
-            if use_pa and pyaudio is not None:
-                with _PA_LOCK:
-                    p = _get_shared_pa()
-                    wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-                    if want_lb:
-                        lb = self._pick_loopback(p, wasapi)
-                        lb_cands = [lb] if lb is not None else []
-                        if not self.loopback_name:
-                            for d in p.get_loopback_device_info_generator():
-                                if all(int(d["index"]) != int(x["index"]) for x in lb_cands):
-                                    lb_cands.append(d)
-                        for cand in lb_cands:
-                            try:
-                                lb_ch = int(cand["maxInputChannels"])
-                                lb_rate = int(cand["defaultSampleRate"])
-                                s_lb = p.open(
-                                    format=pyaudio.paInt16,
-                                    channels=lb_ch,
-                                    rate=lb_rate,
-                                    input=True,
-                                    input_device_index=int(cand["index"]),
-                                    frames_per_buffer=max(128, int(lb_rate * 0.01)),
-                                    stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_ch, lb_rate),
-                                )
-                                s_lb.start_stream()
-                                streams.append(s_lb)
-                                break
-                            except Exception:
-                                continue
+            # Helper to (re-)open audio input devices safely; NEVER aborts feeder if a device briefly hiccups!
+            lb_stream_ref = [None]
+            mic_stream_ref = [None]
 
-                    if want_mic:
-                        mic = self._pick_mic(p, wasapi)
-                        if mic is not None:
-                            try:
-                                mic_ch = int(mic["maxInputChannels"])
-                                mic_rate = int(mic["defaultSampleRate"])
-                                s_mic = p.open(
-                                    format=pyaudio.paInt16,
-                                    channels=mic_ch,
-                                    rate=mic_rate,
-                                    input=True,
-                                    input_device_index=int(mic["index"]),
-                                    frames_per_buffer=max(128, int(mic_rate * 0.01)),
-                                    stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_ch, mic_rate),
-                                )
-                                s_mic.start_stream()
-                                streams.append(s_mic)
-                            except Exception:
-                                pass
-            elif sd is not None:
-                all_devs = sd.query_devices()
-                def _pick_sd_dev(wanted_name: str, is_lb: bool):
-                    cands = [(i, d) for i, d in enumerate(all_devs) if int(d.get("max_input_channels", 0)) > 0]
-                    if wanted_name:
-                        for i, d in cands:
-                            if wanted_name in str(d.get("name", "")):
-                                return i, d
-                    if is_lb:
-                        for i, d in cands:
-                            if any(k in str(d.get("name", "")).lower() for k in ("blackhole", "soundflower", "loopback", "virtual")):
-                                return i, d
-                        return None
+            def _close_stream_safe(st_obj):
+                if st_obj is None:
+                    return
+                try:
+                    if hasattr(st_obj, "stop_stream"):
+                        st_obj.stop_stream()
+                    else:
+                        st_obj.stop()
+                except Exception:
+                    pass
+                try:
+                    st_obj.close()
+                except Exception:
+                    pass
+
+            def _is_stream_alive(st_obj) -> bool:
+                if st_obj is None:
+                    return False
+                try:
+                    if hasattr(st_obj, "is_active"):
+                        return bool(st_obj.is_active())
+                    return bool(getattr(st_obj, "active", True))
+                except Exception:
+                    return False
+
+            def _open_audio_streams() -> None:
+                nonlocal p
+                if use_pa and pyaudio is not None:
                     try:
-                        def_in = sd.default.device[0]
-                        if def_in is not None and def_in >= 0:
-                            return int(def_in), all_devs[int(def_in)]
+                        with _PA_LOCK:
+                            p = _get_shared_pa()
+                            wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                            if want_lb and not _is_stream_alive(lb_stream_ref[0]):
+                                _close_stream_safe(lb_stream_ref[0])
+                                lb_stream_ref[0] = None
+                                lb = self._pick_loopback(p, wasapi)
+                                lb_cands = [lb] if lb is not None else []
+                                if not self.loopback_name:
+                                    for d in p.get_loopback_device_info_generator():
+                                        if all(int(d["index"]) != int(x["index"]) for x in lb_cands):
+                                            lb_cands.append(d)
+                                for cand in lb_cands:
+                                    try:
+                                        lb_ch = int(cand["maxInputChannels"])
+                                        lb_rate = int(cand["defaultSampleRate"])
+                                        s_lb = p.open(
+                                            format=pyaudio.paInt16,
+                                            channels=lb_ch,
+                                            rate=lb_rate,
+                                            input=True,
+                                            input_device_index=int(cand["index"]),
+                                            frames_per_buffer=max(128, int(lb_rate * 0.01)),
+                                            stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_ch, lb_rate),
+                                        )
+                                        s_lb.start_stream()
+                                        lb_stream_ref[0] = s_lb
+                                        break
+                                    except Exception:
+                                        continue
+
+                            if want_mic and not _is_stream_alive(mic_stream_ref[0]):
+                                _close_stream_safe(mic_stream_ref[0])
+                                mic_stream_ref[0] = None
+                                mic = self._pick_mic(p, wasapi)
+                                if mic is not None:
+                                    try:
+                                        mic_ch = int(mic["maxInputChannels"])
+                                        mic_rate = int(mic["defaultSampleRate"])
+                                        s_mic = p.open(
+                                            format=pyaudio.paInt16,
+                                            channels=mic_ch,
+                                            rate=mic_rate,
+                                            input=True,
+                                            input_device_index=int(mic["index"]),
+                                            frames_per_buffer=max(128, int(mic_rate * 0.01)),
+                                            stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_ch, mic_rate),
+                                        )
+                                        s_mic.start_stream()
+                                        mic_stream_ref[0] = s_mic
+                                    except Exception:
+                                        pass
                     except Exception:
                         pass
-                    return cands[0] if cands else None
+                elif sd is not None:
+                    try:
+                        all_devs = sd.query_devices()
 
-                if want_lb:
-                    picked = _pick_sd_dev(self.loopback_name, True)
-                    if picked is not None:
-                        idx, d = picked
-                        try:
-                            in_ch = min(2, max(1, int(d.get("max_input_channels", 2))))
-                            in_rate = int(d.get("default_samplerate", 48000))
-                            s_lb = sd.RawInputStream(
-                                samplerate=in_rate, channels=in_ch, dtype="int16",
-                                device=idx, blocksize=max(128, int(in_rate * 0.01)),
-                                callback=_make_sd_cb(lb_buf, lb_lock, lb_len, in_ch, in_rate),
-                            )
-                            s_lb.start()
-                            streams.append(s_lb)
-                        except Exception:
-                            pass
-                if want_mic:
-                    picked = _pick_sd_dev(self.mic_name, False)
-                    if picked is not None:
-                        idx, d = picked
-                        try:
-                            in_ch = min(2, max(1, int(d.get("max_input_channels", 1))))
-                            in_rate = int(d.get("default_samplerate", 48000))
-                            s_mic = sd.RawInputStream(
-                                samplerate=in_rate, channels=in_ch, dtype="int16",
-                                device=idx, blocksize=max(128, int(in_rate * 0.01)),
-                                callback=_make_sd_cb(mic_buf, mic_lock, mic_len, in_ch, in_rate),
-                            )
-                            s_mic.start()
-                            streams.append(s_mic)
-                        except Exception:
-                            pass
+                        def _pick_sd_dev(wanted_name: str, is_lb: bool):
+                            cands = [(i, d) for i, d in enumerate(all_devs) if int(d.get("max_input_channels", 0)) > 0]
+                            if wanted_name:
+                                for i, d in cands:
+                                    if wanted_name in str(d.get("name", "")):
+                                        return i, d
+                            if is_lb:
+                                for i, d in cands:
+                                    if any(k in str(d.get("name", "")).lower() for k in ("blackhole", "soundflower", "loopback", "virtual")):
+                                        return i, d
+                                return None
+                            try:
+                                def_in = sd.default.device[0]
+                                if def_in is not None and def_in >= 0:
+                                    return int(def_in), all_devs[int(def_in)]
+                            except Exception:
+                                pass
+                            return cands[0] if cands else None
+
+                        if want_lb and not _is_stream_alive(lb_stream_ref[0]):
+                            _close_stream_safe(lb_stream_ref[0])
+                            lb_stream_ref[0] = None
+                            picked = _pick_sd_dev(self.loopback_name, True)
+                            if picked is not None:
+                                idx, d = picked
+                                try:
+                                    in_ch = min(2, max(1, int(d.get("max_input_channels", 2))))
+                                    in_rate = int(d.get("default_samplerate", 48000))
+                                    s_lb = sd.RawInputStream(
+                                        samplerate=in_rate, channels=in_ch, dtype="int16",
+                                        device=idx, blocksize=max(128, int(in_rate * 0.01)),
+                                        callback=_make_sd_cb(lb_buf, lb_lock, lb_len, in_ch, in_rate),
+                                    )
+                                    s_lb.start()
+                                    lb_stream_ref[0] = s_lb
+                                except Exception:
+                                    pass
+                        if want_mic and not _is_stream_alive(mic_stream_ref[0]):
+                            _close_stream_safe(mic_stream_ref[0])
+                            mic_stream_ref[0] = None
+                            picked = _pick_sd_dev(self.mic_name, False)
+                            if picked is not None:
+                                idx, d = picked
+                                try:
+                                    in_ch = min(2, max(1, int(d.get("max_input_channels", 1))))
+                                    in_rate = int(d.get("default_samplerate", 48000))
+                                    s_mic = sd.RawInputStream(
+                                        samplerate=in_rate, channels=in_ch, dtype="int16",
+                                        device=idx, blocksize=max(128, int(in_rate * 0.01)),
+                                        callback=_make_sd_cb(mic_buf, mic_lock, mic_len, in_ch, in_rate),
+                                    )
+                                    s_mic.start()
+                                    mic_stream_ref[0] = s_mic
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+
+            # Open audio input devices FIRST so audio starts aligned with video frame 0!
+            _open_audio_streams()
 
             prime = b"\x00" * (tick_frames * 2 * 2)
             if self.target_pipe is not None:
@@ -690,6 +744,7 @@ class WasapiDualAudioFeeder:
 
             tick_sec = tick_frames / float(target_rate)
             next_t = time.perf_counter()
+            last_health_chk = next_t
             try:
                 while not self._stop.is_set():
                     now = time.perf_counter()
@@ -704,14 +759,26 @@ class WasapiDualAudioFeeder:
                     if now - next_t > 0.2:
                         next_t = now
 
-                    lb_pcm = _pull(lb_buf, lb_lock, lb_len, tick_frames) if want_lb else None
-                    mic_pcm = _pull(mic_buf, mic_lock, mic_len, tick_frames) if want_mic else None
+                    # Periodically heal disconnected/sleep-reset WASAPI loopback/mic devices without breaking FFmpeg pipe!
+                    if (now - last_health_chk) >= 2.5:
+                        last_health_chk = now
+                        if (want_lb and not _is_stream_alive(lb_stream_ref[0])) or (want_mic and not _is_stream_alive(mic_stream_ref[0])):
+                            _open_audio_streams()
+
+                    try:
+                        lb_pcm = _pull(lb_buf, lb_lock, lb_len, tick_frames) if want_lb else None
+                        mic_pcm = _pull(mic_buf, mic_lock, mic_len, tick_frames) if want_mic else None
+                        out_primary = _mix_for(self.mode, lb_pcm, mic_pcm)
+                        out_secondary = _mix_for(self.secondary_mode, lb_pcm, mic_pcm) if self.secondary_pipe is not None else None
+                    except Exception:
+                        out_primary = silence
+                        out_secondary = silence if self.secondary_pipe is not None else None
 
                     try:
                         if self.target_pipe is not None:
-                            self.target_pipe.write(_mix_for(self.mode, lb_pcm, mic_pcm))
-                        if self.secondary_pipe is not None:
-                            self.secondary_pipe.write(_mix_for(self.secondary_mode, lb_pcm, mic_pcm))
+                            self.target_pipe.write(out_primary)
+                        if self.secondary_pipe is not None and out_secondary is not None:
+                            self.secondary_pipe.write(out_secondary)
                     except (BrokenPipeError, OSError, ValueError):
                         break
             finally:
@@ -730,15 +797,8 @@ class WasapiDualAudioFeeder:
                         pipe.close()
                     except Exception:
                         pass
-            for st in streams:
-                try:
-                    if hasattr(st, "stop_stream"):
-                        st.stop_stream()
-                    else:
-                        st.stop()
-                    st.close()
-                except Exception:
-                    pass
+            for st in (lb_stream_ref[0], mic_stream_ref[0], *streams):
+                _close_stream_safe(st)
 
 
 # Backwards compatibility alias
@@ -1165,6 +1225,8 @@ class MediaEngine:
         on_pcm_chunk: Optional[Callable[[bytes], None]] = None,
         on_wifi_ts_chunk: Optional[Callable[[bytes], None]] = None,
         on_record_rotated: Optional[Callable[[Path, Path, int], None]] = None,
+        on_recovered: Optional[Callable[[str], None]] = None,
+        auto_recover: bool = True,
     ):
         self.on_stats = on_stats
         self.on_stopped = on_stopped
@@ -1172,6 +1234,8 @@ class MediaEngine:
         self.on_pcm_chunk = on_pcm_chunk
         self.on_wifi_ts_chunk = on_wifi_ts_chunk
         self.on_record_rotated = on_record_rotated
+        self.on_recovered = on_recovered
+        self.auto_recover: bool = bool(auto_recover)
         self._proc: Optional[subprocess.Popen] = None
         self._audio_feeders: list[WasapiDualAudioFeeder] = []
         self._wifi_pipe_reader: Optional[NamedPipeReader] = None
@@ -1181,20 +1245,32 @@ class MediaEngine:
         self.is_recording = False
         self._user_stopping = False
         self._rotating = False
+        self._recovering = False
         self._stdin_is_control = False
+        self._force_gdigrab = False
+        self._last_start_spec: Optional[tuple] = None
+        self._recover_times: collections.deque = collections.deque(maxlen=8)
+        self._last_start_mono: float = 0.0
         self.active_encoder: str = ""
         self.current_record_path: Optional[Path] = None
         self.current_record_bytes: int = 0
         self.current_record_max_mb: int = 700
 
     def is_running(self) -> bool:
-        return self._proc is not None and self._proc.poll() is None
+        return (self._proc is not None and self._proc.poll() is None) or self._recovering
 
     def start(self, cfg: dict, cast: bool = True, record: bool = False, record_dir: Optional[Path] = None) -> Optional[Path]:
-        self.stop()
+        self._force_gdigrab = False
+        self._recover_times.clear()
+        return self._start_local(cfg, cast=cast, record=record, record_dir=record_dir)
+
+    def _start_local(self, cfg: dict, cast: bool = True, record: bool = False, record_dir: Optional[Path] = None) -> Optional[Path]:
+        self._stop_internal(discard=False, finalize=False, keep_spec=True)
         self._user_stopping = False
         if not cast and not record:
             return None
+        self._last_start_spec = ("local", dict(cfg), bool(cast), bool(record), record_dir)
+        self._last_start_mono = time.monotonic()
 
         ffmpeg = find_ffmpeg()
         cast_fps = int(cfg.get("fps", 60))
@@ -1306,7 +1382,7 @@ class MediaEngine:
         primary_aud_idx = cast_aud_idx if cast else rec_aud_idx
 
         dda_idx = None
-        if IS_WIN:
+        if IS_WIN and not self._force_gdigrab:
             dda_idx = _resolve_dda_output_idx(mon_rect) if mon_rect else (0 if is_primary else None)
             if dda_idx is None and (is_primary or not mon_rect):
                 dda_idx = 0
@@ -1403,7 +1479,17 @@ class MediaEngine:
             if primary_aud_idx is not None:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
         else:
-            mx, my, mw, mh = [int(v) for v in mon_rect]
+            if mon_rect and len(mon_rect) == 4:
+                mx, my, mw, mh = [int(v) for v in mon_rect]
+            else:
+                mx, my, mw, mh = 0, 0, 1920, 1080
+                if IS_WIN:
+                    try:
+                        u32 = ctypes.windll.user32
+                        mw = int(u32.GetSystemMetrics(0)) or 1920
+                        mh = int(u32.GetSystemMetrics(1)) or 1080
+                    except Exception:
+                        pass
             mw -= mw % 2
             mh -= mh % 2
             cmd += [
@@ -1672,7 +1758,7 @@ class MediaEngine:
                     next_cfg = dict(cfg_copy)
                     if "_orig_record_max_mb" in next_cfg:
                         next_cfg["record_max_mb"] = next_cfg["_orig_record_max_mb"]
-                    new_path = self.start(next_cfg, cast=False, record=True, record_dir=record_dir)
+                    new_path = self._start_local(next_cfg, cast=False, record=True, record_dir=record_dir)
                     if new_path is not None and self.on_record_rotated:
                         self.on_record_rotated(rec_path, new_path, final_sz)
                 finally:
@@ -1705,8 +1791,23 @@ class MediaEngine:
         Works for BOTH wired desktops (/stream.mjpeg + /audio.pcm) AND Wi-Fi laptops (/api/rev_stream + /api/rev_audio)
         with 0% CPU encoding load on the demoed student PC!
         """
-        self.stop()
+        self._recover_times.clear()
+        self._start_student_demo_internal(
+            cfg, student_ip, remote_port=remote_port, mjpeg_url=mjpeg_url, audio_pcm_url=audio_pcm_url
+        )
+
+    def _start_student_demo_internal(
+        self,
+        cfg: dict,
+        student_ip: str,
+        remote_port: int = 12346,
+        mjpeg_url: Optional[str] = None,
+        audio_pcm_url: Optional[str] = None,
+    ) -> None:
+        self._stop_internal(discard=False, finalize=False, keep_spec=True)
         self._user_stopping = False
+        self._last_start_spec = ("demo", dict(cfg), student_ip, remote_port, mjpeg_url, audio_pcm_url)
+        self._last_start_mono = time.monotonic()
         ffmpeg = find_ffmpeg()
         codec = cfg.get("codec", "h264_nvenc")
 
@@ -1859,7 +1960,7 @@ class MediaEngine:
 
     def _watch_stderr(self, proc: subprocess.Popen) -> None:
         buf = ""
-        last_err = ""
+        err_lines: collections.deque = collections.deque(maxlen=6)
         try:
             while proc.stderr:
                 ch = proc.stderr.read(1)
@@ -1876,7 +1977,7 @@ class MediaEngine:
                             "bitrate": m.group(3),
                         })
                     elif line and "Guessed Channel Layout" not in line:
-                        last_err = line
+                        err_lines.append(line)
                     buf = ""
                 else:
                     buf += c
@@ -1884,30 +1985,129 @@ class MediaEngine:
             pass
         finally:
             code = proc.wait()
+            last_err = " | ".join(list(err_lines)[-2:]) if err_lines else ""
             with self._lock:
                 is_current = (self._proc is proc)
                 is_rot = self._rotating
-                rec_to_fix = self.current_record_path if (is_current and not is_rot and self.is_recording) else None
-                if is_current and not is_rot:
+                was_casting = self.is_casting
+                was_recording = self.is_recording
+                rec_to_fix = self.current_record_path if (is_current and not is_rot and was_recording) else None
+                spec = self._last_start_spec if is_current else None
+                user_stop = self._user_stopping
+
+            if rec_to_fix is not None:
+                threading.Thread(target=finalize_mp4_metadata, args=(rec_to_fix,), daemon=True).start()
+
+            if not is_current or is_rot:
+                return
+
+            # Clean up old feeders & Wi-Fi pipe before either recovering or stopping
+            feeders = self._audio_feeders
+            self._audio_feeders = []
+            for f in feeders:
+                f.stop()
+            with self._lock:
+                old_wpr = self._wifi_pipe_reader
+                self._wifi_pipe_reader = None
+            if old_wpr is not None:
+                old_wpr.close()
+
+            if user_stop:
+                with self._lock:
+                    if self._proc is proc:
+                        self._proc = None
+                        self.is_casting = False
+                        self.is_recording = False
+                if self.on_stopped:
+                    self.on_stopped("正常停止")
+                return
+
+            # UNEXPECTED EXIT (even if code == 0, e.g. ddagrab DXGI_ERROR_ACCESS_LOST EOF on UAC/display switch!)
+            if code == 0:
+                detail = f"unexpected_eof: {last_err[:160]}" if last_err else "unexpected_eof (DXGI桌面切换或输入中断)"
+            else:
+                detail = f"exit={code}" if not last_err else f"exit={code}: {last_err[:160]}"
+
+            # Attempt seamless automatic recovery (up to 5 retries per rolling 60s window -> handles unlimited classroom UAC/display glitches!)
+            now_m = time.monotonic()
+            while self._recover_times and (now_m - self._recover_times[0]) > 60.0:
+                self._recover_times.popleft()
+
+            can_recover = bool(self.auto_recover and spec is not None and len(self._recover_times) < 5)
+            if can_recover:
+                with self._lock:
+                    self._recovering = True
+                attempt_n = len(self._recover_times) + 1
+                self._recover_times.append(now_m)
+                # If ddagrab failed rapidly twice in a row (<= 10s lifetime), switch recovery to gdigrab fallback!
+                err_low = last_err.lower()
+                if IS_WIN and spec[0] == "local" and (
+                    ("ddagrab" in err_low and attempt_n >= 2)
+                    or ((now_m - self._last_start_mono) < 10.0 and attempt_n >= 2)
+                ):
+                    self._force_gdigrab = True
+                backoff = min(2.0, 0.45 * attempt_n)
+                # Sleep in small increments so manual stop() interrupts recovery instantly
+                slept = 0.0
+                while slept < backoff and not self._user_stopping:
+                    time.sleep(0.1)
+                    slept += 0.1
+                if self._user_stopping:
+                    with self._lock:
+                        self._recovering = False
+                        self._proc = None
+                        self.is_casting = False
+                        self.is_recording = False
+                    if self.on_stopped:
+                        self.on_stopped("正常停止")
+                    return
+                try:
+                    if spec[0] == "local":
+                        _, s_cfg, s_cast, s_rec, s_rdir = spec
+                        next_cfg = dict(s_cfg)
+                        if "_orig_record_max_mb" in next_cfg:
+                            next_cfg["record_max_mb"] = next_cfg["_orig_record_max_mb"]
+                        new_path = self._start_local(next_cfg, cast=s_cast, record=s_rec, record_dir=s_rdir)
+                        with self._lock:
+                            self._recovering = False
+                        if s_rec and rec_to_fix is not None and new_path is not None and self.on_record_rotated:
+                            try:
+                                fsz = rec_to_fix.stat().st_size if rec_to_fix.exists() else 0
+                            except Exception:
+                                fsz = 0
+                            self.on_record_rotated(rec_to_fix, new_path, fsz)
+                    else:
+                        _, s_cfg, s_ip, s_port, s_mjpeg, s_aud = spec
+                        self._start_student_demo_internal(
+                            dict(s_cfg), s_ip, remote_port=s_port, mjpeg_url=s_mjpeg, audio_pcm_url=s_aud
+                        )
+                        with self._lock:
+                            self._recovering = False
+                    if self.on_recovered:
+                        cap_tag = " [GDI备用采集]" if self._force_gdigrab else ""
+                        self.on_recovered(f"第 {attempt_n} 次自动无缝恢复{cap_tag}（原中断原因：{detail}）")
+                    return
+                except Exception as rec_e:
+                    detail = f"{detail} | 自动恢复失败: {rec_e}"
+                    with self._lock:
+                        self._recovering = False
+
+            with self._lock:
+                if self._proc is proc or self._proc is None:
                     self._proc = None
                     self.is_casting = False
                     self.is_recording = False
-            if rec_to_fix is not None:
-                threading.Thread(target=finalize_mp4_metadata, args=(rec_to_fix,), daemon=True).start()
-            if is_current and not is_rot:
-                feeders = self._audio_feeders
-                self._audio_feeders = []
-                for f in feeders:
-                    f.stop()
-                if self.on_stopped:
-                    if self._user_stopping or code == 0:
-                        detail = "正常停止"
-                    else:
-                        detail = f"exit={code}" if not last_err else f"exit={code}: {last_err[:120]}"
-                    self.on_stopped(detail)
+            if self.on_stopped:
+                self.on_stopped(detail)
 
     def stop(self, discard: bool = False, finalize: bool = True) -> None:
+        self._stop_internal(discard=discard, finalize=finalize, keep_spec=False)
+
+    def _stop_internal(self, discard: bool = False, finalize: bool = True, keep_spec: bool = False) -> None:
         self._user_stopping = True
+        if not keep_spec:
+            self._last_start_spec = None
+            self._recovering = False
         feeders = self._audio_feeders
         self._audio_feeders = []
         for f in feeders:
@@ -1922,8 +2122,9 @@ class MediaEngine:
             self._demo_audio_stop = None
             self._wifi_pipe_reader = None
             self._proc = None
-            self.is_casting = False
-            self.is_recording = False
+            if not keep_spec:
+                self.is_casting = False
+                self.is_recording = False
             self._stdin_is_control = False
         if demo_ev is not None:
             demo_ev.set()

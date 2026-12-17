@@ -1819,6 +1819,97 @@ def test_26_class_chat_rate_limit_teacher_approval_and_sidebar():
     print("[PASS 26] Class-wide chat, 2/min student rate limit, Teacher approval (+3), Teacher file share & UIs verified")
 
 
+def test_27_media_engine_auto_recovery_on_unexpected_crash():
+    """Verify v7.19 stability fixes:
+    1) Casting FFmpeg killed abruptly (simulating DXGI_ERROR_ACCESS_LOST / UAC) -> auto-recovers seamlessly,
+       keeps is_casting=True, resumes TS chunk delivery, fires on_recovered, does NOT fire on_stopped!
+    2) Recording FFmpeg killed abruptly -> finalizes Part 1, seamlessly spawns Part 2, keeps is_recording=True!
+    3) Unexpected exit=0 when user did NOT stop -> reported as unexpected_eof (NEVER '正常停止')!
+    """
+    cfg = proto.load_config()
+    cfg["audio_mode"] = "none"
+    cfg["record_audio_mode"] = "none"
+    cfg["record_max_mb"] = 0
+
+    # 1) Casting auto-recovery after abrupt FFmpeg kill
+    chunks = [0]
+    recovered_cast: list[str] = []
+    stopped_cast: list[str] = []
+    eng_c = me.MediaEngine(
+        on_ts_chunk=lambda _b: chunks.__setitem__(0, chunks[0] + 1),
+        on_recovered=lambda m: recovered_cast.append(m),
+        on_stopped=lambda m: stopped_cast.append(m),
+        auto_recover=True,
+    )
+    try:
+        eng_c.start(cfg, cast=True, record=False)
+        deadline = time.time() + 5.0
+        while chunks[0] < 3 and time.time() < deadline:
+            time.sleep(0.05)
+        assert chunks[0] >= 3 and eng_c._proc is not None
+        old_pid = eng_c._proc.pid
+        # Simulate sudden DXGI_ERROR_ACCESS_LOST crash!
+        eng_c._proc.kill()
+        deadline = time.time() + 6.0
+        while not recovered_cast and time.time() < deadline:
+            time.sleep(0.1)
+        assert len(recovered_cast) == 1, f"Casting did not auto-recover! stopped={stopped_cast}"
+        assert eng_c.is_casting is True and eng_c._proc is not None and eng_c._proc.pid != old_pid
+        assert not stopped_cast, f"on_stopped must NOT fire on recovered crash: {stopped_cast}"
+        before_c = chunks[0]
+        deadline = time.time() + 4.0
+        while chunks[0] <= before_c + 2 and time.time() < deadline:
+            time.sleep(0.05)
+        assert chunks[0] > before_c + 2, "TS chunks did not resume after casting auto-recovery!"
+    finally:
+        eng_c.stop()
+    time.sleep(0.3)
+    assert eng_c.is_casting is False
+
+    # 2) Recording auto-recovery after abrupt FFmpeg kill -> seamlessly starts Part 2!
+    with tempfile.TemporaryDirectory(prefix="cc_rec_recover_") as tmp:
+        out_dir = Path(tmp)
+        recovered_rec: list[str] = []
+        rotated_rec: list[tuple[Path, Path]] = []
+        stopped_rec: list[str] = []
+        eng_r = me.MediaEngine(
+            on_record_rotated=lambda o, n, _sz: rotated_rec.append((o, n)),
+            on_recovered=lambda m: recovered_rec.append(m),
+            on_stopped=lambda m: stopped_rec.append(m),
+            auto_recover=True,
+        )
+        try:
+            p1 = eng_r.start(cfg, cast=False, record=True, record_dir=out_dir)
+            time.sleep(1.4)
+            assert p1 is not None and eng_r._proc is not None
+            old_rpid = eng_r._proc.pid
+            eng_r._proc.kill()
+            deadline = time.time() + 6.0
+            while not recovered_rec and time.time() < deadline:
+                time.sleep(0.1)
+            assert len(recovered_rec) == 1, f"Recording did not auto-recover! stopped={stopped_rec}"
+            assert len(rotated_rec) == 1 and rotated_rec[0][0] == p1 and rotated_rec[0][1] != p1
+            assert eng_r.is_recording is True and eng_r._proc is not None and eng_r._proc.pid != old_rpid
+            assert not stopped_rec
+            time.sleep(1.2)
+        finally:
+            eng_r.stop()
+        time.sleep(0.8)
+        mp4s = sorted(out_dir.glob("*.mp4"))
+        assert len(mp4s) >= 2, f"Expected >=2 recording segments after auto-recovery, got {mp4s}"
+
+    # 3) Unexpected code==0 exit with auto_recover=False MUST report unexpected_eof (NOT '正常停止')!
+    stopped_eof: list[str] = []
+    eng_e = me.MediaEngine(on_stopped=lambda m: stopped_eof.append(m), auto_recover=False)
+    fake_p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.15)"], stderr=subprocess.PIPE)
+    eng_e._proc = fake_p
+    eng_e.is_casting = True
+    eng_e._user_stopping = False
+    eng_e._watch_stderr(fake_p)
+    assert len(stopped_eof) == 1 and stopped_eof[0].startswith("unexpected_eof"), f"Wrong detail: {stopped_eof}"
+    print("[PASS 27] MediaEngine casting & recording auto-recovery on abrupt crash + unexpected_eof detection verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1847,7 +1938,8 @@ def main():
     test_24_group_dm_chat_dedup_enter_key_and_unlimited_attachments()
     test_25_chat_auto_receive_non_c_drive_and_rich_previews()
     test_26_class_chat_rate_limit_teacher_approval_and_sidebar()
-    print("\n=== ALL 26 REGRESSION TESTS PASSED (v7.18 FULLY VERIFIED) ===")
+    test_27_media_engine_auto_recovery_on_unexpected_crash()
+    print("\n=== ALL 27 REGRESSION TESTS PASSED (v7.19 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

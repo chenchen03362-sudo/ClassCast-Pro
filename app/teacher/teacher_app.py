@@ -58,6 +58,7 @@ from common.protocol import (
     MulticastControlSender,
     channel_to_multicast_ip,
     detect_lan_ip,
+    get_config_path,
     load_config,
     normalize_mac,
     parse_version_tuple,
@@ -103,8 +104,10 @@ class _UiSignals(QObject):
     class_chat_request_received = Signal(dict)
     media_stats = Signal(dict)
     media_stopped = Signal(str)
+    media_recovered = Signal(str)
     rec_stats = Signal(dict)
     rec_stopped = Signal(str)
+    rec_recovered = Signal(str)
     rec_rotated = Signal(str, str, int)
 
 
@@ -657,8 +660,10 @@ class TeacherMainWindow(QMainWindow):
         self.sig.class_chat_request_received.connect(self._on_class_chat_request_received)
         self.sig.media_stats.connect(self._on_media_stats)
         self.sig.media_stopped.connect(self._on_media_stopped)
+        self.sig.media_recovered.connect(self._on_media_recovered)
         self.sig.rec_stats.connect(self._on_rec_stats)
         self.sig.rec_stopped.connect(self._on_rec_stopped)
+        self.sig.rec_recovered.connect(self._on_rec_recovered)
         self.sig.rec_rotated.connect(self._on_rec_rotated)
 
         self._last_cast_stat: dict = {}
@@ -740,12 +745,14 @@ class TeacherMainWindow(QMainWindow):
             on_ts_chunk=self.http_srv.push_ts_chunk,
             on_pcm_chunk=self.http_srv.push_pcm_chunk,
             on_wifi_ts_chunk=self.http_srv.push_wifi_ts_chunk,
+            on_recovered=lambda msg: self.sig.media_recovered.emit(msg),
         )
         self.recorder = MediaEngine(
             on_stats=lambda st: self.sig.rec_stats.emit(st),
             on_stopped=lambda msg: self.sig.rec_stopped.emit(msg),
             on_ts_chunk=None,
             on_record_rotated=lambda old_p, new_p, sz: self.sig.rec_rotated.emit(str(old_p), str(new_p), int(sz)),
+            on_recovered=lambda msg: self.sig.rec_recovered.emit(msg),
         )
 
         self._build_ui()
@@ -1140,10 +1147,42 @@ class TeacherMainWindow(QMainWindow):
         self.tray.show()
 
     def _log(self, text: str):
-        ts = datetime.now().strftime("%H:%M:%S")
+        now = datetime.now()
+        ts = now.strftime("%H:%M:%S")
         self.log_list.insertItem(0, f"[{ts}] {text}")
         if self.log_list.count() > 200:
             self.log_list.takeItem(self.log_list.count() - 1)
+        # Persist rolling diagnostic log on disk (max 2 MB) for post-mortem troubleshooting
+        try:
+            log_path = get_config_path().parent / "teacher_runtime.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+                bak = log_path.with_suffix(".log.bak")
+                try:
+                    os.replace(log_path, bak)
+                except Exception:
+                    pass
+            with open(log_path, "a", encoding="utf-8") as fp:
+                fp.write(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] {text}\n")
+        except Exception:
+            pass
+
+    def _update_keep_awake(self) -> None:
+        """Prevent Windows monitor sleep / idle suspension while casting or recording (avoids DXGI_ERROR_ACCESS_LOST)."""
+        if not IS_WIN:
+            return
+        try:
+            active = bool(
+                (hasattr(self, "media") and self.media.is_casting)
+                or (hasattr(self, "recorder") and self.recorder.is_recording)
+            )
+            ES_CONTINUOUS = 0x80000000
+            ES_SYSTEM_REQUIRED = 0x00000001
+            ES_DISPLAY_REQUIRED = 0x00000002
+            flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if active else ES_CONTINUOUS
+            ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        except Exception:
+            pass
 
     def _get_targets(self) -> list[str]:
         online_sel = [k for k in self.selected_ips if k in self.cards and self.cards[k].online]
@@ -4725,7 +4764,23 @@ class TeacherMainWindow(QMainWindow):
         self._last_rec_stat = {}
         self._refresh_recording_ui()
         self._refresh_status_bar()
-        self._log(f"录屏已达 {lim} MB 自动分段上限，已保存：{old_name} ({mb:.1f} MB)，自动开启第 {self._rec_seg_index} 段：{new_name}")
+        if lim > 0 and mb >= lim * 0.85:
+            self._log(f"录屏已达 {lim} MB 自动分段上限，已保存：{old_name} ({mb:.1f} MB)，自动开启第 {self._rec_seg_index} 段：{new_name}")
+        else:
+            self._log(f"录屏分段已安全保存：{old_name} ({mb:.1f} MB)，已无缝续接第 {self._rec_seg_index} 段：{new_name}")
+
+    def _on_media_recovered(self, msg: str):
+        self._update_keep_awake()
+        self._update_media_buttons()
+        self._refresh_status_bar()
+        self._log(f"[自动恢复] 投屏引擎{msg}")
+
+    def _on_rec_recovered(self, msg: str):
+        self._update_keep_awake()
+        self._update_media_buttons()
+        self._refresh_recording_ui()
+        self._refresh_status_bar()
+        self._log(f"[自动恢复] 录屏引擎{msg}")
 
     def _on_media_stats(self, st: dict):
         self._last_cast_stat = st
@@ -4755,6 +4810,7 @@ class TeacherMainWindow(QMainWindow):
             keep_rec = bool(self.cfg.get("keep_record_on_cast_stop", True))
             if self._auto_started_rec and (self.recorder.is_recording or self._rec_paused) and not keep_rec:
                 self._stop_recording_with_min_check("同步录屏已随异常退出保存")
+        self._update_keep_awake()
         self._update_media_buttons()
         self._refresh_status_bar()
         if msg not in ("正常停止", "exit=0"):
@@ -4774,6 +4830,7 @@ class TeacherMainWindow(QMainWindow):
             return
         self._auto_started_rec = False
         self._rec_start_mono = None
+        self._update_keep_awake()
         self._update_media_buttons()
         self._refresh_recording_ui()
         self._refresh_status_bar()
@@ -4781,6 +4838,7 @@ class TeacherMainWindow(QMainWindow):
             self._log(f"[警告] 录屏引擎异常退出：{msg}")
 
     def _tick(self):
+        self._update_keep_awake()
         # Announce teacher HTTP address so newly booted student PCs auto-discover teacher IP
         self.ctrl_sender.send(
             "TEACHER_HELLO",
