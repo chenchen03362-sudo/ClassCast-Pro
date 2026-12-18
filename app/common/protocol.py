@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.20"
+APP_VERSION = "v7.21"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue

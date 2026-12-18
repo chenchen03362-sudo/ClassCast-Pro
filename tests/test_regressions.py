@@ -2003,6 +2003,86 @@ def test_28_student_persistent_boot_guard_and_cast_toggle():
     print("[PASS 28] Student boot PT1M watchdog, maintenance flag & cast close/reopen toggle verified")
 
 
+def test_29_teacher_hand_raise_floating_popup():
+    """Verify v7.21 Teacher always-on-top floating popup when a student raises hand."""
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import Qt
+    from teacher.dialogs import FloatingHandRaisePopup, FloatingStudentMsgPopup
+    from teacher.teacher_app import TeacherMainWindow
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1) FloatingHandRaisePopup translucent attributes, zero-emoji & action signals
+    pop = FloatingHandRaisePopup("192.168.0.157", "牛大爷", "老师，材质节点报错", time.time())
+    assert pop.testAttribute(Qt.WA_TranslucentBackground) is True
+    assert bool(pop.windowFlags() & Qt.WindowStaysOnTopHint) is True
+    assert pop.testAttribute(Qt.WA_ShowWithoutActivating) is True
+    assert "材质节点报错" in pop.lbl_body.text()
+    assert pop.lbl_badge.text() == "举手提问"
+
+    got = {"remote": [], "chat": [], "clear": [], "focus": [], "dismiss": []}
+    pop.remote_control_requested.connect(lambda ip: got["remote"].append(ip))
+    pop.open_chat_requested.connect(lambda ip: got["chat"].append(ip))
+    pop.clear_hand_requested.connect(lambda ip: got["clear"].append(ip))
+    pop.focus_student_requested.connect(lambda ip: got["focus"].append(ip))
+    pop.dismissed.connect(lambda ip: got["dismiss"].append(ip))
+
+    pop.btn_remote.click()
+    assert got["remote"] == ["192.168.0.157"] and got["dismiss"] == ["192.168.0.157"]
+    pop.btn_chat.click()
+    assert got["chat"] == ["192.168.0.157"]
+    pop.btn_clear.click()
+    assert got["clear"] == ["192.168.0.157"]
+
+    pop.update_hand("192.168.0.157", "牛大爷", "", time.time())
+    assert "正在举手" in pop.lbl_body.text()
+    pop.close()
+
+    # 2) TeacherMainWindow show / stack with chat popup / clear / dismiss lifecycle
+    dummy = TeacherMainWindow.__new__(TeacherMainWindow)
+    dummy._floating_hands = {}
+    dummy._floating_msgs = {}
+    dummy._raised_hands = set()
+    dummy.cards = {}
+    dummy.ctrl_sender = MagicMock()
+    dummy.http_srv = MagicMock()
+    dummy.http_srv.students = {}
+    dummy._open_remote_control = MagicMock()
+    dummy._open_student_chat = MagicMock()
+    dummy._focus_student_card = MagicMock()
+    dummy._on_floating_popup_dismissed = lambda _k: TeacherMainWindow._reposition_floating_popups(dummy)
+    dummy._reposition_floating_popups = lambda: TeacherMainWindow._reposition_floating_popups(dummy)
+    dummy._dismiss_hand_raise_popup = lambda ip: TeacherMainWindow._dismiss_hand_raise_popup(dummy, ip)
+    dummy._clear_student_hand = lambda ip: TeacherMainWindow._clear_student_hand(dummy, ip)
+    dummy._relayout_cards = MagicMock()
+    dummy._refresh_online_label = MagicMock()
+    dummy._log = MagicMock()
+
+    TeacherMainWindow._show_hand_raise_popup(dummy, "192.168.0.88", "张红飞", "请教个问题")
+    assert "192.168.0.88" in dummy._floating_hands
+    hpop = dummy._floating_hands["192.168.0.88"]
+    assert hpop.isVisible() is True
+
+    # Stack alongside a student chat popup -> must NOT overlap vertically!
+    mpop = FloatingStudentMsgPopup("IP:192.168.0.99", "192.168.0.99", "小王", "老师好", time.time())
+    dummy._floating_msgs["IP:192.168.0.99"] = mpop
+    mpop.show()
+    TeacherMainWindow._reposition_floating_popups(dummy)
+    app.processEvents()
+    assert not hpop.geometry().intersects(mpop.geometry()), (
+        f"Hand popup {hpop.geometry()} overlapped chat popup {mpop.geometry()}"
+    )
+
+    # Clear hand sends CLEAR_HAND & auto-hides popup
+    TeacherMainWindow._clear_student_hand(dummy, "192.168.0.88")
+    dummy.ctrl_sender.send.assert_called_with("CLEAR_HAND", ["192.168.0.88"], repeat=2)
+    assert hpop.isVisible() is False
+
+    hpop.close()
+    mpop.close()
+    print("[PASS 29] Teacher always-on-top FloatingHandRaisePopup, non-overlap stacking & clear lifecycle verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2033,7 +2113,8 @@ def main():
     test_26_class_chat_rate_limit_teacher_approval_and_sidebar()
     test_27_media_engine_auto_recovery_on_unexpected_crash()
     test_28_student_persistent_boot_guard_and_cast_toggle()
-    print("\n=== ALL 28 REGRESSION TESTS PASSED (v7.20 FULLY VERIFIED) ===")
+    test_29_teacher_hand_raise_floating_popup()
+    print("\n=== ALL 29 REGRESSION TESTS PASSED (v7.21 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

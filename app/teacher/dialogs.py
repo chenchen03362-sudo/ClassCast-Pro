@@ -1913,6 +1913,202 @@ class FloatingStudentMsgPopup(QFrame):
         self.dismissed.emit(self.peer_key)
 
 
+class FloatingHandRaisePopup(QFrame):
+    """Apple-style translucent always-on-top popup on Teacher desktop when a student raises hand.
+    Zero black corners, zero emoji, non-focus-stealing, with instant Remote Control / Chat / Clear Hand actions.
+    """
+
+    remote_control_requested = Signal(str)  # ip
+    open_chat_requested = Signal(str)  # ip
+    clear_hand_requested = Signal(str)  # ip
+    focus_student_requested = Signal(str)  # ip
+    dismissed = Signal(str)  # ip
+
+    SHADOW_PAD = 12
+
+    def __init__(self, ip: str, student_name: str, hand_msg: str, ts: float, parent=None):
+        super().__init__(parent)
+        self.ip = ip
+        self.student_name = student_name
+        self.hand_msg = str(hand_msg or "").strip()
+        self.setObjectName("FloatingHandCard")
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAutoFillBackground(False)
+        self.setFixedWidth(366 + self.SHADOW_PAD * 2)
+
+        self.setStyleSheet(
+            "QFrame#FloatingHandCard {"
+            "  background: transparent;"
+            "  border: none;"
+            "  font-family: 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei UI';"
+            "}"
+            "QLabel { background: transparent; color: #1D1D1F; }"
+            "QLabel#HandBadge {"
+            "  background: #FFF3E0; color: #C25E00; border: 1px solid #FFD59E;"
+            "  border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 700;"
+            "}"
+            "QPushButton#HandRemoteBtn {"
+            "  background: #007AFF; color: #FFFFFF; border: none; border-radius: 8px;"
+            "  padding: 6px 12px; font-size: 12px; font-weight: 600;"
+            "}"
+            "QPushButton#HandRemoteBtn:hover { background: #0066D6; }"
+            "QPushButton#HandChatBtn {"
+            "  background: #F2F2F7; color: #1D1D1F; border: 1px solid #E5E5EA; border-radius: 8px;"
+            "  padding: 6px 12px; font-size: 12px; font-weight: 600;"
+            "}"
+            "QPushButton#HandChatBtn:hover { background: #E5E5EA; }"
+            "QPushButton#HandClearBtn {"
+            "  background: #FFF3E0; color: #B85600; border: 1px solid #FFD59E; border-radius: 8px;"
+            "  padding: 6px 12px; font-size: 12px; font-weight: 600;"
+            "}"
+            "QPushButton#HandClearBtn:hover { background: #FFE6C2; }"
+            "QPushButton#CloseBtn {"
+            "  background: transparent; color: #8E8E93; border: none; border-radius: 10px;"
+            "  font-size: 14px; font-weight: 600; padding: 0px;"
+            "}"
+            "QPushButton#CloseBtn:hover { background: #F2F2F7; color: #1D1D1F; }"
+        )
+
+        root = QVBoxLayout(self)
+        pad = self.SHADOW_PAD
+        root.setContentsMargins(pad + 14, pad + 12, pad + 14, pad + 12)
+        root.setSpacing(8)
+
+        # Clickable header + message body area -> brings Teacher window forward & selects the student
+        self.click_area = QWidget(self)
+        self.click_area.setObjectName("HandClickArea")
+        self.click_area.setStyleSheet("QWidget#HandClickArea { background: transparent; }")
+        self.click_area.setCursor(Qt.PointingHandCursor)
+        ca_lay = QVBoxLayout(self.click_area)
+        ca_lay.setContentsMargins(0, 0, 0, 0)
+        ca_lay.setSpacing(5)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(6)
+        dot = QFrame()
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet("background: #FF9500; border-radius: 4px; border: none;")
+        hdr.addWidget(dot)
+
+        self.lbl_badge = QLabel("举手提问")
+        self.lbl_badge.setObjectName("HandBadge")
+        hdr.addWidget(self.lbl_badge)
+
+        self.lbl_sender = QLabel(student_name)
+        self.lbl_sender.setStyleSheet("font-size: 13px; font-weight: 700; color: #1D1D1F;")
+        hdr.addWidget(self.lbl_sender, 1)
+
+        self.lbl_time = QLabel(_fmt_chat_time(ts))
+        self.lbl_time.setStyleSheet("font-size: 11px; color: #86868B;")
+        hdr.addWidget(self.lbl_time)
+
+        btn_x = QPushButton("x")
+        btn_x.setObjectName("CloseBtn")
+        btn_x.setFixedSize(22, 22)
+        btn_x.setToolTip("暂时关闭提醒（学生仍保持举手状态）")
+        btn_x.clicked.connect(self._on_dismiss)
+        hdr.addWidget(btn_x)
+        ca_lay.addLayout(hdr)
+
+        self.lbl_body = QLabel()
+        self.lbl_body.setWordWrap(True)
+        self.lbl_body.setMaximumHeight(68)
+        self.lbl_body.setStyleSheet("font-size: 13px; color: #1D1D1F; padding: 2px 0px;")
+        ca_lay.addWidget(self.lbl_body)
+
+        self.lbl_sub = QLabel()
+        self.lbl_sub.setStyleSheet("font-size: 11px; color: #86868B;")
+        ca_lay.addWidget(self.lbl_sub)
+
+        root.addWidget(self.click_area)
+
+        # Quick action buttons
+        act_row = QHBoxLayout()
+        act_row.setSpacing(7)
+
+        self.btn_remote = QPushButton("远程协助")
+        self.btn_remote.setObjectName("HandRemoteBtn")
+        self.btn_remote.setCursor(Qt.PointingHandCursor)
+        self.btn_remote.setFixedHeight(30)
+        self.btn_remote.clicked.connect(self._on_remote)
+        act_row.addWidget(self.btn_remote, 1)
+
+        self.btn_chat = QPushButton("发消息")
+        self.btn_chat.setObjectName("HandChatBtn")
+        self.btn_chat.setCursor(Qt.PointingHandCursor)
+        self.btn_chat.setFixedHeight(30)
+        self.btn_chat.clicked.connect(self._on_chat)
+        act_row.addWidget(self.btn_chat, 1)
+
+        self.btn_clear = QPushButton("应答放下")
+        self.btn_clear.setObjectName("HandClearBtn")
+        self.btn_clear.setCursor(Qt.PointingHandCursor)
+        self.btn_clear.setFixedHeight(30)
+        self.btn_clear.clicked.connect(self._on_clear_hand)
+        act_row.addWidget(self.btn_clear, 1)
+
+        root.addLayout(act_row)
+
+        self.click_area.mousePressEvent = self._on_area_clicked
+        self.update_hand(ip, student_name, hand_msg, ts)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2.0), max(20.0, self.height() - pad * 2.0))
+        radius = 14.0
+        # Soft translucent Apple ambient shadow (never clips to black corners)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 10))
+        p.drawRoundedRect(rect.adjusted(-3.0, 1.5, 3.0, 6.0), radius + 3.0, radius + 3.0)
+        p.setBrush(QColor(15, 23, 42, 18))
+        p.drawRoundedRect(rect.adjusted(-1.0, 0.5, 1.0, 3.0), radius + 1.0, radius + 1.0)
+        # Crisp white rounded card with warm amber highlight border
+        p.setBrush(QColor(255, 255, 255, 253))
+        p.setPen(QPen(QColor(255, 149, 0, 170), 1.3))
+        p.drawRoundedRect(rect, radius, radius)
+
+    def update_hand(self, ip: str, student_name: str, hand_msg: str, ts: float):
+        self.ip = ip
+        self.student_name = student_name
+        self.hand_msg = str(hand_msg or "").strip()
+        self.lbl_sender.setText(student_name)
+        self.lbl_time.setText(_fmt_chat_time(ts))
+        if self.hand_msg:
+            self.lbl_body.setText(f"留言：{self.hand_msg}")
+        else:
+            self.lbl_body.setText("该同学正在举手请求老师协助")
+        self.lbl_sub.setText(f"{ip} · 单击定位机位，或点击下方快捷操作")
+        self.adjustSize()
+
+    def _on_area_clicked(self, event):
+        if event.button() == Qt.LeftButton:
+            self.focus_student_requested.emit(self.ip)
+
+    def _on_remote(self):
+        self.hide()
+        self.dismissed.emit(self.ip)
+        self.remote_control_requested.emit(self.ip)
+
+    def _on_chat(self):
+        self.hide()
+        self.dismissed.emit(self.ip)
+        self.open_chat_requested.emit(self.ip)
+
+    def _on_clear_hand(self):
+        self.hide()
+        self.dismissed.emit(self.ip)
+        self.clear_hand_requested.emit(self.ip)
+
+    def _on_dismiss(self):
+        self.hide()
+        self.dismissed.emit(self.ip)
+
+
 class TeacherChatDialog(QDialog):
     """Full 24-hour bidirectional chat dialog between Teacher and a specific Student."""
 

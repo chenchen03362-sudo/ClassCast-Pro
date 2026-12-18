@@ -71,6 +71,7 @@ from teacher.apple_theme import APPLE_MAIN_STYLE, APPLE_MENU_STYLE
 from teacher.dialogs import (
     DistributeSelectDialog,
     FileTransferProgressDialog,
+    FloatingHandRaisePopup,
     FloatingStudentMsgPopup,
     GroupingDialog,
     OpenTargetDialog,
@@ -700,6 +701,7 @@ class TeacherMainWindow(QMainWindow):
         self._sidebar_mode: str = "activity"  # "activity" or "class_chat"
         self._chat_dlgs: dict[str, TeacherChatDialog] = {}  # peer_key -> dialog
         self._floating_msgs: dict[str, FloatingStudentMsgPopup] = {}  # peer_key -> popup
+        self._floating_hands: dict[str, FloatingHandRaisePopup] = {}  # ip -> popup
         self._unread_chats: dict[str, int] = {}  # peer_key -> count
         self._active_cast_targets: list[str] | None = None
         self._active_lock_targets: list[str] | None = None
@@ -1748,6 +1750,7 @@ class TeacherMainWindow(QMainWindow):
     def _clear_student_hand(self, ip: str):
         self.ctrl_sender.send("CLEAR_HAND", [ip], repeat=2)
         self._raised_hands.discard(ip)
+        self._dismiss_hand_raise_popup(ip)
         card = self.cards.get(ip)
         if card and card.hand_raised:
             info = dict(self.http_srv.students.get(ip, {"ip": ip, "name": card.raw_name}))
@@ -4262,9 +4265,10 @@ class TeacherMainWindow(QMainWindow):
             return
         avail = screen.availableGeometry()
         y_cursor = avail.bottom() - 14
-        for pop in list(self._floating_msgs.values()):
-            if not pop.isVisible():
-                continue
+        visible_popups = [p for p in list(self._floating_hands.values()) if p.isVisible()] + [
+            p for p in list(self._floating_msgs.values()) if p.isVisible()
+        ]
+        for pop in visible_popups:
             pop.adjustSize()
             x = avail.right() - pop.width() - 16
             y = y_cursor - pop.height()
@@ -4272,6 +4276,42 @@ class TeacherMainWindow(QMainWindow):
                 y = avail.top() + 20
             pop.move(x, y)
             y_cursor = y - 10
+
+    def _show_hand_raise_popup(self, ip: str, disp_name: str, hand_msg: str):
+        ts = time.time()
+        pop = self._floating_hands.get(ip)
+        if pop is None:
+            pop = FloatingHandRaisePopup(ip, disp_name, hand_msg, ts)
+            pop.remote_control_requested.connect(self._open_remote_control)
+            pop.open_chat_requested.connect(self._open_student_chat)
+            pop.clear_hand_requested.connect(self._clear_student_hand)
+            pop.focus_student_requested.connect(self._focus_student_card)
+            pop.dismissed.connect(self._on_floating_popup_dismissed)
+            self._floating_hands[ip] = pop
+        else:
+            pop.update_hand(ip, disp_name, hand_msg, ts)
+        pop.show()
+        pop.raise_()
+        self._reposition_floating_popups()
+
+    def _dismiss_hand_raise_popup(self, ip: str):
+        pop = self._floating_hands.get(ip)
+        if pop is not None and pop.isVisible():
+            pop.hide()
+            self._reposition_floating_popups()
+
+    def _focus_student_card(self, ip: str):
+        if self.isMinimized() or not self.isVisible():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        card = self.cards.get(ip)
+        if card is not None:
+            self._on_card_clicked(ip)
+            try:
+                self.scroll.ensureWidgetVisible(card, 32, 32)
+            except Exception:
+                pass
 
     def _find_card_for_peer(self, peer_key: str, ip: str) -> StudentCard | None:
         if ip and ip in self.cards:
@@ -4438,14 +4478,23 @@ class TeacherMainWindow(QMainWindow):
             msg = str(info.get("hand_msg", "") or "").strip()
             msg_part = f"：{msg}" if msg else ""
             self._log(f"[举手] 学生举手提问：{disp_name} ({ip}){msg_part}")
+            self._show_hand_raise_popup(ip, disp_name, msg)
             self.tray.showMessage(
                 "学生举手提问",
                 f"{disp_name} ({ip}) 举手了{msg_part}",
                 QSystemTrayIcon.Information,
                 4000,
             )
+        elif hand_now and hand_before:
+            pop = self._floating_hands.get(ip)
+            if pop is not None and pop.isVisible():
+                msg = str(info.get("hand_msg", "") or "").strip()
+                if pop.student_name != disp_name or pop.hand_msg != msg:
+                    pop.update_hand(ip, disp_name, msg, time.time())
+                    self._reposition_floating_popups()
         elif not hand_now and hand_before:
             self._raised_hands.discard(ip)
+            self._dismiss_hand_raise_popup(ip)
             need_relayout = True
 
         # Remember student MAC address for Wake-on-LAN (from heartbeat or ARP)
@@ -4851,6 +4900,7 @@ class TeacherMainWindow(QMainWindow):
         for ip in dead:
             self.http_srv.students.pop(ip, None)
             self._raised_hands.discard(ip)
+            self._dismiss_hand_raise_popup(ip)
             card = self.cards.get(ip)
             if card:
                 card.set_offline()
@@ -4862,6 +4912,11 @@ class TeacherMainWindow(QMainWindow):
     def _force_quit(self):
         self._quitting = True
         self._active_cast_targets = None
+        for pop in list(self._floating_hands.values()):
+            try:
+                pop.close()
+            except Exception:
+                pass
         for pop in list(self._floating_msgs.values()):
             try:
                 pop.close()
