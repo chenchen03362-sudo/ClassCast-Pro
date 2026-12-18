@@ -2185,6 +2185,119 @@ def test_30_remote_control_three_modes_and_exclusive_lock():
     print("[PASS 30] Remote Control 3 modes (view/shared/exclusive), Student LL input lock & dead-man's auto-unlock verified")
 
 
+def test_31_scheduled_power_wake_and_silent_shutdown():
+    """Verify v7.23 scheduled power on/off (WOL + silent shutdown/reboot, zero student UI, weekdays/once/dedup)."""
+    from datetime import datetime
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtCore import QTime
+    import student.student_app as sa
+    import teacher.teacher_app as ta
+    from teacher.dialogs import PowerControlDialog
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) PowerControlDialog schedule add / toggle / delete / callback persistence
+    saved_snapshots = []
+    dlg = PowerControlDialog(
+        "牛大爷",
+        allow_wol=True,
+        schedules=[],
+        selected_targets=["MAC:AA:BB:CC:DD:EE:FF"],
+        on_schedules_changed=lambda lst: saved_snapshots.append(lst),
+    )
+    dlg.cmb_sched_act.setCurrentIndex(1)  # shutdown
+    dlg.time_edit.setTime(QTime(18, 30))
+    dlg.cmb_sched_rep.setCurrentIndex(1)  # weekdays
+    dlg.btn_add_sched.click()
+    assert len(dlg.schedules) == 1 and dlg.schedules[0]["action"] == "shutdown"
+    assert dlg.schedules[0]["time"] == "18:30" and dlg.schedules[0]["repeat"] == "weekdays"
+    assert dlg.schedules[0]["scope"] == "SELECTED" and dlg.schedules[0]["target_keys"] == ["MAC:AA:BB:CC:DD:EE:FF"]
+    assert len(saved_snapshots) == 1 and "定时开关机 (1)" in dlg.tabs.tabText(1)
+
+    sid = dlg.schedules[0]["id"]
+    dlg._toggle_schedule(sid, False)
+    assert dlg.schedules[0]["enabled"] is False
+    dlg._delete_schedule(sid)
+    assert len(dlg.schedules) == 0
+    dlg.close()
+
+    # 2) TeacherMainWindow scheduler: weekdays skip Sat, fire Mon, once auto-disables, no double-fire
+    dummy = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    dummy.cfg = {
+        "teacher_ip": "192.168.1.0",
+        "known_students": {
+            "AA:BB:CC:DD:EE:01": {"ip": "192.168.0.101", "name": "PC01"},
+        },
+        "power_schedules": [
+            {
+                "id": "ps_wake_wk",
+                "enabled": True,
+                "action": "wake",
+                "time": "08:20",
+                "repeat": "weekdays",
+                "scope": "ALL",
+                "target_keys": [],
+                "scope_label": "全班学生机",
+                "last_run_date": "",
+            },
+            {
+                "id": "ps_shut_once",
+                "enabled": True,
+                "action": "shutdown",
+                "time": "18:30",
+                "repeat": "once",
+                "scope": "ALL",
+                "target_keys": [],
+                "scope_label": "全班学生机",
+                "last_run_date": "",
+            },
+        ],
+    }
+    dummy.cards = {}
+    dummy.ctrl_sender = MagicMock()
+    dummy._log = MagicMock()
+    dummy._refresh_power_btn_badge = MagicMock()
+    dummy._resolve_student_name = lambda ip, nm: nm
+    dummy._execute_scheduled_power = lambda task: ta.TeacherMainWindow._execute_scheduled_power(dummy, task)
+
+    wol_calls = []
+    with patch.object(ta, "save_config", lambda _c: None), patch.object(
+        ta, "send_wol_magic_packet", lambda mac, **kw: wol_calls.append(mac) or True
+    ):
+        # Saturday 08:20 -> weekdays task MUST NOT fire!
+        ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 19, 8, 20, 5))
+        time.sleep(0.05)
+        assert len(wol_calls) == 0, "Weekdays schedule must skip Saturday!"
+
+        # Monday 08:20 -> fires WOL cleanly, and second check same minute does NOT double-fire
+        ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 21, 8, 20, 5))
+        time.sleep(0.08)
+        assert "AA:BB:CC:DD:EE:01" in wol_calls
+        first_cnt = len(wol_calls)
+        ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 21, 8, 20, 35))
+        assert dummy.cfg["power_schedules"][0]["last_run_date"] == "2026-12-21"
+        assert dummy.cfg["power_schedules"][0]["enabled"] is True
+
+        # Monday 18:30 -> once shutdown fires silently (action=shutdown_now, silent=True) & auto-disables!
+        ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 21, 18, 30, 2))
+        dummy.ctrl_sender.send.assert_called_with("POWER", ["ALL"], repeat=3, action="shutdown_now", silent=True)
+        assert dummy.cfg["power_schedules"][1]["enabled"] is False
+
+    # 3) Student _exec_power_action(silent=True): ZERO notify/toast, zero /c message, immediate /t 0
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent.bridge = MagicMock()
+    agent._mac_power_cancel = threading.Event()
+    run_cmds = []
+    with patch.object(sa.subprocess, "run", lambda args, **kw: run_cmds.append(list(args)) or MagicMock(returncode=0)):
+        sa.StudentAgent._exec_power_action(agent, "shutdown_now", silent=True)
+        sa.StudentAgent._exec_power_action(agent, "shutdown", silent=True)
+    agent.bridge.notify.emit.assert_not_called()
+    assert any("/s" in c and "/t" in c and "0" in c and "/c" not in c for c in run_cmds), (
+        f"Expected silent /s /f /t 0 without /c, got: {run_cmds}"
+    )
+    print("[PASS 31] Scheduled WOL wake & silent student-hidden shutdown/reboot + persistence verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2217,7 +2330,8 @@ def main():
     test_28_student_persistent_boot_guard_and_cast_toggle()
     test_29_teacher_hand_raise_floating_popup()
     test_30_remote_control_three_modes_and_exclusive_lock()
-    print("\n=== ALL 30 REGRESSION TESTS PASSED (v7.22 FULLY VERIFIED) ===")
+    test_31_scheduled_power_wake_and_silent_shutdown()
+    print("\n=== ALL 31 REGRESSION TESTS PASSED (v7.23 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

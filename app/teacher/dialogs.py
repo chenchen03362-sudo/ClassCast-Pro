@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QTimeEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -1130,22 +1131,44 @@ class OpenTargetDialog(QDialog):
 
 
 class PowerControlDialog(QDialog):
-    """Classroom power actions: immediate/10s shutdown, immediate/10s reboot, abort, and Wake-on-LAN."""
+    """Classroom power actions: immediate/10s shutdown/reboot, WOL, and teacher-side silent scheduled power on/off."""
 
-    def __init__(self, scope_text: str, allow_wol: bool = True, parent=None):
+    def __init__(
+        self,
+        scope_text: str,
+        allow_wol: bool = True,
+        parent=None,
+        schedules: list[dict] | None = None,
+        selected_targets: list[str] | None = None,
+        on_schedules_changed=None,
+    ):
         super().__init__(parent)
         self.chosen_action: str = ""
-        self.setWindowTitle(f"电源控制 - {scope_text}")
-        self.resize(440, 310 if allow_wol else 260)
+        self._scope_text = scope_text
+        self._selected_targets = list(selected_targets or [])
+        self._on_schedules_changed = on_schedules_changed
+        self.schedules: list[dict] = copy.deepcopy(schedules) if isinstance(schedules, list) else []
+
+        self.setWindowTitle(f"电源控制与定时开关机 - {scope_text}")
+        self.resize(560, 440)
         self.setStyleSheet(DARK_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
+        root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
-        lbl = QLabel(f"目标范围：<b>{scope_text}</b><br>请选择要执行的电源操作（立即执行将强制关闭未保存程序）：")
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, 1)
+
+        # ---- Tab 1: Immediate Power Control ----
+        tab_now = QWidget()
+        now_lay = QVBoxLayout(tab_now)
+        now_lay.setContentsMargins(12, 12, 12, 12)
+        now_lay.setSpacing(10)
+
+        lbl = QLabel(f"目标范围：<b>{scope_text}</b><br>请选择要执行的即时电源操作（立即执行将强制关闭未保存程序）：")
         lbl.setWordWrap(True)
-        root.addWidget(lbl)
+        now_lay.addWidget(lbl)
 
         row_now = QHBoxLayout()
         btn_shut_now = QPushButton("立即关机")
@@ -1156,7 +1179,7 @@ class PowerControlDialog(QDialog):
         btn_reb_now.clicked.connect(lambda: self._pick("reboot_now"))
         row_now.addWidget(btn_shut_now)
         row_now.addWidget(btn_reb_now)
-        root.addLayout(row_now)
+        now_lay.addLayout(row_now)
 
         row_10s = QHBoxLayout()
         btn_shut_10 = QPushButton("10秒倒计时关机")
@@ -1165,25 +1188,241 @@ class PowerControlDialog(QDialog):
         btn_reb_10.clicked.connect(lambda: self._pick("reboot"))
         row_10s.addWidget(btn_shut_10)
         row_10s.addWidget(btn_reb_10)
-        root.addLayout(row_10s)
+        now_lay.addLayout(row_10s)
 
         btn_abort = QPushButton("取消倒计时关机 / 重启")
         btn_abort.clicked.connect(lambda: self._pick("abort"))
-        root.addWidget(btn_abort)
+        now_lay.addWidget(btn_abort)
 
         if allow_wol:
             btn_wol = QPushButton("远程开机 (网络唤醒 WOL)...")
             btn_wol.setObjectName("PrimaryBtn")
             btn_wol.clicked.connect(lambda: self._pick("open_wol"))
-            root.addWidget(btn_wol)
+            now_lay.addWidget(btn_wol)
 
-        root.addStretch()
+        now_lay.addStretch()
+        self.tabs.addTab(tab_now, "即时开关机")
+
+        # ---- Tab 2: Silent Scheduled Power On/Off ----
+        tab_sched = QWidget()
+        sc_lay = QVBoxLayout(tab_sched)
+        sc_lay.setContentsMargins(12, 12, 12, 12)
+        sc_lay.setSpacing(10)
+
+        hint = QLabel(
+            "定时任务仅保存在教师端后台运行，学生端不会显示任何提示、图标或倒计时弹窗。"
+            "到点后自动静默发送网络唤醒 (WOL) 开机或直接静默关机/重启。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            "QLabel { background: #F5F5F7; color: #515154; border: 1px solid #E5E5EA; "
+            "border-radius: 8px; padding: 8px 10px; font-size: 12px; }"
+        )
+        sc_lay.addWidget(hint)
+
+        add_box = QFrame()
+        add_box.setObjectName("SchedAddBox")
+        add_box.setStyleSheet(
+            "QFrame#SchedAddBox { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 10px; }"
+        )
+        ab_lay = QVBoxLayout(add_box)
+        ab_lay.setContentsMargins(10, 10, 10, 10)
+        ab_lay.setSpacing(8)
+
+        row_f1 = QHBoxLayout()
+        row_f1.setSpacing(8)
+        self.cmb_sched_act = QComboBox()
+        self.cmb_sched_act.addItem("定时开机 (WOL)", "wake")
+        self.cmb_sched_act.addItem("定时关机 (静默)", "shutdown")
+        self.cmb_sched_act.addItem("定时重启 (静默)", "reboot")
+        row_f1.addWidget(self.cmb_sched_act, 2)
+
+        self.time_edit = QTimeEdit()
+        self.time_edit.setDisplayFormat("HH:mm")
+        self.time_edit.setTime(QTime(18, 0))
+        self.time_edit.setFixedWidth(92)
+        self.time_edit.setStyleSheet(
+            "QTimeEdit { background: #FFFFFF; color: #1D1D1F; border: 1px solid #D2D2D7; "
+            "border-radius: 7px; padding: 5px 8px; font-size: 13px; font-weight: 600; }"
+        )
+        row_f1.addWidget(self.time_edit)
+
+        self.cmb_sched_rep = QComboBox()
+        self.cmb_sched_rep.addItem("每天", "daily")
+        self.cmb_sched_rep.addItem("工作日 (周一至周五)", "weekdays")
+        self.cmb_sched_rep.addItem("仅执行一次", "once")
+        row_f1.addWidget(self.cmb_sched_rep, 2)
+        ab_lay.addLayout(row_f1)
+
+        row_f2 = QHBoxLayout()
+        row_f2.setSpacing(8)
+        lbl_sc = QLabel("作用范围：")
+        lbl_sc.setStyleSheet("color: #6E6E73; font-size: 12px;")
+        row_f2.addWidget(lbl_sc)
+
+        self.cmb_sched_scope = QComboBox()
+        self.cmb_sched_scope.addItem("全班学生机", "ALL")
+        if self._selected_targets:
+            self.cmb_sched_scope.addItem(f"指定机位：{scope_text}", "SELECTED")
+            self.cmb_sched_scope.setCurrentIndex(1)
+        row_f2.addWidget(self.cmb_sched_scope, 1)
+
+        self.btn_add_sched = QPushButton("添加定时任务")
+        self.btn_add_sched.setObjectName("PrimaryBtn")
+        self.btn_add_sched.clicked.connect(self._add_schedule)
+        row_f2.addWidget(self.btn_add_sched)
+        ab_lay.addLayout(row_f2)
+
+        sc_lay.addWidget(add_box)
+
+        self.sched_scroll = QScrollArea()
+        self.sched_scroll.setWidgetResizable(True)
+        self.sched_scroll.setStyleSheet(
+            "QScrollArea { background: #FBFBFD; border: 1px solid #E5E5EA; border-radius: 10px; }"
+        )
+        self.sched_host = QWidget()
+        self.sched_host.setObjectName("SchedHost")
+        self.sched_host.setStyleSheet("QWidget#SchedHost { background: transparent; }")
+        self.sched_list_lay = QVBoxLayout(self.sched_host)
+        self.sched_list_lay.setContentsMargins(8, 8, 8, 8)
+        self.sched_list_lay.setSpacing(6)
+        self.sched_scroll.setWidget(self.sched_host)
+        sc_lay.addWidget(self.sched_scroll, 1)
+
+        self.tabs.addTab(tab_sched, "定时开关机")
+        self._render_schedules()
+
         row_close = QHBoxLayout()
+        self.lbl_sched_summary = QLabel()
+        self.lbl_sched_summary.setStyleSheet("color: #6E6E73; font-size: 12px;")
+        row_close.addWidget(self.lbl_sched_summary)
         row_close.addStretch()
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(self.reject)
         row_close.addWidget(btn_close)
         root.addLayout(row_close)
+        self._update_summary()
+
+    def _emit_schedules_changed(self):
+        self._update_summary()
+        if callable(self._on_schedules_changed):
+            try:
+                self._on_schedules_changed(copy.deepcopy(self.schedules))
+            except Exception:
+                pass
+
+    def _update_summary(self):
+        active = sum(1 for s in self.schedules if s.get("enabled", True))
+        self.lbl_sched_summary.setText(f"当前已启用 {active} 条定时开关机任务（学生端全程静默无显示）")
+        self.tabs.setTabText(1, f"定时开关机 ({active})" if active > 0 else "定时开关机")
+
+    def _add_schedule(self):
+        act = str(self.cmb_sched_act.currentData() or "shutdown")
+        t_str = self.time_edit.time().toString("HH:mm")
+        rep = str(self.cmb_sched_rep.currentData() or "daily")
+        scope = str(self.cmb_sched_scope.currentData() or "ALL")
+        item = {
+            "id": f"ps_{uuid.uuid4().hex[:8]}",
+            "enabled": True,
+            "action": act,
+            "time": t_str,
+            "repeat": rep,
+            "scope": scope,
+            "target_keys": list(self._selected_targets) if scope == "SELECTED" else [],
+            "scope_label": self._scope_text if scope == "SELECTED" else "全班学生机",
+            "last_run_date": "",
+        }
+        self.schedules.append(item)
+        self.schedules.sort(key=lambda x: (str(x.get("time") or ""), str(x.get("action") or "")))
+        self._render_schedules()
+        self._emit_schedules_changed()
+
+    def _toggle_schedule(self, sid: str, checked: bool):
+        for s in self.schedules:
+            if s.get("id") == sid:
+                s["enabled"] = bool(checked)
+                if checked:
+                    s["last_run_date"] = ""
+                break
+        self._emit_schedules_changed()
+
+    def _delete_schedule(self, sid: str):
+        self.schedules = [s for s in self.schedules if s.get("id") != sid]
+        self._render_schedules()
+        self._emit_schedules_changed()
+
+    def _render_schedules(self):
+        while self.sched_list_lay.count():
+            it = self.sched_list_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+        if not self.schedules:
+            empty = QLabel("暂无定时开关机任务，可在上方设置时间并点击「添加定时任务」。")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet("color: #8E8E93; font-size: 12px; padding: 28px 8px;")
+            self.sched_list_lay.addWidget(empty)
+            self.sched_list_lay.addStretch()
+            return
+
+        act_meta = {
+            "wake": ("开机", "#E8F8EE", "#1B7F3A", "#B7E7C7"),
+            "shutdown": ("关机", "#FFECEB", "#C82319", "#FFC6C2"),
+            "reboot": ("重启", "#FFF3E0", "#B85600", "#FFD59E"),
+        }
+        rep_meta = {"daily": "每天", "weekdays": "工作日", "once": "仅一次"}
+
+        for s in self.schedules:
+            sid = str(s.get("id") or "")
+            act = str(s.get("action") or "shutdown")
+            lbl_txt, bg, fg, bd = act_meta.get(act, ("关机", "#FFECEB", "#C82319", "#FFC6C2"))
+            rep_txt = rep_meta.get(str(s.get("repeat") or "daily"), "每天")
+            sc_lbl = str(s.get("scope_label") or "全班学生机")
+            t_str = str(s.get("time") or "18:00")
+
+            row_card = QFrame()
+            row_card.setObjectName("SchedRowCard")
+            row_card.setStyleSheet(
+                "QFrame#SchedRowCard { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 9px; }"
+            )
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(10, 7, 10, 7)
+            rl.setSpacing(8)
+
+            chk = QCheckBox()
+            chk.setChecked(bool(s.get("enabled", True)))
+            chk.toggled.connect(lambda c, _id=sid: self._toggle_schedule(_id, c))
+            rl.addWidget(chk)
+
+            badge = QLabel(lbl_txt)
+            badge.setStyleSheet(
+                f"background: {bg}; color: {fg}; border: 1px solid {bd}; border-radius: 6px; "
+                "padding: 2px 7px; font-size: 11px; font-weight: 700;"
+            )
+            rl.addWidget(badge)
+
+            lbl_time = QLabel(t_str)
+            lbl_time.setStyleSheet("font-size: 14px; font-weight: 700; color: #1D1D1F; min-width: 46px;")
+            rl.addWidget(lbl_time)
+
+            lbl_desc = QLabel(f"{rep_txt} · {sc_lbl}")
+            lbl_desc.setStyleSheet("font-size: 12px; color: #515154;")
+            rl.addWidget(lbl_desc, 1)
+
+            btn_del = QPushButton("删除")
+            btn_del.setFixedHeight(26)
+            btn_del.setStyleSheet(
+                "QPushButton { background: transparent; color: #FF3B30; border: 1px solid #FFD1CE; "
+                "border-radius: 6px; padding: 2px 10px; font-size: 11px; font-weight: 600; }"
+                "QPushButton:hover { background: #FFECEB; }"
+            )
+            btn_del.clicked.connect(lambda _=False, _id=sid: self._delete_schedule(_id))
+            rl.addWidget(btn_del)
+            self.sched_list_lay.addWidget(row_card)
+
+        self.sched_list_lay.addStretch()
 
     def _pick(self, act: str):
         self.chosen_action = act

@@ -884,9 +884,10 @@ class TeacherMainWindow(QMainWindow):
         bar1.addWidget(self.wol_btn)
 
         self.power_btn = QPushButton("关机/重启")
-        self.power_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、取消倒计时")
+        self.power_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、定时静默开关机")
         self.power_btn.clicked.connect(self._power_menu)
         bar1.addWidget(self.power_btn)
+        self._refresh_power_btn_badge()
 
         self.upd_btn = QPushButton("更新学生端")
         self.upd_btn.setToolTip("向选中（或全班）学生机一键推送最新学生端完整安装与开机自启")
@@ -3904,15 +3905,177 @@ class TeacherMainWindow(QMainWindow):
         self._relayout_cards()
         self._refresh_online_label()
 
+    def _refresh_power_btn_badge(self):
+        if not hasattr(self, "power_btn"):
+            return
+        scheds = self.cfg.get("power_schedules") or []
+        active = [s for s in scheds if isinstance(s, dict) and s.get("enabled", True)]
+        if active:
+            self.power_btn.setText(f"关机/重启 ({len(active)})")
+            act_map = {"wake": "定时开机", "shutdown": "定时关机", "reboot": "定时重启"}
+            lines = [
+                f"- {s.get('time', '')} {act_map.get(s.get('action', ''), '定时')} ({s.get('scope_label', '全班学生机')})"
+                for s in active[:8]
+            ]
+            self.power_btn.setToolTip(
+                "支持立即关机/重启与定时静默开关机（学生端无任何显示）\n当前已启用定时任务：\n" + "\n".join(lines)
+            )
+        else:
+            self.power_btn.setText("关机/重启")
+            self.power_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、定时静默开关机")
+
+    def _save_power_schedules(self, schedules: list[dict]):
+        self.cfg["power_schedules"] = list(schedules)
+        save_config(self.cfg)
+        self._refresh_power_btn_badge()
+        active = sum(1 for s in schedules if s.get("enabled", True))
+        self._log(f"[定时开关机] 已更新定时电源计划：共 {len(schedules)} 条（已启用 {active} 条，学生端静默无提示）。")
+
+    def _check_power_schedules(self, now_dt: datetime | None = None):
+        scheds = self.cfg.get("power_schedules")
+        if not isinstance(scheds, list) or not scheds:
+            return
+        now = now_dt or datetime.now()
+        today_str = now.strftime("%Y-%m-%d")
+        hhmm = now.strftime("%H:%M")
+        wday = now.weekday()  # 0=Mon .. 6=Sun
+        changed = False
+        to_run: list[dict] = []
+
+        for s in scheds:
+            if not isinstance(s, dict) or not s.get("enabled", True):
+                continue
+            if str(s.get("time") or "") != hhmm:
+                continue
+            if str(s.get("last_run_date") or "") == today_str:
+                continue
+            rep = str(s.get("repeat") or "daily")
+            if rep == "weekdays" and wday >= 5:
+                continue
+            s["last_run_date"] = today_str
+            if rep == "once":
+                s["enabled"] = False
+            changed = True
+            to_run.append(dict(s))
+
+        if changed:
+            save_config(self.cfg)
+            self._refresh_power_btn_badge()
+        for task in to_run:
+            self._execute_scheduled_power(task)
+
+    def _execute_scheduled_power(self, task: dict):
+        act = str(task.get("action") or "shutdown")
+        scope = str(task.get("scope") or "ALL")
+        target_keys = [str(k) for k in (task.get("target_keys") or [])]
+        scope_label = str(task.get("scope_label") or "全班学生机")
+        t_str = str(task.get("time") or "")
+
+        if act == "wake":
+            teacher_ip = self.cfg.get("teacher_ip", "")
+            online_ips = {k for k, c in self.cards.items() if c.online}
+            online_macs = {normalize_mac(c.mac) for c in self.cards.values() if c.online and c.mac}
+            want_macs = {k[4:] for k in target_keys if k.startswith("MAC:")}
+            want_ips = {k for k in target_keys if not k.startswith("MAC:")}
+
+            wol_targets: dict[str, tuple[str, list[str]]] = {}  # mac -> (name, extra_broadcasts)
+            for k, card in self.cards.items():
+                mac = normalize_mac(card.mac)
+                if not mac or card.online:
+                    continue
+                if scope == "SELECTED" and (mac not in want_macs and card.ip not in want_ips and k not in want_ips):
+                    continue
+                extra = []
+                if card.ip and card.ip.count(".") == 3:
+                    ps = card.ip.split(".")
+                    extra.append(f"{ps[0]}.{ps[1]}.{ps[2]}.255")
+                wol_targets[mac] = (card.student_name, extra)
+
+            for raw_mac, rec in (self.cfg.get("known_students") or {}).items():
+                mac = normalize_mac(raw_mac)
+                if not mac or mac in online_macs or mac in wol_targets:
+                    continue
+                last_ip = str(rec.get("ip") or "")
+                if last_ip and last_ip in online_ips:
+                    continue
+                if scope == "SELECTED" and (mac not in want_macs and last_ip not in want_ips):
+                    continue
+                extra = []
+                if last_ip and last_ip.count(".") == 3:
+                    ps = last_ip.split(".")
+                    extra.append(f"{ps[0]}.{ps[1]}.{ps[2]}.255")
+                disp = self._resolve_student_name(last_ip, str(rec.get("name") or mac))
+                wol_targets[mac] = (disp, extra)
+
+            if not wol_targets:
+                self._log(f"[定时开机 {t_str}] 目标范围（{scope_label}）当前没有需要唤醒的离线学生机。")
+                return
+
+            def _send_wol_bursts():
+                for burst in range(2):
+                    for mac, (_nm, extra) in list(wol_targets.items()):
+                        try:
+                            send_wol_magic_packet(mac, local_ip=teacher_ip, extra_broadcasts=extra)
+                        except Exception:
+                            pass
+                    if burst == 0:
+                        time.sleep(1.2)
+
+            threading.Thread(target=_send_wol_bursts, daemon=True).start()
+            names_preview = [nm for nm, _ in list(wol_targets.values())[:5]]
+            self._log(
+                f"[定时开机 {t_str}] 已静默发送网络唤醒 (WOL) 魔术包 -> 共 {len(wol_targets)} 台："
+                f"{', '.join(names_preview)}{' 等' if len(wol_targets) > 5 else ''}"
+            )
+            return
+
+        # Scheduled silent shutdown / reboot: NEVER show any prompt/toast on student PC!
+        power_act = "reboot_now" if act == "reboot" else "shutdown_now"
+        act_cn = "定时重启" if act == "reboot" else "定时关机"
+        if scope == "ALL":
+            send_targets = ["ALL"]
+        else:
+            want_macs = {k[4:] for k in target_keys if k.startswith("MAC:")}
+            want_ips = {k for k in target_keys if not k.startswith("MAC:")}
+            send_targets = []
+            for k, card in self.cards.items():
+                if not card.online:
+                    continue
+                mac = normalize_mac(card.mac)
+                if (mac and mac in want_macs) or (card.ip in want_ips) or (k in want_ips):
+                    send_targets.append(card.ip)
+            if not send_targets:
+                self._log(f"[{act_cn} {t_str}] 目标范围（{scope_label}）当前无在线学生机，已跳过。")
+                return
+
+        self.ctrl_sender.send("POWER", send_targets, repeat=3, action=power_act, silent=True)
+        self._log(f"[{act_cn} {t_str}] 已向【{scope_label}】静默下发{act_cn}指令（学生端无显示）。")
+
     def _power_menu(self, targets_override: list[str] | None = None):
         targets = targets_override if isinstance(targets_override, list) else self._get_targets()
         if targets == ["ALL"]:
             scope = "全班在线学生机"
-        elif len(targets) == 1 and targets[0] in self.cards:
-            scope = self.cards[targets[0]].student_name
+            sched_targets: list[str] = []
         else:
-            scope = f"{len(targets)} 台学生机"
-        dlg = PowerControlDialog(scope, allow_wol=(targets == ["ALL"]), parent=self)
+            if len(targets) == 1 and targets[0] in self.cards:
+                scope = self.cards[targets[0]].student_name
+            else:
+                scope = f"{len(targets)} 台学生机"
+            sched_targets = []
+            for k in targets:
+                c = self.cards.get(k)
+                if c is not None and c.mac:
+                    sched_targets.append(f"MAC:{normalize_mac(c.mac)}")
+                else:
+                    sched_targets.append(str(k))
+        dlg = PowerControlDialog(
+            scope,
+            allow_wol=(targets == ["ALL"]),
+            parent=self,
+            schedules=self.cfg.get("power_schedules", []),
+            selected_targets=sched_targets,
+            on_schedules_changed=self._save_power_schedules,
+        )
         if dlg.exec() != QDialog.Accepted or not dlg.chosen_action:
             return
         act = dlg.chosen_action
@@ -4897,6 +5060,7 @@ class TeacherMainWindow(QMainWindow):
 
     def _tick(self):
         self._update_keep_awake()
+        self._check_power_schedules()
         # Announce teacher HTTP address so newly booted student PCs auto-discover teacher IP
         self.ctrl_sender.send(
             "TEACHER_HELLO",

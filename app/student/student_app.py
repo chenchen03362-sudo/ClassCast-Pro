@@ -8362,26 +8362,34 @@ class StudentAgent:
 
         if cmd == "POWER":
             act = str(msg.get("action") or "")
-            threading.Thread(target=self._exec_power_action, args=(act,), daemon=True).start()
+            silent = bool(msg.get("silent", False))
+            threading.Thread(target=self._exec_power_action, args=(act, silent), daemon=True).start()
             return
 
-    def _exec_power_action(self, act: str):
+    def _exec_power_action(self, act: str, silent: bool = False):
         if IS_MAC:
             if act == "abort":
                 self._mac_power_cancel.set()
-                self.bridge.notify.emit("电源控制", "教师端已取消倒计时关机/重启。")
+                if not silent:
+                    self.bridge.notify.emit("电源控制", "教师端已取消倒计时关机/重启。")
                 return
             self._mac_power_cancel.clear()
             if act == "shutdown":
-                self.bridge.notify.emit("10秒倒计时关机", "教师端已下发关机指令，Mac 将在 10 秒后自动关机。")
-                if self._mac_power_cancel.wait(10.0):
-                    return
-                act = "shutdown_now"
+                if silent:
+                    act = "shutdown_now"
+                else:
+                    self.bridge.notify.emit("10秒倒计时关机", "教师端已下发关机指令，Mac 将在 10 秒后自动关机。")
+                    if self._mac_power_cancel.wait(10.0):
+                        return
+                    act = "shutdown_now"
             elif act == "reboot":
-                self.bridge.notify.emit("10秒倒计时重启", "教师端已下发重启指令，Mac 将在 10 秒后自动重启。")
-                if self._mac_power_cancel.wait(10.0):
-                    return
-                act = "reboot_now"
+                if silent:
+                    act = "reboot_now"
+                else:
+                    self.bridge.notify.emit("10秒倒计时重启", "教师端已下发重启指令，Mac 将在 10 秒后自动重启。")
+                    if self._mac_power_cancel.wait(10.0):
+                        return
+                    act = "reboot_now"
             try:
                 if act == "shutdown_now":
                     subprocess.run(["osascript", "-e", 'tell app "System Events" to shut down'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
@@ -8402,7 +8410,8 @@ class StudentAgent:
                 subprocess.run([sd_exe, "/a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4, creationflags=cf)
             except Exception:
                 pass
-            self.bridge.notify.emit("电源控制", "教师端已取消倒计时关机/重启。")
+            if not silent:
+                self.bridge.notify.emit("电源控制", "教师端已取消倒计时关机/重启。")
             return
 
         # Clear any previously scheduled countdown first so Windows never rejects with error 1190
@@ -8412,9 +8421,9 @@ class StudentAgent:
             pass
 
         cmd_args = None
-        if act == "shutdown_now":
+        if act == "shutdown_now" or (silent and act == "shutdown"):
             cmd_args = [sd_exe, "/s", "/f", "/t", "0"]
-        elif act == "reboot_now":
+        elif act == "reboot_now" or (silent and act == "reboot"):
             cmd_args = [sd_exe, "/r", "/f", "/t", "0"]
         elif act == "shutdown":
             self.bridge.notify.emit("10秒倒计时关机", "教师端已下发关机指令，电脑将在 10 秒后自动关机。")
