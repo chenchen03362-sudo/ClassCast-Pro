@@ -98,8 +98,10 @@ from common.win_integration import (
     get_app_icon_path,
     is_admin,
     is_autostart_registered,
+    is_student_maintenance_active,
     register_autostart_task,
     remove_legacy_run_key,
+    write_student_maintenance_flag,
 )
 
 WH_KEYBOARD_LL = 13
@@ -5338,6 +5340,18 @@ def _make_dock_vector_icon(kind: str, color_hex: str = "#1D1D1F", size: int = 16
             p.setPen(Qt.NoPen)
             p.setBrush(QColor("#FF3B30"))
             p.drawEllipse(QRectF(s * 0.68, s * 0.06, s * 0.28, s * 0.28))
+    elif kind == "cast":
+        # Minimal monitor with play triangle (broadcast view toggle)
+        p.drawRoundedRect(QRectF(s * 0.12, s * 0.16, s * 0.76, s * 0.52), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.36, s * 0.82), QPointF(s * 0.64, s * 0.82))
+        p.drawLine(QPointF(s * 0.50, s * 0.68), QPointF(s * 0.50, s * 0.82))
+        tri = QPolygonF([
+            QPointF(s * 0.43, s * 0.31),
+            QPointF(s * 0.43, s * 0.53),
+            QPointF(s * 0.61, s * 0.42),
+        ])
+        p.setBrush(QColor(color_hex))
+        p.drawPolygon(tri)
     elif kind == "dock":
         # Minimal rounded window with top header bar
         p.drawRoundedRect(QRectF(s * 0.16, s * 0.18, s * 0.68, s * 0.64), 3.0, 3.0)
@@ -5617,6 +5631,7 @@ class StudentEdgeDockBar(QWidget):
     class_chat_clicked = Signal()
     homework_clicked = Signal()
     group_clicked = Signal()
+    cast_toggle_clicked = Signal()
     note_clicked = Signal()
     settings_clicked = Signal()
     position_changed = Signal(str)  # top | left | right | float | hidden
@@ -5653,6 +5668,8 @@ class StudentEdgeDockBar(QWidget):
         self._group_name: str = ""
         self._group_color: str = "#1D1D1F"
         self._free_team_active: bool = False
+        self._cast_available: bool = False
+        self._cast_viewing: bool = False
         self._saved_x: int = int(saved_x)
         self._saved_y: int = int(saved_y)
         # Immutable anchor center along the docked border (ONLY updated on init or user drag -> ZERO tuck/reveal drift!)
@@ -5678,6 +5695,7 @@ class StudentEdgeDockBar(QWidget):
         self._root_lay.setSpacing(0)
 
         self._container: QWidget | None = None
+        self.btn_cast_toggle: QPushButton | None = None
         self.btn_group: QPushButton | None = None
         self.btn_hand: QPushButton | None = None
         self.btn_class_chat: QPushButton | None = None
@@ -5730,6 +5748,8 @@ class StudentEdgeDockBar(QWidget):
             p.setPen(Qt.NoPen)
             if (self._unread_count + self._class_unread_count + self._group_unread_count) > 0:
                 p.setBrush(QColor("#FF3B30"))
+            elif self._cast_available and not self._cast_viewing:
+                p.setBrush(QColor("#007AFF"))
             elif self._hand_raised:
                 p.setBrush(QColor("#1D1D1F"))
             else:
@@ -5793,6 +5813,7 @@ class StudentEdgeDockBar(QWidget):
             else:
                 w.setFixedSize(10, 76)
             w.setCursor(Qt.PointingHandCursor)
+            self.btn_cast_toggle = None
             self.btn_group = None
             self.btn_hand = None
             self.btn_class_chat = None
@@ -5830,6 +5851,7 @@ class StudentEdgeDockBar(QWidget):
             btn_exp.setToolTip("展开学生悬浮快捷栏（可自由拖动）")
             btn_exp.clicked.connect(lambda: self.set_collapsed(False))
             lay.addWidget(btn_exp)
+            self.btn_cast_toggle = None
             self.btn_group = None
             self.btn_hand = None
             self.btn_class_chat = None
@@ -5843,6 +5865,35 @@ class StudentEdgeDockBar(QWidget):
             grip.setToolTip("按住自由拖动位置，拖到屏幕边缘自动吸附收起")
             lay.addWidget(grip, 0, Qt.AlignCenter)
 
+            # 0. Teacher Cast Toggle pill (shown whenever Teacher is broadcasting in non-locked mode!)
+            if self._cast_available:
+                if self._cast_viewing:
+                    self.btn_cast_toggle = _DragFriendlyButton("关闭投屏", w, dock_owner=self)
+                    self.btn_cast_toggle.setIcon(_make_dock_vector_icon("cast", "#1D1D1F", 15))
+                    self.btn_cast_toggle.setStyleSheet(
+                        "QPushButton { background: rgba(0, 0, 0, 0.075); color: #1D1D1F; border: none; "
+                        "border-radius: 13px; padding: 3px 11px; font-family: 'Microsoft YaHei UI'; "
+                        "font-size: 12px; font-weight: 600; }"
+                        "QPushButton:hover { background: rgba(0, 0, 0, 0.125); }"
+                    )
+                    self.btn_cast_toggle.setToolTip("暂时关闭老师投屏画面，随时可点击重新开启")
+                else:
+                    self.btn_cast_toggle = _DragFriendlyButton("开启投屏", w, dock_owner=self)
+                    self.btn_cast_toggle.setIcon(_make_dock_vector_icon("cast", "#FFFFFF", 15))
+                    self.btn_cast_toggle.setStyleSheet(
+                        "QPushButton { background: #007AFF; color: #FFFFFF; border: none; "
+                        "border-radius: 13px; padding: 3px 12px; font-family: 'Microsoft YaHei UI'; "
+                        "font-size: 12px; font-weight: 700; }"
+                        "QPushButton:hover { background: #0066D6; }"
+                    )
+                    self.btn_cast_toggle.setToolTip("老师正在投屏，点击重新开启投屏画面")
+                self.btn_cast_toggle.setFixedHeight(28)
+                self.btn_cast_toggle.setIconSize(QSize(15, 15))
+                self.btn_cast_toggle.clicked.connect(self.cast_toggle_clicked.emit)
+                lay.addWidget(self.btn_cast_toggle)
+            else:
+                self.btn_cast_toggle = None
+
             # Group & Teammate Chat / Free Teaming pill (shown whenever grouped OR free teaming is active)
             if self._group_name or self._free_team_active:
                 base_lbl = self._group_name if self._group_name else "去组队"
@@ -5851,10 +5902,11 @@ class StudentEdgeDockBar(QWidget):
                 self.btn_group.setIcon(
                     _make_dock_vector_icon("group", "#1D1D1F", 15, badge_dot=(self._group_unread_count > 0))
                 )
+                self.btn_group.setFixedHeight(28)
                 self.btn_group.setIconSize(QSize(15, 15))
                 self.btn_group.setStyleSheet(
                     "QPushButton { background: rgba(0, 0, 0, 0.055); color: #1D1D1F; border: none; "
-                    "border-radius: 14px; padding: 6px 11px; font-family: 'Microsoft YaHei UI'; "
+                    "border-radius: 13px; padding: 3px 11px; font-family: 'Microsoft YaHei UI'; "
                     "font-size: 12px; font-weight: 600; }"
                     "QPushButton:hover { background: rgba(0, 0, 0, 0.095); }"
                 )
@@ -6353,6 +6405,16 @@ class StudentEdgeDockBar(QWidget):
         self._rebuild_contents()
         self._realign_to_anchor_if_visible()
 
+    def set_cast_toggle_state(self, available: bool, viewing: bool):
+        avail_b = bool(available)
+        view_b = bool(viewing)
+        if avail_b == self._cast_available and view_b == self._cast_viewing:
+            return
+        self._cast_available = avail_b
+        self._cast_viewing = view_b
+        self._rebuild_contents()
+        self._realign_to_anchor_if_visible()
+
     def _apply_visibility_and_geometry(self, initial: bool = False):
         if self.suppressed or not self.enabled_by_user:
             self.hide()
@@ -6582,10 +6644,13 @@ class StudentAgent:
         self.teacher_http = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
 
         self.casting = False
+        self.teacher_casting = False
+        self.cast_hidden_by_student = False
         self.cast_locked = False
         self.cast_params: dict = {}
         self.mpv_proc: subprocess.Popen | None = None
         self.pcm_player: PcmAudioPlayer | None = None
+        self._guard_proc: subprocess.Popen | None = None
         self.is_wifi: bool = False
         self._force_wifi_stream: bool = False
         self._mpv_safe_mode: bool = False
@@ -6674,6 +6739,10 @@ class StudentAgent:
         threading.Thread(target=self._heartbeat_loop, daemon=True).start()
         if getattr(sys, "frozen", False):
             threading.Thread(target=self._ensure_clean_autostart, daemon=True).start()
+            self._spawn_or_check_guard()
+            self._guard_timer = QTimer()
+            self._guard_timer.timeout.connect(self._spawn_or_check_guard)
+            self._guard_timer.start(3000)
 
         # Watchdog for forced fullscreen casting (300ms active foreground + anti-switch enforcement)
         self._wd_timer = QTimer()
@@ -6694,10 +6763,32 @@ class StudentAgent:
 
     def _ensure_clean_autostart(self):
         try:
-            reg, _ = is_autostart_registered(STUDENT_TASK_NAME)
-            if not reg:
+            # Always ensure Student boot scheduled task is installed with PT1M repeating watchdog & RestartOnFailure!
+            if is_admin():
                 register_autostart_task(STUDENT_TASK_NAME, Path(sys.executable), highest=True)
+            else:
+                reg, _ = is_autostart_registered(STUDENT_TASK_NAME)
+                if not reg:
+                    register_autostart_task(STUDENT_TASK_NAME, Path(sys.executable), highest=False)
             remove_legacy_run_key("ClassCastStudent")
+        except Exception:
+            pass
+
+    def _spawn_or_check_guard(self):
+        """Maintain lightweight companion --guard process so killing Student in Task Manager auto-restarts in ~1.2s."""
+        if not getattr(sys, "frozen", False) or is_student_maintenance_active():
+            return
+        try:
+            if self._guard_proc is not None and self._guard_proc.poll() is None:
+                return
+            cf = (subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) if IS_WIN else 0
+            self._guard_proc = subprocess.Popen(
+                [sys.executable, "--guard", str(os.getpid())],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=cf,
+            )
         except Exception:
             pass
 
@@ -6855,6 +6946,7 @@ class StudentAgent:
         self.dock_bar.chat_clicked.connect(self._open_chat_dialog)
         self.dock_bar.homework_clicked.connect(self._open_submit_box_manual)
         self.dock_bar.group_clicked.connect(self._show_my_group_info)
+        self.dock_bar.cast_toggle_clicked.connect(self._toggle_student_cast_view)
         self.dock_bar.note_clicked.connect(self._prompt_student_note)
         self.dock_bar.settings_clicked.connect(self._open_student_settings)
         self.dock_bar.position_changed.connect(self._on_dock_pos_changed)
@@ -7167,6 +7259,11 @@ class StudentAgent:
             f"{self.computer_name} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
         )
         menu = QMenu()
+        self.act_cast_toggle = QAction("关闭老师投屏", self.app)
+        self.act_cast_toggle.setVisible(False)
+        self.act_cast_toggle.triggered.connect(self._toggle_student_cast_view)
+        menu.addAction(self.act_cast_toggle)
+
         self.act_hand = QAction("✋ 举手提问 (Ctrl+Alt+H)", self.app)
         self.act_hand.triggered.connect(self._toggle_raise_hand)
         menu.addAction(self.act_hand)
@@ -7239,8 +7336,36 @@ class StudentAgent:
             f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]{hand_tag}\n"
             f"{self.computer_name}{note_tag} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
         )
+        if hasattr(self, "act_cast_toggle"):
+            can_toggle = bool(self.teacher_casting and not self.cast_locked)
+            self.act_cast_toggle.setVisible(can_toggle)
+            self.act_cast_toggle.setText("关闭老师投屏" if self.casting else "重新开启老师投屏")
         if hasattr(self, "dock_bar") and self.dock_bar is not None:
             self.dock_bar.set_hand_state(self.hand_raised)
+            self.dock_bar.set_cast_toggle_state(
+                available=bool(self.teacher_casting and not self.cast_locked),
+                viewing=bool(self.casting),
+            )
+
+    def _toggle_student_cast_view(self):
+        """Allow student to close or re-open Teacher's live broadcast window anytime (when not forced-fullscreen locked)."""
+        if not self.teacher_casting or self.cast_locked:
+            return
+        if self.casting:
+            self.cast_hidden_by_student = True
+            self.casting = False
+            self._kill_mpv()
+            self.state_text = "在线(已关投屏)"
+            self._refresh_tray_labels()
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.1,), daemon=True).start()
+        else:
+            self.cast_hidden_by_student = False
+            self.casting = True
+            self._mpv_fail_times.clear()
+            self.state_text = "收看投屏(小窗)"
+            self._launch_mpv()
+            self._refresh_tray_labels()
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
 
     def _toggle_raise_hand(self):
         if self.hand_raised:
@@ -7498,18 +7623,35 @@ class StudentAgent:
         self.mpv_proc = None
 
     def _cast_watchdog(self):
+        # Safety net: if teacher PC crashed/went offline for >18 heartbeats (~20s), release cast state cleanly
+        if (self.casting or getattr(self, "teacher_casting", False)) and self._hb_fail_count >= 18:
+            self.teacher_casting = False
+            self.cast_hidden_by_student = False
+            self.casting = False
+            self.cast_locked = False
+            self._uninstall_cast_lock_hook()
+            self._kill_mpv()
+            self.state_text = "在线"
+            if getattr(self, "dock_bar", None) is not None:
+                self.dock_bar.set_suppressed(False)
+                self.dock_bar.set_cast_toggle_state(False, False)
+            if hasattr(self, "act_cast_toggle"):
+                self.act_cast_toggle.setVisible(False)
+            return
+
         if self.casting:
-            # Safety net: if teacher PC crashed/went offline for >18 heartbeats (~20s), release cast cleanly
-            if self._hb_fail_count >= 18:
-                self.casting = False
-                self.cast_locked = False
-                self._uninstall_cast_lock_hook()
-                self._kill_mpv()
-                self.state_text = "在线"
-                if getattr(self, "dock_bar", None) is not None:
-                    self.dock_bar.set_suppressed(False)
-                return
             if self.mpv_proc is None or self.mpv_proc.poll() is not None:
+                # If Teacher is casting in free-window mode (not locked) and student clicked the window 'X' button
+                # (mpv exits cleanly with returncode == 0), RESPECT student's choice instead of forcing reopen!
+                if self.mpv_proc is not None and (not self.cast_locked) and self.mpv_proc.returncode == 0:
+                    self.cast_hidden_by_student = True
+                    self.casting = False
+                    self._kill_mpv()
+                    self.state_text = "在线(已关投屏)"
+                    self._refresh_tray_labels()
+                    self._show_toast("已关闭投屏画面", "老师仍在投屏中，随时点击悬浮栏「开启投屏」可重新观看。")
+                    threading.Thread(target=self._push_heartbeat_soon, args=(0.15,), daemon=True).start()
+                    return
                 # Auto self-heal on laptops & safety release if stream repeatedly dies:
                 # - 2 rapid exits in 15s -> fall back to Wi-Fi 1.8M + universal software mode
                 # - 5 rapid exits in 20s -> release cast & fullscreen lock so student is NEVER trapped!
@@ -7518,6 +7660,8 @@ class StudentAgent:
                     self._mpv_fail_times.append(now_t)
                     recent_20 = [t for t in self._mpv_fail_times if now_t - t <= 20.0]
                     if len(recent_20) >= 5:
+                        self.teacher_casting = False
+                        self.cast_hidden_by_student = False
                         self.casting = False
                         self.cast_locked = False
                         self._uninstall_cast_lock_hook()
@@ -7526,6 +7670,9 @@ class StudentAgent:
                         self._mpv_fail_times.clear()
                         if getattr(self, "dock_bar", None) is not None:
                             self.dock_bar.set_suppressed(False)
+                            self.dock_bar.set_cast_toggle_state(False, False)
+                        if hasattr(self, "act_cast_toggle"):
+                            self.act_cast_toggle.setVisible(False)
                         threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
                         return
                     recent_15 = [t for t in recent_20 if now_t - t <= 15.0]
@@ -7572,17 +7719,30 @@ class StudentAgent:
         if cmd == "START_CAST":
             self.overlay.hide()
             self._mpv_fail_times.clear()
-            self.casting = True
-            self.cast_locked = bool(msg.get("force_fullscreen", True))
+            was_teacher_casting = self.teacher_casting
+            new_locked = bool(msg.get("force_fullscreen", True))
+            self.teacher_casting = True
+            self.cast_locked = new_locked
             self.cast_params = msg
-            self.state_text = "收看投屏(锁屏)" if self.cast_locked else "收看投屏(小窗)"
-            if getattr(self, "dock_bar", None) is not None:
-                self.dock_bar.set_suppressed(self.cast_locked)
-            self._launch_mpv()
+            if new_locked or (not was_teacher_casting) or (not self.cast_hidden_by_student):
+                self.cast_hidden_by_student = False
+                self.casting = True
+                self.state_text = "收看投屏(锁屏)" if self.cast_locked else "收看投屏(小窗)"
+                if getattr(self, "dock_bar", None) is not None:
+                    self.dock_bar.set_suppressed(self.cast_locked)
+                self._launch_mpv()
+            else:
+                self.casting = False
+                self.state_text = "在线(已关投屏)"
+                if getattr(self, "dock_bar", None) is not None:
+                    self.dock_bar.set_suppressed(False)
+            self._refresh_tray_labels()
             threading.Thread(target=self._push_heartbeat_soon, args=(0.8,), daemon=True).start()
             return
 
         if cmd == "STOP_CAST":
+            self.teacher_casting = False
+            self.cast_hidden_by_student = False
             self.casting = False
             self.cast_locked = False
             self._uninstall_cast_lock_hook()
@@ -7590,10 +7750,13 @@ class StudentAgent:
             self.state_text = "在线"
             if getattr(self, "dock_bar", None) is not None:
                 self.dock_bar.set_suppressed(False)
+            self._refresh_tray_labels()
             threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
             return
 
         if cmd == "LOCK_SCREEN":
+            self.teacher_casting = False
+            self.cast_hidden_by_student = False
             self.casting = False
             self.cast_locked = False
             self._uninstall_cast_lock_hook()
@@ -7601,6 +7764,9 @@ class StudentAgent:
             self.state_text = "黑屏安静"
             if getattr(self, "dock_bar", None) is not None:
                 self.dock_bar.set_suppressed(True)
+                self.dock_bar.set_cast_toggle_state(False, False)
+            if hasattr(self, "act_cast_toggle"):
+                self.act_cast_toggle.setVisible(False)
             self.overlay.show_lock(msg.get("text", "请专注听讲"), msg.get("unlock_password", "admin"))
             threading.Thread(target=self._push_heartbeat_soon, args=(0.3,), daemon=True).start()
             return
@@ -8286,6 +8452,7 @@ class StudentAgent:
             if last_err is not None:
                 raise last_err
             if setup_exe.exists() and setup_exe.stat().st_size > 1_000_000:
+                write_student_maintenance_flag()
                 cf = SUBPROCESS_FLAGS
                 subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)
         except Exception as e:
@@ -8392,7 +8559,73 @@ class StudentAgent:
             time.sleep(1.0)
 
 
+def _run_guard_loop(parent_pid: int) -> None:
+    """Lightweight companion process (--guard <pid>): waits on Student main process and immediately relaunches
+    it (~1.2s) if a student kills it in Task Manager, while stepping aside cleanly during official update/uninstall.
+    """
+    guard_mutex = acquire_single_instance("ClassCastProStudentGuardInstance")
+    if guard_mutex is None:
+        sys.exit(0)
+    try:
+        if IS_WIN:
+            k32 = ctypes.windll.kernel32
+            SYNCHRONIZE = 0x00100000
+            WAIT_TIMEOUT = 0x00000102
+            h_proc = k32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+            if h_proc:
+                try:
+                    while True:
+                        rc = k32.WaitForSingleObject(h_proc, 500)
+                        if rc != WAIT_TIMEOUT:
+                            break
+                        if is_student_maintenance_active():
+                            return
+                finally:
+                    k32.CloseHandle(h_proc)
+            else:
+                time.sleep(1.0)
+        else:
+            while True:
+                if is_student_maintenance_active():
+                    return
+                try:
+                    os.kill(int(parent_pid), 0)
+                except OSError:
+                    break
+                time.sleep(0.5)
+
+        if is_student_maintenance_active():
+            return
+        time.sleep(1.2)
+        if is_student_maintenance_active():
+            return
+
+        exe = Path(sys.executable)
+        if getattr(sys, "frozen", False) and exe.exists():
+            cf = (
+                subprocess.CREATE_NO_WINDOW
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            ) if IS_WIN else 0
+            subprocess.Popen(
+                [str(exe)],
+                cwd=str(exe.parent),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=cf,
+            )
+    except Exception:
+        pass
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--guard":
+        try:
+            _run_guard_loop(int(sys.argv[2]))
+        except Exception:
+            pass
+        sys.exit(0)
     if IS_WIN:
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClassCast.Pro.Student.4")

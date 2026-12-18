@@ -11,6 +11,45 @@ TEACHER_TASK_NAME = "ClassCastProTeacher"
 STUDENT_TASK_NAME = "ClassCastProStudent"
 
 
+def get_student_maintenance_flag_path() -> Path:
+    """Shared maintenance marker path so official installer/updater/uninstaller stops the student guard cleanly."""
+    if os.name == "nt":
+        pd = os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE") or ""
+        if pd:
+            return Path(pd) / "ClassCastPro" / "student_maintenance.flag"
+    return Path(tempfile.gettempdir()) / "classcast_student_maintenance.flag"
+
+
+def write_student_maintenance_flag() -> Path:
+    p = get_student_maintenance_flag_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(int(__import__("time").time())), encoding="utf-8")
+        return p
+    except Exception:
+        fb = Path(tempfile.gettempdir()) / "classcast_student_maintenance.flag"
+        try:
+            fb.write_text(str(int(__import__("time").time())), encoding="utf-8")
+        except Exception:
+            pass
+        return fb
+
+
+def is_student_maintenance_active(max_age_sec: float = 45.0) -> bool:
+    import time as _t
+    now = _t.time()
+    cands = [get_student_maintenance_flag_path(), Path(tempfile.gettempdir()) / "classcast_student_maintenance.flag"]
+    for p in cands:
+        try:
+            if p.exists():
+                age = abs(now - p.stat().st_mtime)
+                if age <= max_age_sec:
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def is_admin() -> bool:
     if os.name == "nt":
         try:
@@ -120,6 +159,7 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
             plist_path.parent.mkdir(parents=True, exist_ok=True)
             label = plist_path.stem
             target = str(exe_path.resolve())
+            keep_alive = "<true/>" if task_name == STUDENT_TASK_NAME else "<false/>"
             plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -133,7 +173,7 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <false/>
+  {keep_alive}
 </dict>
 </plist>
 """
@@ -167,17 +207,41 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>"""
 
+    is_student_task = (task_name == STUDENT_TASK_NAME)
+    triggers_xml = (
+        """  <Triggers>
+    <LogonTrigger>
+      <Repetition>
+        <Interval>PT1M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>"""
+        if is_student_task
+        else """  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>"""
+    )
+    restart_xml = (
+        """    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+"""
+        if is_student_task
+        else ""
+    )
+
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>ClassCast Pro 电子教室系统开机自启服务 ({_xml_esc(task_name)})</Description>
     <Author>ClassCast Classroom Systems</Author>
   </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
+{triggers_xml}
   <Principals>
 {principal_xml}
   </Principals>
@@ -195,7 +259,7 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
     <WakeToRun>false</WakeToRun>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>5</Priority>
-  </Settings>
+{restart_xml}  </Settings>
   <Actions Context="Author">
     <Exec>
       <Command>{_xml_esc(exe_str)}</Command>

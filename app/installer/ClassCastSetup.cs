@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ClassCast Classroom Systems")]
 [assembly: AssemblyProduct("ClassCast Pro 高清多媒体电子教室系统")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 ClassCast Classroom Systems")]
-[assembly: AssemblyVersion("7.19.0.0")]
-[assembly: AssemblyFileVersion("7.19.0.0")]
+[assembly: AssemblyVersion("7.20.0.0")]
+[assembly: AssemblyFileVersion("7.20.0.0")]
 
 namespace ClassCastSetup
 {
@@ -33,7 +33,7 @@ namespace ClassCastSetup
 
 #if ROLE_TEACHER
         public const bool IsTeacher = true;
-        public const string RoleTitle = "ClassCast Pro 教师端 v7.19";
+        public const string RoleTitle = "ClassCast Pro 教师端 v7.20";
         public const string SubFolder = "Teacher";
         public const string ExeName = "ClassCast教师端.exe";
         public const string TaskName = "ClassCastProTeacher";
@@ -41,7 +41,7 @@ namespace ClassCastSetup
         public const string ShortcutName = "ClassCast Pro 教师端";
 #else
         public const bool IsTeacher = false;
-        public const string RoleTitle = "ClassCast Pro 学生端 v7.19";
+        public const string RoleTitle = "ClassCast Pro 学生端 v7.20";
         public const string SubFolder = "Student";
         public const string ExeName = "ClassCast学生端.exe";
         public const string TaskName = "ClassCastProStudent";
@@ -73,8 +73,42 @@ namespace ClassCastSetup
             return Path.Combine(local, "Programs", "ClassCastPro", SubFolder);
         }
 
+        private static string MaintenanceFlagPath()
+        {
+            string pd = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            if (!string.IsNullOrEmpty(pd))
+                return Path.Combine(pd, "ClassCastPro", "student_maintenance.flag");
+            return Path.Combine(Path.GetTempPath(), "classcast_student_maintenance.flag");
+        }
+
+        public static void SetMaintenanceFlag(bool active)
+        {
+            string[] paths = new[] { MaintenanceFlagPath(), Path.Combine(Path.GetTempPath(), "classcast_student_maintenance.flag") };
+            foreach (string p in paths)
+            {
+                try
+                {
+                    if (active)
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(p));
+                        File.WriteAllText(p, DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), Encoding.UTF8);
+                    }
+                    else if (File.Exists(p))
+                    {
+                        File.Delete(p);
+                    }
+                }
+                catch { }
+            }
+        }
+
         public static void StopRunningProcesses(string targetDir)
         {
+            if (!IsTeacher)
+            {
+                SetMaintenanceFlag(true);
+                RunHidden("schtasks.exe", "/End /TN \"" + TaskName + "\"", 5000);
+            }
             string[] matchNames = IsTeacher
                 ? new[] { "ClassCast教师端", "ClassCastTeacher", "teacher_app" }
                 : new[] { "ClassCast学生端", "ClassCastStudent", "student_app" };
@@ -199,13 +233,24 @@ namespace ClassCastSetup
             {
                 string escExe = exePath.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
                 string escDir = workDir.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;");
+                string triggersXml = IsTeacher
+                    ? "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\r\n"
+                    : "  <Triggers>\r\n" +
+                      "    <LogonTrigger>\r\n" +
+                      "      <Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition>\r\n" +
+                      "      <Enabled>true</Enabled>\r\n" +
+                      "    </LogonTrigger>\r\n" +
+                      "  </Triggers>\r\n";
+                string restartXml = IsTeacher
+                    ? ""
+                    : "    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>\r\n";
                 string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
                     "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
                     "  <RegistrationInfo>\r\n" +
                     "    <Description>ClassCast Pro 电子教室开机自启服务 (" + TaskName + ")</Description>\r\n" +
                     "    <Author>ClassCast Classroom Systems</Author>\r\n" +
                     "  </RegistrationInfo>\r\n" +
-                    "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\r\n" +
+                    triggersXml +
                     "  <Principals>\r\n" +
                     "    <Principal id=\"Author\">\r\n" +
                     "      <GroupId>S-1-5-32-545</GroupId>\r\n" +
@@ -226,6 +271,7 @@ namespace ClassCastSetup
                     "    <WakeToRun>false</WakeToRun>\r\n" +
                     "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
                     "    <Priority>5</Priority>\r\n" +
+                    restartXml +
                     "  </Settings>\r\n" +
                     "  <Actions Context=\"Author\">\r\n" +
                     "    <Exec>\r\n" +
@@ -374,9 +420,9 @@ namespace ClassCastSetup
                 ConfigureFirewall();
             }
 
-            if (autoStart)
+            if (autoStart || !IsTeacher)
             {
-                if (onProgress != null) onProgress(88, "正在配置 Windows 计划任务开机自启...");
+                if (onProgress != null) onProgress(88, "正在配置 Windows 计划任务开机自启与底层守护...");
                 RegisterAutoStart(mainExe, installDir);
             }
 
@@ -408,6 +454,7 @@ namespace ClassCastSetup
             }
 
             RegisterUninstaller(installDir, mainExe, uninstExe);
+            if (!IsTeacher) SetMaintenanceFlag(false);
             if (onProgress != null) onProgress(100, "安装完成！");
         }
 
@@ -416,6 +463,7 @@ namespace ClassCastSetup
             string dir = Path.GetDirectoryName(Application.ExecutablePath);
             StopRunningProcesses(dir);
             RunHidden("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F");
+            if (!IsTeacher) SetMaintenanceFlag(true);
             try
             {
                 string stLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), TaskName + ".lnk");

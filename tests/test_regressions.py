@@ -1910,6 +1910,99 @@ def test_27_media_engine_auto_recovery_on_unexpected_crash():
     print("[PASS 27] MediaEngine casting & recording auto-recovery on abrupt crash + unexpected_eof detection verified")
 
 
+def test_28_student_persistent_boot_guard_and_cast_toggle():
+    """Verify v7.20 Student underlying persistence + cast close/reopen toggle:
+    1) ClassCastSetup.cs & win_integration.py configure Student boot LogonTrigger with PT1M repeating watchdog & RestartOnFailure.
+    2) Maintenance flag cleanly signals official update/uninstall so --guard steps aside.
+    3) StudentEdgeDockBar renders '关闭投屏' when watching and Apple Blue '开启投屏' when closed by student.
+    4) StudentAgent respects student clicking 'X' on free-window mpv (returncode==0 -> pauses cast without forced reopen),
+       and _toggle_student_cast_view() cleanly closes & re-opens broadcast until Teacher sends STOP_CAST!
+    """
+    import common.win_integration as wi
+    import student.student_app as sa
+
+    # 1) Static verification of persistent boot + 1-min watchdog XML in installer & win_integration
+    cs_src = (ROOT / "app" / "installer" / "ClassCastSetup.cs").read_text(encoding="utf-8")
+    wi_src = (ROOT / "app" / "common" / "win_integration.py").read_text(encoding="utf-8")
+    assert "<Interval>PT1M</Interval>" in cs_src and "<RestartOnFailure>" in cs_src
+    assert "<Interval>PT1M</Interval>" in wi_src and "<RestartOnFailure>" in wi_src
+    assert "SetMaintenanceFlag" in cs_src and "is_student_maintenance_active" in wi_src
+
+    # 2) Maintenance flag round-trip (then clean up immediately)
+    flag_p = wi.write_student_maintenance_flag()
+    try:
+        assert wi.is_student_maintenance_active(max_age_sec=30.0) is True
+    finally:
+        try:
+            flag_p.unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            (Path(tempfile.gettempdir()) / "classcast_student_maintenance.flag").unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # 3) StudentEdgeDockBar cast toggle pill states
+    dock = sa.StudentEdgeDockBar(position="top", enabled=True, auto_hide=False)
+    assert dock.btn_cast_toggle is None
+    dock.set_cast_toggle_state(available=True, viewing=True)
+    assert dock.btn_cast_toggle is not None and dock.btn_cast_toggle.text() == "关闭投屏"
+    dock.set_cast_toggle_state(available=True, viewing=False)
+    assert dock.btn_cast_toggle is not None and dock.btn_cast_toggle.text() == "开启投屏"
+    dock.set_cast_toggle_state(available=False, viewing=False)
+    assert dock.btn_cast_toggle is None
+    dock.close()
+
+    # 4) StudentAgent close via X (returncode==0) + toggle reopen + toggle close + Teacher STOP_CAST
+    agent = MagicMock(spec=sa.StudentAgent)
+    agent.casting = False
+    agent.teacher_casting = False
+    agent.cast_hidden_by_student = False
+    agent.cast_locked = False
+    agent.cast_params = {}
+    agent.state_text = "在线"
+    agent._hb_fail_count = 0
+    agent._mpv_fail_times = collections.deque(maxlen=6)
+    agent._force_wifi_stream = False
+    agent._mpv_safe_mode = False
+    agent.overlay = MagicMock()
+    agent.overlay.isVisible.return_value = False
+    agent.dock_bar = MagicMock()
+    agent.act_cast_toggle = MagicMock()
+    agent.remote_srv = MagicMock()
+
+    # Teacher starts free-window cast
+    sa.StudentAgent._handle_cmd_ui(agent, {"cmd": "START_CAST", "force_fullscreen": False, "stream_url": "http://10.0.0.1:12345/live.ts"})
+    assert agent.teacher_casting is True and agent.casting is True and agent.cast_hidden_by_student is False
+    agent._launch_mpv.assert_called_once()
+
+    # Student closes mpv window via 'X' (exit code 0) -> watchdog MUST NOT force-reopen!
+    closed_mpv = MagicMock()
+    closed_mpv.poll.return_value = 0
+    closed_mpv.returncode = 0
+    agent.mpv_proc = closed_mpv
+    agent._launch_mpv.reset_mock()
+    sa.StudentAgent._cast_watchdog(agent)
+    assert agent.casting is False and agent.cast_hidden_by_student is True and agent.teacher_casting is True
+    agent._launch_mpv.assert_not_called()
+
+    # Student clicks '开启投屏' -> immediately reopens!
+    sa.StudentAgent._toggle_student_cast_view(agent)
+    assert agent.casting is True and agent.cast_hidden_by_student is False
+    agent._launch_mpv.assert_called_once()
+
+    # Student clicks '关闭投屏' -> immediately closes!
+    agent._kill_mpv.reset_mock()
+    sa.StudentAgent._toggle_student_cast_view(agent)
+    assert agent.casting is False and agent.cast_hidden_by_student is True
+    agent._kill_mpv.assert_called_once()
+
+    # Teacher stops cast -> resets everything cleanly
+    sa.StudentAgent._handle_cmd_ui(agent, {"cmd": "STOP_CAST"})
+    assert agent.teacher_casting is False and agent.casting is False and agent.cast_hidden_by_student is False
+    print("[PASS 28] Student boot PT1M watchdog, maintenance flag & cast close/reopen toggle verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -1939,7 +2032,8 @@ def main():
     test_25_chat_auto_receive_non_c_drive_and_rich_previews()
     test_26_class_chat_rate_limit_teacher_approval_and_sidebar()
     test_27_media_engine_auto_recovery_on_unexpected_crash()
-    print("\n=== ALL 27 REGRESSION TESTS PASSED (v7.19 FULLY VERIFIED) ===")
+    test_28_student_persistent_boot_guard_and_cast_toggle()
+    print("\n=== ALL 28 REGRESSION TESTS PASSED (v7.20 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
