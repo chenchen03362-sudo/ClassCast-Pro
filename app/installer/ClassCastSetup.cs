@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ClassCast Classroom Systems")]
 [assembly: AssemblyProduct("ClassCast Pro 高清多媒体电子教室系统")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 ClassCast Classroom Systems")]
-[assembly: AssemblyVersion("7.23.0.0")]
-[assembly: AssemblyFileVersion("7.23.0.0")]
+[assembly: AssemblyVersion("7.24.0.0")]
+[assembly: AssemblyFileVersion("7.24.0.0")]
 
 namespace ClassCastSetup
 {
@@ -33,7 +33,7 @@ namespace ClassCastSetup
 
 #if ROLE_TEACHER
         public const bool IsTeacher = true;
-        public const string RoleTitle = "ClassCast Pro 教师端 v7.23";
+        public const string RoleTitle = "ClassCast Pro 教师端 v7.24";
         public const string SubFolder = "Teacher";
         public const string ExeName = "ClassCast教师端.exe";
         public const string TaskName = "ClassCastProTeacher";
@@ -41,7 +41,7 @@ namespace ClassCastSetup
         public const string ShortcutName = "ClassCast Pro 教师端";
 #else
         public const bool IsTeacher = false;
-        public const string RoleTitle = "ClassCast Pro 学生端 v7.23";
+        public const string RoleTitle = "ClassCast Pro 学生端 v7.24";
         public const string SubFolder = "Student";
         public const string ExeName = "ClassCast学生端.exe";
         public const string TaskName = "ClassCastProStudent";
@@ -463,7 +463,12 @@ namespace ClassCastSetup
             string dir = Path.GetDirectoryName(Application.ExecutablePath);
             StopRunningProcesses(dir);
             RunHidden("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F");
-            if (!IsTeacher) SetMaintenanceFlag(true);
+            if (!IsTeacher)
+            {
+                // Clean up any synced Student local scheduled power tasks (ClassCastProPower_*)
+                RunHidden("powershell.exe", "-NoProfile -NonInteractive -Command \"Get-ScheduledTask -TaskName 'ClassCastProPower_*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue\"");
+                SetMaintenanceFlag(true);
+            }
             try
             {
                 string stLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), TaskName + ".lnk");

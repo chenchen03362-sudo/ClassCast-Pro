@@ -707,6 +707,7 @@ class TeacherMainWindow(QMainWindow):
         self._active_lock_targets: list[str] | None = None
         self._demo_student_ip: str | None = None
         self._resync_ts: dict[str, float] = {}
+        self._power_sched_sync_ts: dict[str, float] = {}
         self._quitting = False
 
         hw_dir_str = self.cfg.get("homework_dir", "").strip()
@@ -3926,10 +3927,38 @@ class TeacherMainWindow(QMainWindow):
 
     def _save_power_schedules(self, schedules: list[dict]):
         self.cfg["power_schedules"] = list(schedules)
+        ver = str(int(time.time() * 1000))
+        self.cfg["power_schedules_ver"] = ver
         save_config(self.cfg)
         self._refresh_power_btn_badge()
+        self._broadcast_power_schedules(["ALL"])
         active = sum(1 for s in schedules if s.get("enabled", True))
-        self._log(f"[定时开关机] 已更新定时电源计划：共 {len(schedules)} 条（已启用 {active} 条，学生端静默无提示）。")
+        if active == 0:
+            self._log("[定时开关机] 已取消全部定时任务并同步清除所有有线学生端本地计划。")
+        else:
+            self._log(
+                f"[定时开关机] 已保存并同步 {active} 条定时计划至有线台式学生端本地执行（笔记本与 Wi-Fi 设备自动豁免，学生端全程静默无显示）。"
+            )
+
+    def _broadcast_power_schedules(self, targets: list[str]):
+        scheds = self.cfg.get("power_schedules") or []
+        ver = str(self.cfg.get("power_schedules_ver") or "")
+        # Push a compact copy to student machines so each wired desktop registers/updates/cancels its own local OS tasks
+        payload = [
+            {
+                "id": str(s.get("id") or ""),
+                "enabled": bool(s.get("enabled", True)),
+                "action": str(s.get("action") or "shutdown"),
+                "time": str(s.get("time") or "18:00"),
+                "repeat": str(s.get("repeat") or "weekdays"),
+                "days": list(s.get("days") or []),
+                "scope": str(s.get("scope") or "ALL"),
+                "target_keys": list(s.get("target_keys") or []),
+            }
+            for s in scheds
+            if isinstance(s, dict)
+        ]
+        self.ctrl_sender.send("SYNC_POWER_SCHEDULES", targets, repeat=2, schedules=payload, ver=ver)
 
     def _check_power_schedules(self, now_dt: datetime | None = None):
         scheds = self.cfg.get("power_schedules")
@@ -3950,8 +3979,14 @@ class TeacherMainWindow(QMainWindow):
             if str(s.get("last_run_date") or "") == today_str:
                 continue
             rep = str(s.get("repeat") or "daily")
-            if rep == "weekdays" and wday >= 5:
-                continue
+            if rep != "once":
+                raw_days = s.get("days")
+                if isinstance(raw_days, list) and raw_days:
+                    allowed = {int(d) for d in raw_days if isinstance(d, (int, float)) and 0 <= int(d) <= 6}
+                else:
+                    allowed = {0, 1, 2, 3, 4} if rep == "weekdays" else {0, 1, 2, 3, 4, 5, 6}
+                if wday not in allowed:
+                    continue
             s["last_run_date"] = today_str
             if rep == "once":
                 s["enabled"] = False
@@ -3959,16 +3994,31 @@ class TeacherMainWindow(QMainWindow):
             to_run.append(dict(s))
 
         if changed:
+            if any(str(t.get("repeat") or "") == "once" for t in to_run):
+                self.cfg["power_schedules_ver"] = str(int(time.time() * 1000))
             save_config(self.cfg)
             self._refresh_power_btn_badge()
         for task in to_run:
             self._execute_scheduled_power(task)
 
+    def _is_exempt_laptop_or_wifi(self, ip: str = "", mac: str = "") -> bool:
+        """True if this student is known to be a laptop or on Wi-Fi (strictly exempt from scheduled power on/off)."""
+        if ip and hasattr(self, "http_srv") and self.http_srv is not None:
+            st = (getattr(self.http_srv, "students", None) or {}).get(ip) or {}
+            if st.get("is_laptop") or st.get("is_wifi"):
+                return True
+        norm_m = normalize_mac(mac) if mac else ""
+        if norm_m:
+            rec = (self.cfg.get("known_students") or {}).get(norm_m) or {}
+            if rec.get("is_laptop") or rec.get("is_wifi"):
+                return True
+        return False
+
     def _execute_scheduled_power(self, task: dict):
         act = str(task.get("action") or "shutdown")
         scope = str(task.get("scope") or "ALL")
         target_keys = [str(k) for k in (task.get("target_keys") or [])]
-        scope_label = str(task.get("scope_label") or "全班学生机")
+        scope_label = str(task.get("scope_label") or "全班有线台式机")
         t_str = str(task.get("time") or "")
 
         if act == "wake":
@@ -3983,6 +4033,8 @@ class TeacherMainWindow(QMainWindow):
                 mac = normalize_mac(card.mac)
                 if not mac or card.online:
                     continue
+                if self._is_exempt_laptop_or_wifi(card.ip, mac):
+                    continue
                 if scope == "SELECTED" and (mac not in want_macs and card.ip not in want_ips and k not in want_ips):
                     continue
                 extra = []
@@ -3994,6 +4046,8 @@ class TeacherMainWindow(QMainWindow):
             for raw_mac, rec in (self.cfg.get("known_students") or {}).items():
                 mac = normalize_mac(raw_mac)
                 if not mac or mac in online_macs or mac in wol_targets:
+                    continue
+                if rec.get("is_laptop") or rec.get("is_wifi"):
                     continue
                 last_ip = str(rec.get("ip") or "")
                 if last_ip and last_ip in online_ips:
@@ -4008,7 +4062,7 @@ class TeacherMainWindow(QMainWindow):
                 wol_targets[mac] = (disp, extra)
 
             if not wol_targets:
-                self._log(f"[定时开机 {t_str}] 目标范围（{scope_label}）当前没有需要唤醒的离线学生机。")
+                self._log(f"[定时开机 {t_str}] 目标范围（{scope_label}）当前没有需要唤醒的离线有线台式机（笔记本与 Wi-Fi 已自动跳过）。")
                 return
 
             def _send_wol_bursts():
@@ -4024,32 +4078,34 @@ class TeacherMainWindow(QMainWindow):
             threading.Thread(target=_send_wol_bursts, daemon=True).start()
             names_preview = [nm for nm, _ in list(wol_targets.values())[:5]]
             self._log(
-                f"[定时开机 {t_str}] 已静默发送网络唤醒 (WOL) 魔术包 -> 共 {len(wol_targets)} 台："
+                f"[定时开机 {t_str}] 已向有线台式机静默发送网络唤醒 (WOL) 魔术包 -> 共 {len(wol_targets)} 台："
                 f"{', '.join(names_preview)}{' 等' if len(wol_targets) > 5 else ''}"
             )
             return
 
-        # Scheduled silent shutdown / reboot: NEVER show any prompt/toast on student PC!
+        # Scheduled silent shutdown / reboot:
+        # v7.24+ wired desktops execute locally via Windows Task Scheduler even when Teacher PC is off.
+        # Teacher also sends silent POWER to eligible online wired desktops (skipping laptops & Wi-Fi!) as backup / for <v7.24 PCs.
         power_act = "reboot_now" if act == "reboot" else "shutdown_now"
         act_cn = "定时重启" if act == "reboot" else "定时关机"
-        if scope == "ALL":
-            send_targets = ["ALL"]
-        else:
-            want_macs = {k[4:] for k in target_keys if k.startswith("MAC:")}
-            want_ips = {k for k in target_keys if not k.startswith("MAC:")}
-            send_targets = []
-            for k, card in self.cards.items():
-                if not card.online:
-                    continue
-                mac = normalize_mac(card.mac)
-                if (mac and mac in want_macs) or (card.ip in want_ips) or (k in want_ips):
-                    send_targets.append(card.ip)
-            if not send_targets:
-                self._log(f"[{act_cn} {t_str}] 目标范围（{scope_label}）当前无在线学生机，已跳过。")
-                return
+        want_macs = {k[4:] for k in target_keys if k.startswith("MAC:")}
+        want_ips = {k for k in target_keys if not k.startswith("MAC:")}
+        send_targets = []
+        for k, card in self.cards.items():
+            if not card.online:
+                continue
+            mac = normalize_mac(card.mac)
+            if self._is_exempt_laptop_or_wifi(card.ip, mac):
+                continue
+            if scope == "SELECTED" and not ((mac and mac in want_macs) or (card.ip in want_ips) or (k in want_ips)):
+                continue
+            send_targets.append(card.ip)
+        if not send_targets:
+            self._log(f"[{act_cn} {t_str}] 目标范围（{scope_label}）当前无在线有线台式机（笔记本与 Wi-Fi 已自动豁免）。")
+            return
 
         self.ctrl_sender.send("POWER", send_targets, repeat=3, action=power_act, silent=True)
-        self._log(f"[{act_cn} {t_str}] 已向【{scope_label}】静默下发{act_cn}指令（学生端无显示）。")
+        self._log(f"[{act_cn} {t_str}] 已向 {len(send_targets)} 台有线台式学生机静默下发{act_cn}指令（笔记本/Wi-Fi 已跳过，学生端无显示）。")
 
     def _power_menu(self, targets_override: list[str] | None = None):
         targets = targets_override if isinstance(targets_override, list) else self._get_targets()
@@ -4669,12 +4725,23 @@ class TeacherMainWindow(QMainWindow):
             self._dismiss_hand_raise_popup(ip)
             need_relayout = True
 
-        # Remember student MAC address for Wake-on-LAN (from heartbeat or ARP)
+        # Remember student MAC address & laptop/Wi-Fi flags for Wake-on-LAN & scheduled power exemptions
+        hb_laptop = bool(info.get("is_laptop", False)) if "is_laptop" in info else None
+        hb_wifi = bool(info.get("is_wifi", False)) if "is_wifi" in info else None
         if hb_mac:
-            self._remember_student_mac(hb_mac, ip, raw_name)
+            self._remember_student_mac(hb_mac, ip, raw_name, is_laptop=hb_laptop, is_wifi=hb_wifi)
         elif ip not in self._mac_resolved_ips:
             self._mac_resolved_ips.add(ip)
             threading.Thread(target=self._resolve_and_remember_mac, args=(ip, raw_name), daemon=True).start()
+
+        # Auto-sync local scheduled power plans whenever a student connects with an older schedule version
+        cur_pver = str(self.cfg.get("power_schedules_ver") or "")
+        stu_pver = str(info.get("power_sched_ver") or "")
+        if cur_pver and stu_pver != cur_pver:
+            now_m = time.monotonic()
+            if now_m - self._power_sched_sync_ts.get(ip, 0.0) >= 8.0:
+                self._power_sched_sync_ts[ip] = now_m
+                self._broadcast_power_schedules([ip])
 
         # Check pending remote update completion
         upd_rec = self._pending_updates.get(ip)
@@ -4866,7 +4933,14 @@ class TeacherMainWindow(QMainWindow):
         if hasattr(self, "cards") and self.cards:
             self._relayout_cards()
 
-    def _remember_student_mac(self, mac: str, ip: str, raw_name: str):
+    def _remember_student_mac(
+        self,
+        mac: str,
+        ip: str,
+        raw_name: str,
+        is_laptop: bool | None = None,
+        is_wifi: bool | None = None,
+    ):
         card = self.cards.get(ip)
         if card and not card.mac:
             card.mac = mac
@@ -4907,9 +4981,24 @@ class TeacherMainWindow(QMainWindow):
                         meta[mac_oid] = meta.pop(alt)
                         order_changed = True
         known = self.cfg.setdefault("known_students", {})
-        prev = known.get(mac)
-        if order_changed or not prev or prev.get("ip") != ip or prev.get("name") != raw_name:
-            known[mac] = {"mac": mac, "ip": ip, "name": raw_name}
+        prev = known.get(mac) or {}
+        new_laptop = prev.get("is_laptop", False) if is_laptop is None else bool(is_laptop)
+        new_wifi = prev.get("is_wifi", False) if is_wifi is None else bool(is_wifi)
+        if (
+            order_changed
+            or not prev
+            or prev.get("ip") != ip
+            or prev.get("name") != raw_name
+            or prev.get("is_laptop") != new_laptop
+            or prev.get("is_wifi") != new_wifi
+        ):
+            known[mac] = {
+                "mac": mac,
+                "ip": ip,
+                "name": raw_name,
+                "is_laptop": new_laptop,
+                "is_wifi": new_wifi,
+            }
             save_config(self.cfg)
 
     def _resolve_and_remember_mac(self, ip: str, raw_name: str):

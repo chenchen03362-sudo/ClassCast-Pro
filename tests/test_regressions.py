@@ -2207,10 +2207,11 @@ def test_31_scheduled_power_wake_and_silent_shutdown():
     )
     dlg.cmb_sched_act.setCurrentIndex(1)  # shutdown
     dlg.time_edit.setTime(QTime(18, 30))
-    dlg.cmb_sched_rep.setCurrentIndex(1)  # weekdays
+    dlg.cmb_sched_rep.setCurrentIndex(0)  # weekdays (Mon-Fri, weekend off)
     dlg.btn_add_sched.click()
     assert len(dlg.schedules) == 1 and dlg.schedules[0]["action"] == "shutdown"
     assert dlg.schedules[0]["time"] == "18:30" and dlg.schedules[0]["repeat"] == "weekdays"
+    assert dlg.schedules[0]["days"] == [0, 1, 2, 3, 4]
     assert dlg.schedules[0]["scope"] == "SELECTED" and dlg.schedules[0]["target_keys"] == ["MAC:AA:BB:CC:DD:EE:FF"]
     assert len(saved_snapshots) == 1 and "定时开关机 (1)" in dlg.tabs.tabText(1)
 
@@ -2226,7 +2227,7 @@ def test_31_scheduled_power_wake_and_silent_shutdown():
     dummy.cfg = {
         "teacher_ip": "192.168.1.0",
         "known_students": {
-            "AA:BB:CC:DD:EE:01": {"ip": "192.168.0.101", "name": "PC01"},
+            "AA:BB:CC:DD:EE:01": {"ip": "192.168.0.101", "name": "PC01", "is_laptop": False, "is_wifi": False},
         },
         "power_schedules": [
             {
@@ -2235,9 +2236,10 @@ def test_31_scheduled_power_wake_and_silent_shutdown():
                 "action": "wake",
                 "time": "08:20",
                 "repeat": "weekdays",
+                "days": [0, 1, 2, 3, 4],
                 "scope": "ALL",
                 "target_keys": [],
-                "scope_label": "全班学生机",
+                "scope_label": "全班有线台式机",
                 "last_run_date": "",
             },
             {
@@ -2246,18 +2248,22 @@ def test_31_scheduled_power_wake_and_silent_shutdown():
                 "action": "shutdown",
                 "time": "18:30",
                 "repeat": "once",
+                "days": [],
                 "scope": "ALL",
                 "target_keys": [],
-                "scope_label": "全班学生机",
+                "scope_label": "全班有线台式机",
                 "last_run_date": "",
             },
         ],
     }
-    dummy.cards = {}
+    card_desk = MagicMock(online=True, ip="192.168.0.102", mac="AA:BB:CC:DD:EE:02", student_name="PC02")
+    dummy.cards = {"192.168.0.102": card_desk}
+    dummy.http_srv = MagicMock(students={"192.168.0.102": {"is_laptop": False, "is_wifi": False}})
     dummy.ctrl_sender = MagicMock()
     dummy._log = MagicMock()
     dummy._refresh_power_btn_badge = MagicMock()
     dummy._resolve_student_name = lambda ip, nm: nm
+    dummy._is_exempt_laptop_or_wifi = lambda ip="", mac="": ta.TeacherMainWindow._is_exempt_laptop_or_wifi(dummy, ip, mac)
     dummy._execute_scheduled_power = lambda task: ta.TeacherMainWindow._execute_scheduled_power(dummy, task)
 
     wol_calls = []
@@ -2273,14 +2279,13 @@ def test_31_scheduled_power_wake_and_silent_shutdown():
         ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 21, 8, 20, 5))
         time.sleep(0.08)
         assert "AA:BB:CC:DD:EE:01" in wol_calls
-        first_cnt = len(wol_calls)
         ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 21, 8, 20, 35))
         assert dummy.cfg["power_schedules"][0]["last_run_date"] == "2026-12-21"
         assert dummy.cfg["power_schedules"][0]["enabled"] is True
 
-        # Monday 18:30 -> once shutdown fires silently (action=shutdown_now, silent=True) & auto-disables!
+        # Monday 18:30 -> once shutdown fires silently to wired desktop only & auto-disables!
         ta.TeacherMainWindow._check_power_schedules(dummy, datetime(2026, 12, 21, 18, 30, 2))
-        dummy.ctrl_sender.send.assert_called_with("POWER", ["ALL"], repeat=3, action="shutdown_now", silent=True)
+        dummy.ctrl_sender.send.assert_called_with("POWER", ["192.168.0.102"], repeat=3, action="shutdown_now", silent=True)
         assert dummy.cfg["power_schedules"][1]["enabled"] is False
 
     # 3) Student _exec_power_action(silent=True): ZERO notify/toast, zero /c message, immediate /t 0
@@ -2296,6 +2301,140 @@ def test_31_scheduled_power_wake_and_silent_shutdown():
         f"Expected silent /s /f /t 0 without /c, got: {run_cmds}"
     )
     print("[PASS 31] Scheduled WOL wake & silent student-hidden shutdown/reboot + persistence verified")
+
+
+def test_32_student_local_power_schedule_and_laptop_wifi_exemption():
+    """Verify v7.24 Student-local Windows scheduled power tasks, Mon-Fri/Mon-Sun/cancel-all, and strict laptop/Wi-Fi exemption."""
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtCore import QTime
+    import common.win_integration as wi
+    import student.student_app as sa
+    import teacher.teacher_app as ta
+    from teacher.dialogs import PowerControlDialog
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) Student Task Scheduler XML: Hidden, Battery-blocked, StartWhenAvailable=false, Mon-Fri vs Mon-Sun, WakeToRun
+    xml_wk = wi.build_student_power_task_xml(
+        "ClassCastProPower_ps1",
+        r"C:\Program Files\ClassCastPro\Student\ClassCast学生端.exe",
+        "--exec-scheduled-power shutdown",
+        r"C:\Program Files\ClassCastPro\Student",
+        "shutdown",
+        "18:30",
+        [0, 1, 2, 3, 4],
+        repeat="weekdays",
+        use_system=True,
+    )
+    assert "<Hidden>true</Hidden>" in xml_wk
+    assert "<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>" in xml_wk
+    assert "<StartWhenAvailable>false</StartWhenAvailable>" in xml_wk
+    assert "<WakeToRun>false</WakeToRun>" in xml_wk
+    assert "<Monday />" in xml_wk and "<Friday />" in xml_wk
+    assert "<Saturday />" not in xml_wk and "<Sunday />" not in xml_wk
+
+    xml_full_wake = wi.build_student_power_task_xml(
+        "ClassCastProPower_ps2",
+        r"C:\Program Files\ClassCastPro\Student\ClassCast学生端.exe",
+        "--exec-scheduled-power wake",
+        r"C:\Program Files\ClassCastPro\Student",
+        "wake",
+        "08:20",
+        [0, 1, 2, 3, 4, 5, 6],
+        repeat="daily",
+        use_system=True,
+    )
+    assert "<WakeToRun>true</WakeToRun>" in xml_full_wake
+    assert "<Saturday />" in xml_full_wake and "<Sunday />" in xml_full_wake
+
+    # 2) sync_student_power_tasks: laptop or Wi-Fi purges existing tasks & applies 0!
+    with patch.object(wi, "clear_all_student_power_tasks", return_value=2) as m_clear:
+        res = wi.sync_student_power_tasks(
+            [{"id": "ps1", "enabled": True, "action": "shutdown", "time": "18:30", "days": [0, 1, 2, 3, 4]}],
+            eligible_wired_desktop=False,
+        )
+        m_clear.assert_called_once()
+        assert res["applied"] == 0 and res["removed"] == 2 and res["skipped_reason"] == "laptop_or_wifi"
+
+    # 3) _run_scheduled_power_task runtime double-guard: laptop OR Wi-Fi -> NEVER calls shutdown!
+    calls = []
+    with patch.object(sa.subprocess, "run", lambda args, **kw: calls.append(list(args)) or MagicMock(returncode=0)):
+        with patch.object(sa, "detect_is_laptop_os", return_value=True), patch.object(sa, "detect_is_wifi_os", return_value=False):
+            sa._run_scheduled_power_task("shutdown")
+        assert len(calls) == 0, "Laptop MUST NOT execute scheduled shutdown!"
+
+        with patch.object(sa, "detect_is_laptop_os", return_value=False), patch.object(sa, "detect_is_wifi_os", return_value=True):
+            sa._run_scheduled_power_task("shutdown")
+        assert len(calls) == 0, "Wi-Fi PC MUST NOT execute scheduled shutdown!"
+
+        with patch.object(sa, "detect_is_laptop_os", return_value=False), patch.object(sa, "detect_is_wifi_os", return_value=False), patch.object(sa, "detect_lan_ip", return_value="192.168.0.55"):
+            sa._run_scheduled_power_task("shutdown")
+        assert any("/s" in c and "/t" in c and "0" in c for c in calls), "Wired desktop must execute silent shutdown!"
+
+    # 4) PowerControlDialog: Mon-Fri preset, Mon-Sun preset, and Cancel-All sync
+    snaps = []
+    dlg = PowerControlDialog("全班在线学生机", allow_wol=True, schedules=[], on_schedules_changed=lambda s: snaps.append(s))
+    dlg.cmb_sched_rep.setCurrentIndex(1)  # Mon-Sun full week
+    assert all(b.isChecked() for b in dlg.day_btns)
+    dlg.time_edit.setTime(QTime(21, 0))
+    dlg.btn_add_sched.click()
+    assert dlg.schedules[0]["days"] == [0, 1, 2, 3, 4, 5, 6] and dlg.schedules[0]["repeat"] == "daily"
+
+    dlg.btn_clear_all_sched.click()
+    assert len(dlg.schedules) == 0 and snaps[-1] == []
+    dlg.close()
+
+    # 5) Teacher strictly exempts laptop & Wi-Fi from BOTH WOL & shutdown, and broadcasts SYNC_POWER_SCHEDULES on save
+    dummy = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    dummy.cfg = {
+        "teacher_ip": "192.168.1.0",
+        "known_students": {
+            "AA:AA:AA:AA:AA:01": {"ip": "192.168.0.10", "name": "DesktopWired", "is_laptop": False, "is_wifi": False},
+            "BB:BB:BB:BB:BB:02": {"ip": "192.168.0.11", "name": "StudentLaptop", "is_laptop": True, "is_wifi": False},
+            "CC:CC:CC:CC:CC:03": {"ip": "192.168.0.12", "name": "WifiPC", "is_laptop": False, "is_wifi": True},
+        },
+        "power_schedules": [],
+    }
+    dummy.cards = {
+        "192.168.0.20": MagicMock(online=True, ip="192.168.0.20", mac="DD:DD:DD:DD:DD:04", student_name="WiredOnline"),
+        "192.168.0.21": MagicMock(online=True, ip="192.168.0.21", mac="EE:EE:EE:EE:EE:05", student_name="LaptopOnline"),
+        "192.168.0.22": MagicMock(online=True, ip="192.168.0.22", mac="FF:FF:FF:FF:FF:06", student_name="WifiOnline"),
+    }
+    dummy.http_srv = MagicMock(
+        students={
+            "192.168.0.20": {"is_laptop": False, "is_wifi": False},
+            "192.168.0.21": {"is_laptop": True, "is_wifi": False},
+            "192.168.0.22": {"is_laptop": False, "is_wifi": True},
+        }
+    )
+    dummy.ctrl_sender = MagicMock()
+    dummy._log = MagicMock()
+    dummy._refresh_power_btn_badge = MagicMock()
+    dummy._resolve_student_name = lambda ip, nm: nm
+    dummy._is_exempt_laptop_or_wifi = lambda ip="", mac="": ta.TeacherMainWindow._is_exempt_laptop_or_wifi(dummy, ip, mac)
+    dummy._broadcast_power_schedules = lambda tgts: ta.TeacherMainWindow._broadcast_power_schedules(dummy, tgts)
+
+    wol_macs = []
+    with patch.object(ta, "save_config", lambda _c: None), patch.object(
+        ta, "send_wol_magic_packet", lambda mac, **kw: wol_macs.append(mac) or True
+    ):
+        ta.TeacherMainWindow._save_power_schedules(
+            dummy,
+            [{"id": "ps_x", "enabled": True, "action": "shutdown", "time": "18:30", "repeat": "weekdays", "days": [0, 1, 2, 3, 4], "scope": "ALL"}],
+        )
+        assert dummy.ctrl_sender.send.call_args[0][0] == "SYNC_POWER_SCHEDULES"
+
+        ta.TeacherMainWindow._execute_scheduled_power(dummy, {"action": "wake", "scope": "ALL", "time": "08:20"})
+        time.sleep(0.08)
+        assert "AA:AA:AA:AA:AA:01" in wol_macs
+        assert "BB:BB:BB:BB:BB:02" not in wol_macs, "Laptop must be skipped by WOL!"
+        assert "CC:CC:CC:CC:CC:03" not in wol_macs, "Wi-Fi PC must be skipped by WOL!"
+
+        dummy.ctrl_sender.reset_mock()
+        ta.TeacherMainWindow._execute_scheduled_power(dummy, {"action": "shutdown", "scope": "ALL", "time": "18:30"})
+        dummy.ctrl_sender.send.assert_called_once_with("POWER", ["192.168.0.20"], repeat=3, action="shutdown_now", silent=True)
+
+    print("[PASS 32] Student-local scheduled tasks, Mon-Fri/Mon-Sun/cancel-all & strict laptop/Wi-Fi exemption verified")
 
 
 def main():
@@ -2331,7 +2470,8 @@ def main():
     test_29_teacher_hand_raise_floating_popup()
     test_30_remote_control_three_modes_and_exclusive_lock()
     test_31_scheduled_power_wake_and_silent_shutdown()
-    print("\n=== ALL 31 REGRESSION TESTS PASSED (v7.23 FULLY VERIFIED) ===")
+    test_32_student_local_power_schedule_and_laptop_wifi_exemption()
+    print("\n=== ALL 32 REGRESSION TESTS PASSED (v7.24 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

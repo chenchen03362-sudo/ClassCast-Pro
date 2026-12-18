@@ -143,6 +143,53 @@ def detect_is_wifi_os(ip: str) -> bool:
     return False
 
 
+def detect_is_laptop_os() -> bool:
+    """Detect whether the current machine is a laptop (has an internal system battery).
+    Desktop PCs have BatteryFlag & 128 (No system battery) on Windows and no InternalBattery on macOS.
+    """
+    if IS_WIN:
+        try:
+            import ctypes
+
+            class _SYSTEM_POWER_STATUS(ctypes.Structure):
+                _fields_ = [
+                    ("ACLineStatus", ctypes.c_byte),
+                    ("BatteryFlag", ctypes.c_byte),
+                    ("BatteryLifePercent", ctypes.c_byte),
+                    ("SystemStatusFlag", ctypes.c_byte),
+                    ("BatteryLifeTime", ctypes.c_ulong),
+                    ("BatteryFullLifeTime", ctypes.c_ulong),
+                ]
+
+            st = _SYSTEM_POWER_STATUS()
+            if ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(st)):
+                flag = int(st.BatteryFlag) & 0xFF
+                # 128 (0x80) = No system battery; 255 (0xFF) = Unknown status
+                if flag == 255 or (flag & 128):
+                    return False
+                return True
+        except Exception:
+            return False
+    if IS_MAC:
+        try:
+            out = subprocess.check_output(
+                ["pmset", "-g", "batt"], timeout=2.0
+            ).decode("utf-8", "ignore")
+            return "InternalBattery" in out
+        except Exception:
+            return False
+    return False
+
+
+def is_wired_desktop_os(ip: str) -> bool:
+    """True ONLY when this machine is NOT a laptop AND its active LAN IP is wired Ethernet (not Wi-Fi)."""
+    if detect_is_laptop_os():
+        return False
+    if detect_is_wifi_os(ip):
+        return False
+    return True
+
+
 def acquire_single_instance(name: str):
     """Acquire an OS single-instance lock. Returns handle/file if acquired, None if already running."""
     if IS_WIN:

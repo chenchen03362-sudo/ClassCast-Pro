@@ -1150,7 +1150,7 @@ class PowerControlDialog(QDialog):
         self.schedules: list[dict] = copy.deepcopy(schedules) if isinstance(schedules, list) else []
 
         self.setWindowTitle(f"电源控制与定时开关机 - {scope_text}")
-        self.resize(560, 440)
+        self.resize(600, 510)
         self.setStyleSheet(DARK_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
@@ -1203,15 +1203,15 @@ class PowerControlDialog(QDialog):
         now_lay.addStretch()
         self.tabs.addTab(tab_now, "即时开关机")
 
-        # ---- Tab 2: Silent Scheduled Power On/Off ----
+        # ---- Tab 2: Student-Local Silent Scheduled Power On/Off ----
         tab_sched = QWidget()
         sc_lay = QVBoxLayout(tab_sched)
         sc_lay.setContentsMargins(12, 12, 12, 12)
         sc_lay.setSpacing(10)
 
         hint = QLabel(
-            "定时任务仅保存在教师端后台运行，学生端不会显示任何提示、图标或倒计时弹窗。"
-            "到点后自动静默发送网络唤醒 (WOL) 开机或直接静默关机/重启。"
+            "计划将自动同步至「有线台式学生端」本地执行（教师机离线也能按时生效），学生端全程静默无任何弹窗或显示。"
+            "笔记本电脑与 Wi-Fi 无线设备自动豁免，不受定时开关机影响；随时可勾选暂停或取消删除。"
         )
         hint.setWordWrap(True)
         hint.setStyleSheet(
@@ -1232,9 +1232,9 @@ class PowerControlDialog(QDialog):
         row_f1 = QHBoxLayout()
         row_f1.setSpacing(8)
         self.cmb_sched_act = QComboBox()
-        self.cmb_sched_act.addItem("定时开机 (WOL)", "wake")
-        self.cmb_sched_act.addItem("定时关机 (静默)", "shutdown")
-        self.cmb_sched_act.addItem("定时重启 (静默)", "reboot")
+        self.cmb_sched_act.addItem("定时开机 (本地唤醒+WOL)", "wake")
+        self.cmb_sched_act.addItem("定时关机 (学生端静默)", "shutdown")
+        self.cmb_sched_act.addItem("定时重启 (学生端静默)", "reboot")
         row_f1.addWidget(self.cmb_sched_act, 2)
 
         self.time_edit = QTimeEdit()
@@ -1248,11 +1248,38 @@ class PowerControlDialog(QDialog):
         row_f1.addWidget(self.time_edit)
 
         self.cmb_sched_rep = QComboBox()
-        self.cmb_sched_rep.addItem("每天", "daily")
-        self.cmb_sched_rep.addItem("工作日 (周一至周五)", "weekdays")
+        self.cmb_sched_rep.addItem("周一至周五 (周末停用)", "weekdays")
+        self.cmb_sched_rep.addItem("周一至周日 (全周生效)", "daily")
+        self.cmb_sched_rep.addItem("自定义星期", "custom")
         self.cmb_sched_rep.addItem("仅执行一次", "once")
+        self.cmb_sched_rep.currentIndexChanged.connect(self._on_rep_preset_changed)
         row_f1.addWidget(self.cmb_sched_rep, 2)
         ab_lay.addLayout(row_f1)
+
+        # 7 clickable weekday pills (Mon..Sun)
+        row_days = QHBoxLayout()
+        row_days.setSpacing(6)
+        lbl_days = QLabel("生效星期：")
+        lbl_days.setStyleSheet("color: #6E6E73; font-size: 12px;")
+        row_days.addWidget(lbl_days)
+        self.day_btns: list[QPushButton] = []
+        day_pill_qss = (
+            "QPushButton { background: #F2F2F7; color: #515154; border: 1px solid #D2D2D7; "
+            "border-radius: 7px; font-size: 12px; font-weight: 600; padding: 2px 0px; }"
+            "QPushButton:checked { background: #007AFF; color: #FFFFFF; border: 1px solid #007AFF; }"
+            "QPushButton:disabled { background: #F5F5F7; color: #AEAEB2; border: 1px solid #E5E5EA; }"
+        )
+        for idx, d_lbl in enumerate(("周一", "周二", "周三", "周四", "周五", "周六", "周日")):
+            b = QPushButton(d_lbl)
+            b.setCheckable(True)
+            b.setChecked(idx < 5)  # default: Mon-Fri
+            b.setFixedSize(46, 26)
+            b.setStyleSheet(day_pill_qss)
+            b.clicked.connect(self._on_day_pill_clicked)
+            self.day_btns.append(b)
+            row_days.addWidget(b)
+        row_days.addStretch()
+        ab_lay.addLayout(row_days)
 
         row_f2 = QHBoxLayout()
         row_f2.setSpacing(8)
@@ -1261,13 +1288,13 @@ class PowerControlDialog(QDialog):
         row_f2.addWidget(lbl_sc)
 
         self.cmb_sched_scope = QComboBox()
-        self.cmb_sched_scope.addItem("全班学生机", "ALL")
+        self.cmb_sched_scope.addItem("全班有线台式机", "ALL")
         if self._selected_targets:
             self.cmb_sched_scope.addItem(f"指定机位：{scope_text}", "SELECTED")
             self.cmb_sched_scope.setCurrentIndex(1)
         row_f2.addWidget(self.cmb_sched_scope, 1)
 
-        self.btn_add_sched = QPushButton("添加定时任务")
+        self.btn_add_sched = QPushButton("添加并同步定时")
         self.btn_add_sched.setObjectName("PrimaryBtn")
         self.btn_add_sched.clicked.connect(self._add_schedule)
         row_f2.addWidget(self.btn_add_sched)
@@ -1297,11 +1324,65 @@ class PowerControlDialog(QDialog):
         self.lbl_sched_summary.setStyleSheet("color: #6E6E73; font-size: 12px;")
         row_close.addWidget(self.lbl_sched_summary)
         row_close.addStretch()
+        self.btn_clear_all_sched = QPushButton("一键取消全部定时")
+        self.btn_clear_all_sched.setStyleSheet(
+            "QPushButton { background: transparent; color: #FF3B30; border: 1px solid #FFD1CE; "
+            "border-radius: 7px; padding: 5px 12px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #FFECEB; }"
+        )
+        self.btn_clear_all_sched.clicked.connect(self._clear_all_schedules)
+        row_close.addWidget(self.btn_clear_all_sched)
         btn_close = QPushButton("关闭")
         btn_close.clicked.connect(self.reject)
         row_close.addWidget(btn_close)
         root.addLayout(row_close)
         self._update_summary()
+
+    def _on_rep_preset_changed(self):
+        rep = str(self.cmb_sched_rep.currentData() or "weekdays")
+        is_once = (rep == "once")
+        for i, b in enumerate(self.day_btns):
+            b.setEnabled(not is_once)
+            if rep == "weekdays":
+                b.setChecked(i < 5)
+            elif rep == "daily":
+                b.setChecked(True)
+
+    def _on_day_pill_clicked(self):
+        picked = [i for i, b in enumerate(self.day_btns) if b.isChecked()]
+        if not picked:
+            # Always keep at least one day checked in weekly mode
+            sender = self.sender()
+            if isinstance(sender, QPushButton):
+                sender.setChecked(True)
+            return
+        self.cmb_sched_rep.blockSignals(True)
+        if picked == [0, 1, 2, 3, 4]:
+            self.cmb_sched_rep.setCurrentIndex(0)
+        elif picked == [0, 1, 2, 3, 4, 5, 6]:
+            self.cmb_sched_rep.setCurrentIndex(1)
+        else:
+            self.cmb_sched_rep.setCurrentIndex(2)
+        self.cmb_sched_rep.blockSignals(False)
+
+    @staticmethod
+    def _format_days_label(sched: dict) -> str:
+        rep = str(sched.get("repeat") or "daily")
+        if rep == "once":
+            return "仅执行一次"
+        raw = sched.get("days")
+        if isinstance(raw, list) and raw:
+            days = sorted({int(d) for d in raw if isinstance(d, (int, float)) and 0 <= int(d) <= 6})
+        else:
+            days = [0, 1, 2, 3, 4] if rep == "weekdays" else [0, 1, 2, 3, 4, 5, 6]
+        if days == [0, 1, 2, 3, 4]:
+            return "周一至周五 (周末停用)"
+        if days == [0, 1, 2, 3, 4, 5, 6]:
+            return "周一至周日 (全周)"
+        if days == [5, 6]:
+            return "仅周末 (周六、日)"
+        names = ("一", "二", "三", "四", "五", "六", "日")
+        return "周" + "、".join(names[d] for d in days)
 
     def _emit_schedules_changed(self):
         self._update_summary()
@@ -1313,13 +1394,25 @@ class PowerControlDialog(QDialog):
 
     def _update_summary(self):
         active = sum(1 for s in self.schedules if s.get("enabled", True))
-        self.lbl_sched_summary.setText(f"当前已启用 {active} 条定时开关机任务（学生端全程静默无显示）")
+        self.lbl_sched_summary.setText(f"已启用 {active} 条定时任务（仅限有线台式，笔记本自动豁免）")
         self.tabs.setTabText(1, f"定时开关机 ({active})" if active > 0 else "定时开关机")
+        if hasattr(self, "btn_clear_all_sched"):
+            self.btn_clear_all_sched.setVisible(len(self.schedules) > 0)
 
     def _add_schedule(self):
         act = str(self.cmb_sched_act.currentData() or "shutdown")
         t_str = self.time_edit.time().toString("HH:mm")
-        rep = str(self.cmb_sched_rep.currentData() or "daily")
+        rep = str(self.cmb_sched_rep.currentData() or "weekdays")
+        days = [] if rep == "once" else [i for i, b in enumerate(self.day_btns) if b.isChecked()]
+        if rep != "once" and not days:
+            days = [0, 1, 2, 3, 4]
+        if rep != "once":
+            if days == [0, 1, 2, 3, 4]:
+                rep = "weekdays"
+            elif days == [0, 1, 2, 3, 4, 5, 6]:
+                rep = "daily"
+            else:
+                rep = "custom"
         scope = str(self.cmb_sched_scope.currentData() or "ALL")
         item = {
             "id": f"ps_{uuid.uuid4().hex[:8]}",
@@ -1327,9 +1420,10 @@ class PowerControlDialog(QDialog):
             "action": act,
             "time": t_str,
             "repeat": rep,
+            "days": days,
             "scope": scope,
             "target_keys": list(self._selected_targets) if scope == "SELECTED" else [],
-            "scope_label": self._scope_text if scope == "SELECTED" else "全班学生机",
+            "scope_label": self._scope_text if scope == "SELECTED" else "全班有线台式机",
             "last_run_date": "",
         }
         self.schedules.append(item)
@@ -1351,6 +1445,13 @@ class PowerControlDialog(QDialog):
         self._render_schedules()
         self._emit_schedules_changed()
 
+    def _clear_all_schedules(self):
+        if not self.schedules:
+            return
+        self.schedules = []
+        self._render_schedules()
+        self._emit_schedules_changed()
+
     def _render_schedules(self):
         while self.sched_list_lay.count():
             it = self.sched_list_lay.takeAt(0)
@@ -1360,7 +1461,7 @@ class PowerControlDialog(QDialog):
                 w.deleteLater()
 
         if not self.schedules:
-            empty = QLabel("暂无定时开关机任务，可在上方设置时间并点击「添加定时任务」。")
+            empty = QLabel("暂无定时开关机任务，可在上方设置时间与生效星期后点击「添加并同步定时」。")
             empty.setAlignment(Qt.AlignCenter)
             empty.setStyleSheet("color: #8E8E93; font-size: 12px; padding: 28px 8px;")
             self.sched_list_lay.addWidget(empty)
@@ -1372,14 +1473,13 @@ class PowerControlDialog(QDialog):
             "shutdown": ("关机", "#FFECEB", "#C82319", "#FFC6C2"),
             "reboot": ("重启", "#FFF3E0", "#B85600", "#FFD59E"),
         }
-        rep_meta = {"daily": "每天", "weekdays": "工作日", "once": "仅一次"}
 
         for s in self.schedules:
             sid = str(s.get("id") or "")
             act = str(s.get("action") or "shutdown")
             lbl_txt, bg, fg, bd = act_meta.get(act, ("关机", "#FFECEB", "#C82319", "#FFC6C2"))
-            rep_txt = rep_meta.get(str(s.get("repeat") or "daily"), "每天")
-            sc_lbl = str(s.get("scope_label") or "全班学生机")
+            days_txt = self._format_days_label(s)
+            sc_lbl = str(s.get("scope_label") or "全班有线台式机")
             t_str = str(s.get("time") or "18:00")
 
             row_card = QFrame()
@@ -1392,6 +1492,7 @@ class PowerControlDialog(QDialog):
             rl.setSpacing(8)
 
             chk = QCheckBox()
+            chk.setToolTip("取消勾选可暂停此定时任务并立即从学生端移除")
             chk.setChecked(bool(s.get("enabled", True)))
             chk.toggled.connect(lambda c, _id=sid: self._toggle_schedule(_id, c))
             rl.addWidget(chk)
@@ -1407,12 +1508,13 @@ class PowerControlDialog(QDialog):
             lbl_time.setStyleSheet("font-size: 14px; font-weight: 700; color: #1D1D1F; min-width: 46px;")
             rl.addWidget(lbl_time)
 
-            lbl_desc = QLabel(f"{rep_txt} · {sc_lbl}")
+            lbl_desc = QLabel(f"{days_txt} · {sc_lbl}")
             lbl_desc.setStyleSheet("font-size: 12px; color: #515154;")
             rl.addWidget(lbl_desc, 1)
 
-            btn_del = QPushButton("删除")
+            btn_del = QPushButton("取消")
             btn_del.setFixedHeight(26)
+            btn_del.setToolTip("彻底删除此定时任务并从所有学生端移除")
             btn_del.setStyleSheet(
                 "QPushButton { background: transparent; color: #FF3B30; border: 1px solid #FFD1CE; "
                 "border-radius: 6px; padding: 2px 10px; font-size: 11px; font-weight: 600; }"

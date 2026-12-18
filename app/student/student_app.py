@@ -73,6 +73,7 @@ from common.platform_utils import (
     IS_WIN,
     SUBPROCESS_FLAGS,
     acquire_single_instance,
+    detect_is_laptop_os,
     detect_is_wifi_os,
     exec_input_event_mac,
     find_ffmpeg_bin,
@@ -90,6 +91,7 @@ from common.protocol import (
     detect_lan_ip,
     get_app_root,
     load_config,
+    normalize_mac,
     resolve_mac_via_arp,
     save_config,
 )
@@ -101,6 +103,7 @@ from common.win_integration import (
     is_student_maintenance_active,
     register_autostart_task,
     remove_legacy_run_key,
+    sync_student_power_tasks,
     write_student_maintenance_flag,
 )
 
@@ -6745,7 +6748,15 @@ class StudentAgent:
         self.mpv_proc: subprocess.Popen | None = None
         self.pcm_player: PcmAudioPlayer | None = None
         self._guard_proc: subprocess.Popen | None = None
+        self.is_laptop: bool = detect_is_laptop_os()
         self.is_wifi: bool = False
+        self._power_sched_ver: str = str(self.cfg.get("power_schedules_ver") or "")
+        self._local_power_schedules: list[dict] = (
+            list(self.cfg.get("local_power_schedules"))
+            if isinstance(self.cfg.get("local_power_schedules"), list)
+            else []
+        )
+        self._power_sync_lock = threading.Lock()
         self._force_wifi_stream: bool = False
         self._mpv_safe_mode: bool = False
         self._mpv_fail_times: collections.deque = collections.deque(maxlen=6)
@@ -7725,6 +7736,52 @@ class StudentAgent:
             self.is_wifi = _detect_is_wifi(self.my_ip)
         except Exception:
             self.is_wifi = False
+        # Re-evaluate local scheduled power tasks whenever network type (wired vs Wi-Fi) is confirmed
+        self._apply_local_power_schedules_sync()
+
+    def _schedule_matches_me(self, sched: dict) -> bool:
+        if not isinstance(sched, dict) or not sched.get("enabled", True):
+            return False
+        scope = str(sched.get("scope") or "ALL").upper()
+        if scope == "ALL":
+            return True
+        keys = [str(k) for k in (sched.get("target_keys") or [])]
+        my_mac = normalize_mac(self.mac_addr)
+        for k in keys:
+            if k.startswith("MAC:"):
+                if my_mac and normalize_mac(k[4:]) == my_mac:
+                    return True
+            elif k == self.my_ip:
+                return True
+        return False
+
+    def _apply_local_power_schedules_sync(self):
+        """Sync Student-side OS scheduled tasks silently (ZERO UI/toast).
+        Laptops and Wi-Fi devices are STRICTLY exempt and have any local power tasks purged immediately.
+        """
+        with self._power_sync_lock:
+            eligible = (not self.is_laptop) and (not self.is_wifi)
+            matched = [s for s in self._local_power_schedules if self._schedule_matches_me(s)] if eligible else []
+            try:
+                sync_student_power_tasks(
+                    matched,
+                    Path(sys.executable),
+                    eligible_wired_desktop=eligible,
+                )
+            except Exception:
+                pass
+
+    def _handle_sync_power_schedules(self, schedules: list, ver: str):
+        clean_list = [dict(s) for s in (schedules or []) if isinstance(s, dict)]
+        self._local_power_schedules = clean_list
+        self._power_sched_ver = str(ver or "")
+        self.cfg["local_power_schedules"] = clean_list
+        self.cfg["power_schedules_ver"] = self._power_sched_ver
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        threading.Thread(target=self._apply_local_power_schedules_sync, daemon=True).start()
 
     def _launch_mpv(self):
         mpv_exe = find_mpv()
@@ -8360,6 +8417,12 @@ class StudentAgent:
                 subprocess.Popen(c, shell=True, creationflags=cf)
             return
 
+        if cmd == "SYNC_POWER_SCHEDULES":
+            scheds = msg.get("schedules") if isinstance(msg.get("schedules"), list) else []
+            ver = str(msg.get("ver") or "")
+            self._handle_sync_power_schedules(scheds, ver)
+            return
+
         if cmd == "POWER":
             act = str(msg.get("action") or "")
             silent = bool(msg.get("silent", False))
@@ -8728,6 +8791,8 @@ class StudentAgent:
                 "ver": APP_VERSION,
                 "admin": is_admin(),
                 "is_wifi": self.is_wifi,
+                "is_laptop": self.is_laptop,
+                "power_sched_ver": self._power_sched_ver,
                 "channel": self.channel,
                 "hand_raised": self.hand_raised,
                 "hand_msg": self.hand_msg,
@@ -8837,7 +8902,56 @@ def _run_guard_loop(parent_pid: int) -> None:
         pass
 
 
+def _run_scheduled_power_task(action: str) -> None:
+    """Headless OS Task Scheduler callback (--exec-scheduled-power <wake|shutdown|reboot>).
+    - Runs before Qt init with ZERO UI / ZERO notification on the student PC.
+    - Re-verifies hardware laptop status & wired-only Ethernet right before acting: laptops & Wi-Fi PCs exit immediately.
+    """
+    act = str(action or "").strip().lower()
+    if act not in ("wake", "shutdown", "reboot"):
+        return
+    try:
+        # Strict double guard: laptops (battery present) or Wi-Fi adapters are NEVER affected!
+        if detect_is_laptop_os():
+            return
+        cur_ip = detect_lan_ip()
+        if detect_is_wifi_os(cur_ip):
+            return
+    except Exception:
+        return
+    if act == "wake":
+        # Windows Task Scheduler <WakeToRun> already woke the PC from Sleep/Hibernate; exit silently.
+        return
+    if IS_WIN:
+        cf = SUBPROCESS_FLAGS
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        sd_exe = os.path.join(sysroot, "System32", "shutdown.exe")
+        if not os.path.exists(sd_exe):
+            sd_exe = "shutdown.exe"
+        flag = "/r" if act == "reboot" else "/s"
+        try:
+            subprocess.run([sd_exe, "/a"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3, creationflags=cf)
+        except Exception:
+            pass
+        try:
+            subprocess.run([sd_exe, flag, "/f", "/t", "0"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=6, creationflags=cf)
+        except Exception:
+            pass
+    elif IS_MAC:
+        try:
+            script = 'tell app "System Events" to restart' if act == "reboot" else 'tell app "System Events" to shut down'
+            subprocess.run(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--exec-scheduled-power":
+        try:
+            _run_scheduled_power_task(sys.argv[2])
+        except Exception:
+            pass
+        sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "--guard":
         try:
             _run_guard_loop(int(sys.argv[2]))

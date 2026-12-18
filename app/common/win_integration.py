@@ -9,6 +9,7 @@ from common.protocol import get_app_root
 
 TEACHER_TASK_NAME = "ClassCastProTeacher"
 STUDENT_TASK_NAME = "ClassCastProStudent"
+STUDENT_POWER_TASK_PREFIX = "ClassCastProPower_"
 
 
 def get_student_maintenance_flag_path() -> Path:
@@ -385,3 +386,319 @@ def is_autostart_registered(task_name: str) -> tuple[bool, str]:
     if _startup_lnk_path(task_name).exists():
         return True, "已启用（启动文件夹快捷方式）"
     return False, "未启用"
+
+
+_WIN_WEEKDAY_TAGS = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
+
+
+def _normalize_schedule_days(sched: dict) -> list[int]:
+    """Return sorted weekday indices 0(Mon)..6(Sun) from a schedule entry."""
+    raw = sched.get("days")
+    if isinstance(raw, list) and raw:
+        out = sorted({int(d) for d in raw if isinstance(d, (int, float)) and 0 <= int(d) <= 6})
+        if out:
+            return out
+    rep = str(sched.get("repeat") or "daily")
+    if rep == "weekdays":
+        return [0, 1, 2, 3, 4]
+    return [0, 1, 2, 3, 4, 5, 6]
+
+
+def build_student_power_task_xml(
+    task_name: str,
+    command: str,
+    arguments: str,
+    work_dir: str,
+    action: str,
+    hhmm: str,
+    days: list[int],
+    repeat: str = "weekly",
+    use_system: bool = True,
+) -> str:
+    """Build hidden, battery-safe Windows Task Scheduler 1.2 XML for student-side local scheduled power control.
+    - Runs silently without showing any UI to the student (<Hidden>true</Hidden>).
+    - DisallowStartIfOnBatteries=true prevents execution on battery-powered laptops even at OS level.
+    - StartWhenAvailable=false guarantees a missed shutdown NEVER fires late on next boot.
+    - WakeToRun=true on 'wake' tasks enables local RTC wake from Sleep/Hibernate even when Teacher PC is offline.
+    """
+    from datetime import datetime, timedelta
+
+    def _xml_esc(s: str) -> str:
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    try:
+        hh_s, mm_s = str(hhmm or "18:00").split(":", 1)
+        hh = max(0, min(23, int(hh_s)))
+        mm = max(0, min(59, int(mm_s)))
+    except Exception:
+        hh, mm = 18, 0
+
+    now = datetime.now()
+    start_dt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if repeat == "once":
+        if start_dt <= now + timedelta(seconds=15):
+            start_dt = start_dt + timedelta(days=1)
+        triggers_xml = f"""  <Triggers>
+    <TimeTrigger>
+      <StartBoundary>{start_dt.strftime('%Y-%m-%dT%H:%M:%S')}</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>"""
+    else:
+        valid_days = sorted({int(d) for d in (days or [0, 1, 2, 3, 4, 5, 6]) if 0 <= int(d) <= 6})
+        if not valid_days:
+            valid_days = [0, 1, 2, 3, 4, 5, 6]
+        day_tags = "\n".join(f"          <{_WIN_WEEKDAY_TAGS[d]} />" for d in valid_days)
+        triggers_xml = f"""  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T{hh:02d}:{mm:02d}:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByWeek>
+        <DaysOfWeek>
+{day_tags}
+        </DaysOfWeek>
+        <WeeksInterval>1</WeeksInterval>
+      </ScheduleByWeek>
+    </CalendarTrigger>
+  </Triggers>"""
+
+    if use_system:
+        principal_xml = """    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>"""
+    else:
+        cur_user = os.environ.get("USERNAME", "")
+        cur_dom = os.environ.get("USERDOMAIN", "")
+        full_user = f"{cur_dom}\\{cur_user}" if cur_dom and cur_user else cur_user
+        principal_xml = f"""    <Principal id="Author">
+      <UserId>{_xml_esc(full_user)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>"""
+
+    wake_xml = "true" if action == "wake" else "false"
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>ClassCast Pro Student Scheduled Power ({_xml_esc(task_name)})</Description>
+    <Author>ClassCast Classroom Systems</Author>
+  </RegistrationInfo>
+{triggers_xml}
+  <Principals>
+{principal_xml}
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>{wake_xml}</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{_xml_esc(command)}</Command>
+      <Arguments>{_xml_esc(arguments)}</Arguments>
+      <WorkingDirectory>{_xml_esc(work_dir)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def list_student_power_tasks() -> list[str]:
+    """List all registered Windows Scheduled Tasks starting with ClassCastProPower_."""
+    if os.name != "nt":
+        return []
+    found: list[str] = []
+    try:
+        r = subprocess.run(
+            ["schtasks.exe", "/Query", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if r.returncode == 0:
+            raw = r.stdout or b""
+            txt = raw.decode("gbk", errors="ignore")
+            for line in txt.splitlines():
+                line = line.strip()
+                if not line.startswith('"'):
+                    continue
+                first = line.split('","', 1)[0].strip('"').lstrip("\\")
+                if first.startswith(STUDENT_POWER_TASK_PREFIX):
+                    if first not in found:
+                        found.append(first)
+    except Exception:
+        pass
+    return found
+
+
+def clear_all_student_power_tasks() -> int:
+    """Remove all local ClassCastProPower_* scheduled tasks cleanly."""
+    if os.name != "nt":
+        return 0
+    removed = 0
+    for tn in list_student_power_tasks():
+        try:
+            r = subprocess.run(
+                ["schtasks.exe", "/Delete", "/TN", tn, "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                removed += 1
+        except Exception:
+            pass
+    return removed
+
+
+def sync_student_power_tasks(
+    schedules: list[dict],
+    exe_path: Path | None = None,
+    *,
+    eligible_wired_desktop: bool = True,
+) -> dict:
+    """Synchronize Student-side OS scheduled power tasks with Teacher's schedule list.
+    - If `eligible_wired_desktop` is False (laptop OR Wi-Fi), ALL local power tasks are deleted and NONE created.
+    - Cancelled / disabled / removed schedules are immediately deleted from Windows Task Scheduler.
+    """
+    if os.name != "nt":
+        return {"applied": 0, "removed": 0, "skipped_reason": "non_windows"}
+
+    if not eligible_wired_desktop:
+        rm = clear_all_student_power_tasks()
+        return {"applied": 0, "removed": rm, "skipped_reason": "laptop_or_wifi"}
+
+    import re as _re
+
+    if exe_path is None:
+        exe_path = Path(sys.executable)
+    exe_res = exe_path.resolve()
+    work_str = str(exe_res.parent)
+    is_frozen = getattr(sys, "frozen", False)
+    if is_frozen:
+        cmd_exe = str(exe_res)
+        arg_prefix = ""
+    else:
+        pyw = exe_res.parent / "pythonw.exe"
+        cmd_exe = str(pyw if pyw.exists() else exe_res)
+        script_p = get_app_root() / "app" / "student" / "student_app.py"
+        if not script_p.exists():
+            script_p = get_app_root() / "student" / "student_app.py"
+        arg_prefix = f'"{script_p}" '
+
+    use_sys = is_admin()
+    desired: dict[str, dict] = {}
+    has_wake = False
+    for s in schedules or []:
+        if not isinstance(s, dict) or not s.get("enabled", True):
+            continue
+        act = str(s.get("action") or "").strip().lower()
+        if act not in ("wake", "shutdown", "reboot"):
+            continue
+        sid = _re.sub(r"[^A-Za-z0-9_-]+", "", str(s.get("id") or ""))[:24]
+        if not sid:
+            continue
+        tn = f"{STUDENT_POWER_TASK_PREFIX}{sid}"
+        desired[tn] = s
+        if act == "wake":
+            has_wake = True
+
+    existing = list_student_power_tasks()
+    removed = 0
+    for tn in existing:
+        if tn not in desired:
+            try:
+                r = subprocess.run(
+                    ["schtasks.exe", "/Delete", "/TN", tn, "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if r.returncode == 0:
+                    removed += 1
+            except Exception:
+                pass
+
+    applied = 0
+    for tn, s in desired.items():
+        act = str(s.get("action") or "shutdown").strip().lower()
+        hhmm = str(s.get("time") or "18:00")
+        rep = str(s.get("repeat") or "daily")
+        days = _normalize_schedule_days(s)
+        xml = build_student_power_task_xml(
+            task_name=tn,
+            command=cmd_exe,
+            arguments=f"{arg_prefix}--exec-scheduled-power {act}",
+            work_dir=work_str,
+            action=act,
+            hhmm=hhmm,
+            days=days,
+            repeat=rep,
+            use_system=use_sys,
+        )
+        tmp_xml = None
+        try:
+            fd, tmp_path = tempfile.mkstemp(suffix=".xml", prefix="cc_pwr_")
+            os.close(fd)
+            tmp_xml = Path(tmp_path)
+            tmp_xml.write_bytes(xml.encode("utf-16"))
+            r = subprocess.run(
+                ["schtasks.exe", "/Create", "/TN", tn, "/XML", str(tmp_xml), "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=12,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if r.returncode == 0:
+                applied += 1
+        except Exception:
+            pass
+        finally:
+            if tmp_xml and tmp_xml.exists():
+                try:
+                    tmp_xml.unlink()
+                except Exception:
+                    pass
+
+    # Enable AC RTC wake timers silently if any wake task is active (allows local Sleep/Hibernate wake)
+    if has_wake and use_sys:
+        try:
+            subprocess.run(
+                ["powercfg.exe", "/setacvalueindex", "SCHEME_CURRENT", "SUB_SLEEP", "RTCWAKE", "1"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            subprocess.run(
+                ["powercfg.exe", "/setactive", "SCHEME_CURRENT"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+
+    return {"applied": applied, "removed": removed, "skipped_reason": ""}
