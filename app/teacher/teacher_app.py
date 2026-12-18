@@ -3449,7 +3449,7 @@ class TeacherMainWindow(QMainWindow):
         self.ctrl_sender.send("OPEN_SUBMIT_BOX", targets, repeat=2, upload_url=upload_url)
         self._log(f"已向学生弹出作业提交窗口，收到的作业将保存到：{self.homework_dir}")
 
-    def _open_remote_control(self, target_ip: str | None = None):
+    def _open_remote_control(self, target_ip: str | None = None, initial_mode: str = "shared"):
         ip = target_ip if isinstance(target_ip, str) and target_ip else None
         if not ip:
             if len(self.selected_ips) != 1:
@@ -3473,6 +3473,8 @@ class TeacherMainWindow(QMainWindow):
         # Prevent opening duplicate remote control windows for the same student
         existing = self._open_remote_dialogs.get(ip)
         if existing is not None and existing.isVisible():
+            if initial_mode in ("view", "shared", "exclusive") and existing.control_mode != initial_mode:
+                existing.set_control_mode(initial_mode)
             existing.raise_()
             existing.activateWindow()
             return
@@ -3510,6 +3512,7 @@ class TeacherMainWindow(QMainWindow):
             snap_dir=self.homework_dir,
             teacher_http_port=int(self.cfg.get("http_port", 12345)),
             on_reverse_toggle=self._handle_reverse_rc_toggle,
+            initial_mode=initial_mode,
         )
         self._open_remote_dialogs[ip] = dlg
         dlg.finished.connect(lambda _res, _ip=ip, _paused=paused_cast_for_student: self._on_remote_closed(_ip, _paused))
@@ -3968,7 +3971,9 @@ class TeacherMainWindow(QMainWindow):
         if card and card.hand_raised:
             act_clear_hand = menu.addAction("应答 / 放下举手")
             menu.addSeparator()
-        act_rc = menu.addAction(f"远程控制 {name}")
+        act_rc = menu.addAction(f"远程控制 {name}（共同操作）")
+        act_rc_excl = menu.addAction(f"全权控制 {name}（锁定学生键鼠）")
+        act_rc_view = menu.addAction(f"观看屏幕 {name}（仅观看）")
         act_chat = menu.addAction("消息会话 / 回复学生 (24h)...")
         act_rename = menu.addAction("重命名学生...")
         act_msg = menu.addAction("单独发弹窗通知...")
@@ -3993,7 +3998,11 @@ class TeacherMainWindow(QMainWindow):
         if act_clear_hand is not None and chosen == act_clear_hand:
             self._clear_student_hand(ip)
         elif chosen == act_rc:
-            self._open_remote_control(ip)
+            self._open_remote_control(ip, initial_mode="shared")
+        elif chosen == act_rc_excl:
+            self._open_remote_control(ip, initial_mode="exclusive")
+        elif chosen == act_rc_view:
+            self._open_remote_control(ip, initial_mode="view")
         elif chosen == act_chat:
             self._open_student_chat(ip)
         elif chosen == act_rename:

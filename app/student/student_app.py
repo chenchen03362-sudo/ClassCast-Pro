@@ -105,9 +105,14 @@ from common.win_integration import (
 )
 
 WH_KEYBOARD_LL = 13
+WH_MOUSE_LL = 14
 WM_KEYDOWN = 0x0100
 WM_SYSKEYDOWN = 0x0104
 LLKHF_ALTDOWN = 0x0020
+LLKHF_INJECTED = 0x0010
+LLKHF_LOWER_IL_INJECTED = 0x00000002
+LLMHF_INJECTED = 0x00000001
+LLMHF_LOWER_IL_INJECTED = 0x00000002
 HWND_TOPMOST = -1
 HWND_NOTOPMOST = -2
 SWP_NOMOVE = 0x0002
@@ -125,6 +130,15 @@ if IS_WIN:
         _fields_ = [
             ("vkCode", wt.DWORD),
             ("scanCode", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ]
+
+    class _MSLLHOOKSTRUCT(ctypes.Structure):
+        _fields_ = [
+            ("pt", wt.POINT),
+            ("mouseData", wt.DWORD),
             ("flags", wt.DWORD),
             ("time", wt.DWORD),
             ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
@@ -913,8 +927,26 @@ def capture_jpeg(max_width: int = 0, quality: int = 60, sct=None) -> bytes:
     return buf.getvalue()
 
 
+_REMOTE_CTRL_MODE_CB = None
+
+
+def set_remote_control_mode_callback(cb) -> None:
+    global _REMOTE_CTRL_MODE_CB
+    _REMOTE_CTRL_MODE_CB = cb
+
+
 def exec_input_event(evt: dict) -> None:
     """Execute a normalized mouse/keyboard input event on the local desktop (Windows Win32 / macOS Quartz)."""
+    t = evt.get("type")
+    if t in ("control_mode", "control_keepalive"):
+        mode = str(evt.get("mode") or "shared").strip().lower()
+        cb = _REMOTE_CTRL_MODE_CB
+        if cb is not None:
+            try:
+                cb(mode)
+            except Exception:
+                pass
+        return
     if IS_MAC:
         exec_input_event_mac(evt)
         return
@@ -922,7 +954,6 @@ def exec_input_event(evt: dict) -> None:
         return
     sw = max(1, int(user32.GetSystemMetrics(0)))
     sh = max(1, int(user32.GetSystemMetrics(1)))
-    t = evt.get("type")
     if t in ("move", "down", "up"):
         x = max(0, min(sw - 1, int(round(float(evt.get("x", 0)) * (sw - 1)))))
         y = max(0, min(sh - 1, int(round(float(evt.get("y", 0)) * (sh - 1)))))
@@ -1575,6 +1606,68 @@ class BlackScreenOverlay(QWidget):
 
     def closeEvent(self, event):
         event.ignore()
+
+
+class ExclusiveControlBanner(QWidget):
+    """Non-intrusive, click-through Apple-style pill shown at top-center while Teacher has Exclusive Control."""
+
+    SHADOW_PAD = 10
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowStaysOnTopHint
+            | Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.setAutoFillBackground(False)
+
+        lay = QHBoxLayout(self)
+        pad = self.SHADOW_PAD
+        lay.setContentsMargins(pad + 14, pad + 7, pad + 16, pad + 7)
+        lay.setSpacing(8)
+
+        dot = QFrame(self)
+        dot.setFixedSize(8, 8)
+        dot.setStyleSheet("background: #FF453A; border-radius: 4px; border: none;")
+        lay.addWidget(dot)
+
+        lbl = QLabel("老师正在全权控制中（本地键鼠已暂时锁定）", self)
+        lbl.setStyleSheet(
+            "background: transparent; color: #F5F5F7; font-family: 'Microsoft YaHei UI'; "
+            "font-size: 12px; font-weight: 600;"
+        )
+        lay.addWidget(lbl)
+        self.adjustSize()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2.0), max(20.0, self.height() - pad * 2.0))
+        r = rect.height() / 2.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 26))
+        p.drawRoundedRect(rect.adjusted(-2.0, 1.0, 2.0, 4.0), r + 2.0, r + 2.0)
+        p.setBrush(QColor(28, 28, 30, 232))
+        p.setPen(QPen(QColor(255, 69, 58, 170), 1.1))
+        p.drawRoundedRect(rect, r, r)
+
+    def show_top_center(self):
+        self.adjustSize()
+        sc = QGuiApplication.primaryScreen()
+        if sc is not None:
+            g = sc.availableGeometry()
+            x = g.left() + (g.width() - self.width()) // 2
+            y = g.top() + 8
+            self.move(x, y)
+        self.show()
+        self.raise_()
 
 
 class HomeworkSubmitDialog(QDialog):
@@ -6470,6 +6563,7 @@ class _CmdBridge(QObject):
     cmd_received = Signal(dict)
     notify = Signal(str, str)
     team_action_result = Signal(dict)
+    remote_ctrl_mode = Signal(str)
 
 
 class PcmAudioPlayer:
@@ -6660,6 +6754,12 @@ class StudentAgent:
         self._mac_power_cancel = threading.Event()
         self._lock_hook_handle = None
         self._lock_hook_proc = None
+        self._exclusive_ctrl_active: bool = False
+        self._exclusive_ctrl_until: float = 0.0
+        self._excl_kb_hook_handle = None
+        self._excl_kb_hook_proc = None
+        self._excl_mouse_hook_handle = None
+        self._excl_mouse_hook_proc = None
         self._unlock_dialog_open = False
         self._rev_rc_stop: threading.Event | None = None
         self._submit_dlg: HomeworkSubmitDialog | None = None
@@ -6694,10 +6794,13 @@ class StudentAgent:
         self._cmd_dedup_lock = threading.Lock()
 
         self.overlay = BlackScreenOverlay()
+        self._excl_banner = ExclusiveControlBanner()
         self.bridge = _CmdBridge()
         self.bridge.cmd_received.connect(self._handle_cmd_ui)
         self.bridge.notify.connect(self._show_toast)
         self.bridge.team_action_result.connect(self._on_popup_team_action_result)
+        self.bridge.remote_ctrl_mode.connect(self._on_remote_ctrl_mode)
+        set_remote_control_mode_callback(lambda m: self.bridge.remote_ctrl_mode.emit(m))
 
         self._ensure_mpv_configs()
         self._build_dock_bar()
@@ -7497,6 +7600,107 @@ class StudentAgent:
             self._lock_hook_handle = None
             self._lock_hook_proc = None
 
+    def _on_remote_ctrl_mode(self, mode: str):
+        m = str(mode or "shared").strip().lower()
+        if m == "exclusive":
+            self._exclusive_ctrl_until = time.monotonic() + 5.5
+            if not self._exclusive_ctrl_active:
+                self._set_exclusive_control(True)
+        else:
+            if self._exclusive_ctrl_active:
+                self._set_exclusive_control(False)
+
+    def _set_exclusive_control(self, enabled: bool):
+        if enabled:
+            self._exclusive_ctrl_active = True
+            self._exclusive_ctrl_until = max(self._exclusive_ctrl_until, time.monotonic() + 5.5)
+            self._install_exclusive_input_hooks()
+            if getattr(self, "_excl_banner", None) is not None:
+                try:
+                    self._excl_banner.show_top_center()
+                except Exception:
+                    pass
+        else:
+            self._exclusive_ctrl_active = False
+            self._exclusive_ctrl_until = 0.0
+            self._uninstall_exclusive_input_hooks()
+            if getattr(self, "_excl_banner", None) is not None:
+                try:
+                    self._excl_banner.hide()
+                except Exception:
+                    pass
+
+    def _install_exclusive_input_hooks(self):
+        """Block physical student keyboard & mouse while passing through Teacher's injected SendInput/keybd/mouse events."""
+        if not IS_WIN or user32 is None:
+            return
+        if self._excl_kb_hook_handle is None:
+            try:
+                def _kb_cb(nCode, wParam, lParam):
+                    if nCode == 0 and self._exclusive_ctrl_active:
+                        try:
+                            kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
+                            # Pass through ALL injected Teacher remote keyboard events
+                            if kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED):
+                                return user32.CallNextHookEx(self._excl_kb_hook_handle, nCode, wParam, lParam)
+                            # Safety emergency escape: Ctrl+Alt+Shift+U releases exclusive lock immediately
+                            vk = int(kb.vkCode)
+                            if (
+                                wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                                and vk == 0x55
+                                and (kb.flags & LLKHF_ALTDOWN)
+                                and (user32.GetAsyncKeyState(0x11) & 0x8000)
+                                and (user32.GetAsyncKeyState(0x10) & 0x8000)
+                            ):
+                                QTimer.singleShot(0, lambda: self._set_exclusive_control(False))
+                                return 1
+                            return 1
+                        except Exception:
+                            pass
+                    return user32.CallNextHookEx(self._excl_kb_hook_handle, nCode, wParam, lParam)
+
+                self._excl_kb_hook_proc = _HOOKPROC(_kb_cb)
+                self._excl_kb_hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._excl_kb_hook_proc, None, 0)
+            except Exception:
+                self._excl_kb_hook_handle = None
+                self._excl_kb_hook_proc = None
+
+        if self._excl_mouse_hook_handle is None:
+            try:
+                def _ms_cb(nCode, wParam, lParam):
+                    if nCode == 0 and self._exclusive_ctrl_active:
+                        try:
+                            ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
+                            # Pass through ALL injected Teacher remote mouse events (SetCursorPos bypasses hook; mouse_event sets LLMHF_INJECTED)
+                            if ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED):
+                                return user32.CallNextHookEx(self._excl_mouse_hook_handle, nCode, wParam, lParam)
+                            return 1
+                        except Exception:
+                            pass
+                    return user32.CallNextHookEx(self._excl_mouse_hook_handle, nCode, wParam, lParam)
+
+                self._excl_mouse_hook_proc = _HOOKPROC(_ms_cb)
+                self._excl_mouse_hook_handle = user32.SetWindowsHookExW(WH_MOUSE_LL, self._excl_mouse_hook_proc, None, 0)
+            except Exception:
+                self._excl_mouse_hook_handle = None
+                self._excl_mouse_hook_proc = None
+
+    def _uninstall_exclusive_input_hooks(self):
+        if self._excl_kb_hook_handle and user32 is not None:
+            try:
+                user32.UnhookWindowsHookEx(self._excl_kb_hook_handle)
+            except Exception:
+                pass
+            self._excl_kb_hook_handle = None
+            self._excl_kb_hook_proc = None
+        if self._excl_mouse_hook_handle and user32 is not None:
+            try:
+                user32.UnhookWindowsHookEx(self._excl_mouse_hook_handle)
+            except Exception:
+                pass
+            self._excl_mouse_hook_handle = None
+            self._excl_mouse_hook_proc = None
+
     def _prompt_emergency_unlock(self):
         if self._unlock_dialog_open:
             return
@@ -7623,6 +7827,10 @@ class StudentAgent:
         self.mpv_proc = None
 
     def _cast_watchdog(self):
+        # Dead-man's switch for Teacher Exclusive Control: auto-unlock student input if Teacher closes/disconnects (>5.5s without keepalive)
+        if getattr(self, "_exclusive_ctrl_active", False) and time.monotonic() > getattr(self, "_exclusive_ctrl_until", 0.0):
+            self._set_exclusive_control(False)
+
         # Safety net: if teacher PC crashed/went offline for >18 heartbeats (~20s), release cast state cleanly
         if (self.casting or getattr(self, "teacher_casting", False)) and self._hb_fail_count >= 18:
             self.teacher_casting = False
@@ -8452,6 +8660,7 @@ class StudentAgent:
             if last_err is not None:
                 raise last_err
             if setup_exe.exists() and setup_exe.stat().st_size > 1_000_000:
+                self.bridge.remote_ctrl_mode.emit("shared")
                 write_student_maintenance_flag()
                 cf = SUBPROCESS_FLAGS
                 subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)

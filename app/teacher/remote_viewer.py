@@ -21,6 +21,7 @@ from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -353,6 +354,7 @@ class RemoteControlDialog(QDialog):
         snap_dir: Path | None = None,
         teacher_http_port: int = 12345,
         on_reverse_toggle=None,
+        initial_mode: str = "shared",
     ):
         super().__init__(parent)
         self.student_name = student_name
@@ -369,7 +371,8 @@ class RemoteControlDialog(QDialog):
         self._vsig = _ViewerSignals()
         self._vsig.status_msg.connect(self._set_status_msg)
         self._vsig.restart_audio.connect(self._restart_audio_if_enabled)
-        self.control_enabled = True
+        self.control_mode: str = initial_mode if initial_mode in ("view", "shared", "exclusive") else "shared"
+        self.control_enabled = self.control_mode != "view"
         self.audio_enabled = True
         self.demo_casting = False
         self.remote_w = 1920
@@ -401,10 +404,10 @@ class RemoteControlDialog(QDialog):
 
         bar = QHBoxLayout()
         bar.setSpacing(8)
-        self.status_lbl = QLabel(f"[直连中] 零延迟模式 {student_name} ({student_ip})")
+        self.status_lbl = QLabel(f"[共同操作] 连接中 · {student_name} ({student_ip})")
         self.status_lbl.setStyleSheet("color: #34C759; font-weight: 600; font-size: 13px;")
-        bar.addWidget(self.status_lbl)
-        bar.addStretch()
+        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        bar.addWidget(self.status_lbl, 1)
 
         self.qual_cmb = QComboBox()
         self.qual_cmb.setFocusPolicy(Qt.NoFocus)
@@ -450,16 +453,33 @@ class RemoteControlDialog(QDialog):
         self.audio_btn.toggled.connect(self._toggle_audio)
         bar.addWidget(self.audio_btn)
 
-        self.ctrl_btn = QPushButton("键鼠控制：已开启")
-        self.ctrl_btn.setCheckable(True)
-        self.ctrl_btn.setChecked(True)
-        self.ctrl_btn.setFocusPolicy(Qt.NoFocus)
-        self.ctrl_btn.setStyleSheet(
-            "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:!checked { background: #2C2C2E; color: #AEAEB2; border: 1px solid #3A3A3C; font-weight: 500; }"
+        self.mode_seg = QFrame()
+        self.mode_seg.setObjectName("CtrlModeSeg")
+        self.mode_seg.setStyleSheet(
+            "QFrame#CtrlModeSeg { background: #2C2C2E; border: 1px solid #3A3A3C; border-radius: 8px; }"
         )
-        self.ctrl_btn.toggled.connect(self._toggle_ctrl)
-        bar.addWidget(self.ctrl_btn)
+        seg_lay = QHBoxLayout(self.mode_seg)
+        seg_lay.setContentsMargins(2, 2, 2, 2)
+        seg_lay.setSpacing(2)
+
+        self.btn_mode_view = QPushButton("观看模式")
+        self.btn_mode_view.setFocusPolicy(Qt.NoFocus)
+        self.btn_mode_view.setToolTip("仅观看学生画面，不向学生发送键鼠操作")
+        self.btn_mode_view.clicked.connect(lambda: self.set_control_mode("view"))
+        seg_lay.addWidget(self.btn_mode_view)
+
+        self.btn_mode_shared = QPushButton("共同操作")
+        self.btn_mode_shared.setFocusPolicy(Qt.NoFocus)
+        self.btn_mode_shared.setToolTip("老师与学生可同时使用键鼠操作")
+        self.btn_mode_shared.clicked.connect(lambda: self.set_control_mode("shared"))
+        seg_lay.addWidget(self.btn_mode_shared)
+
+        self.btn_mode_exclusive = QPushButton("全权控制")
+        self.btn_mode_exclusive.setFocusPolicy(Qt.NoFocus)
+        self.btn_mode_exclusive.setToolTip("老师独占操作，自动锁定学生本地鼠标与键盘")
+        self.btn_mode_exclusive.clicked.connect(lambda: self.set_control_mode("exclusive"))
+        seg_lay.addWidget(self.btn_mode_exclusive)
+        bar.addWidget(self.mode_seg)
 
         close_btn = QPushButton("关闭")
         close_btn.setFocusPolicy(Qt.NoFocus)
@@ -480,6 +500,10 @@ class RemoteControlDialog(QDialog):
         self._last_move_ts = 0.0
         self._input_q: queue.Queue = queue.Queue(maxsize=512)
 
+        self._exclusive_keepalive_timer = QTimer(self)
+        self._exclusive_keepalive_timer.setInterval(1500)
+        self._exclusive_keepalive_timer.timeout.connect(self._send_exclusive_keepalive)
+
         self._hook_handle = None
         self._hook_proc = None
         self._install_kb_hook()
@@ -488,6 +512,8 @@ class RemoteControlDialog(QDialog):
         threading.Thread(target=self._input_worker, daemon=True).start()
         threading.Thread(target=self._mjpeg_worker, daemon=True).start()
 
+        self.set_control_mode(self.control_mode, notify_student=(self.control_mode == "exclusive"))
+
         if self.audio_enabled:
             QTimer.singleShot(80, self._start_audio_player)
 
@@ -495,10 +521,18 @@ class RemoteControlDialog(QDialog):
         self.status_lbl.setText(text)
         self.status_lbl.setStyleSheet(f"color: {color}; font-weight: 600; font-size: 13px;")
 
+    def _mode_badge_info(self) -> tuple[str, str]:
+        if self.control_mode == "exclusive":
+            return "全权控制 · 学生已锁定", "#FF9F0A"
+        if self.control_mode == "view":
+            return "观看模式 · 仅查看", "#64D2FF"
+        return "共同操作", "#34C759"
+
     def _default_status_text(self) -> str:
-        fps_str = f"{self._live_fps:.0f} FPS" if self._live_fps > 0.5 else "连接中"
-        mode_tag = "Wi-Fi穿透" if self._reverse_mode else "零延迟直连"
-        return f"[{mode_tag}] {fps_str} · {self.student_name} ({self.student_ip} · {self.remote_w}x{self.remote_h})"
+        fps_str = f"{self._live_fps:.0f}FPS" if self._live_fps > 0.5 else "连接中"
+        mode_lbl, _ = self._mode_badge_info()
+        prefix = f"Wi-Fi·{mode_lbl}" if self._reverse_mode else mode_lbl
+        return f"[{prefix}] {fps_str} · {self.student_name} ({self.student_ip})"
 
     def _take_snapshot(self):
         self._temp_status_until = time.perf_counter() + 3.5
@@ -590,7 +624,8 @@ class RemoteControlDialog(QDialog):
                             self._fps_frames = 0
                             self._fps_t0 = now
                             if now >= self._temp_status_until:
-                                self._vsig.status_msg.emit(self._default_status_text(), "#34C759")
+                                _, mode_col = self._mode_badge_info()
+                                self._vsig.status_msg.emit(self._default_status_text(), mode_col)
             except Exception:
                 if not use_rev and not self._stop.is_set() and gen == self._stream_gen:
                     direct_fails += 1
@@ -703,11 +738,57 @@ class RemoteControlDialog(QDialog):
         if self.on_demo_toggle:
             self.on_demo_toggle(self.student_ip, checked)
 
+    def _send_exclusive_keepalive(self):
+        if self.control_mode == "exclusive" and not self._stop.is_set():
+            self._send_input({"type": "control_keepalive", "mode": "exclusive"}, force=True)
+
+    def set_control_mode(self, mode: str, notify_student: bool = True):
+        if mode not in ("view", "shared", "exclusive"):
+            mode = "shared"
+        self.control_mode = mode
+        self.control_enabled = mode != "view"
+
+        idle_qss = (
+            "QPushButton { background: transparent; color: #AEAEB2; border: none; border-radius: 6px; "
+            "padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.08); color: #F5F5F7; }"
+        )
+        active_styles = {
+            "view": (
+                "QPushButton { background: #5E5CE6; color: #FFFFFF; border: none; border-radius: 6px; "
+                "padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+            ),
+            "shared": (
+                "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 6px; "
+                "padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+            ),
+            "exclusive": (
+                "QPushButton { background: #FF453A; color: #FFFFFF; border: none; border-radius: 6px; "
+                "padding: 4px 10px; font-size: 12px; font-weight: 700; }"
+            ),
+        }
+        self.btn_mode_view.setStyleSheet(active_styles["view"] if mode == "view" else idle_qss)
+        self.btn_mode_shared.setStyleSheet(active_styles["shared"] if mode == "shared" else idle_qss)
+        self.btn_mode_exclusive.setStyleSheet(active_styles["exclusive"] if mode == "exclusive" else idle_qss)
+
+        mode_lbl, mode_col = self._mode_badge_info()
+        self.setWindowTitle(f"远程控制 - {self.student_name} ({self.student_ip}) [{mode_lbl}]")
+        self._set_status_msg(self._default_status_text(), mode_col)
+
+        if mode == "exclusive":
+            if not self._exclusive_keepalive_timer.isActive():
+                self._exclusive_keepalive_timer.start()
+        else:
+            if self._exclusive_keepalive_timer.isActive():
+                self._exclusive_keepalive_timer.stop()
+
+        if notify_student:
+            if mode == "view":
+                self._send_input({"type": "release_all_mods"}, force=True)
+            self._send_input({"type": "control_mode", "mode": mode}, force=True)
+
     def _toggle_ctrl(self, checked: bool):
-        self.control_enabled = checked
-        self.ctrl_btn.setText("键鼠控制：已开启" if checked else "仅查看画面")
-        if not checked:
-            self._send_input({"type": "release_all_mods"}, force=True)
+        self.set_control_mode("shared" if checked else "view")
 
     def _toggle_audio(self, checked: bool):
         self.audio_enabled = checked
@@ -848,15 +929,22 @@ class RemoteControlDialog(QDialog):
 
     def closeEvent(self, event):
         self._uninstall_kb_hook()
+        if hasattr(self, "_exclusive_keepalive_timer"):
+            self._exclusive_keepalive_timer.stop()
         if self.demo_casting and self.on_demo_toggle:
             self.demo_casting = False
             self.on_demo_toggle(self.student_ip, False)
+        self._send_input({"type": "release_all_mods"}, force=True)
+        self._send_input({"type": "control_mode", "mode": "shared"}, force=True)
+        # Allow up to 220ms for the unlock/release commands to flush over the active input socket before closing
+        t_flush = time.perf_counter() + 0.22
+        while not self._input_q.empty() and time.perf_counter() < t_flush:
+            time.sleep(0.01)
         if self._reverse_mode and self.on_reverse_toggle:
             try:
                 self.on_reverse_toggle(self.student_ip, False, "")
             except Exception:
                 pass
-        self._send_input({"type": "release_all_mods"}, force=True)
         self._stop.set()
         with self._stream_lock:
             old_conn = self._stream_conn

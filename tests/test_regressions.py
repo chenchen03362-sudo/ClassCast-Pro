@@ -2083,6 +2083,108 @@ def test_29_teacher_hand_raise_floating_popup():
     print("[PASS 29] Teacher always-on-top FloatingHandRaisePopup, non-overlap stacking & clear lifecycle verified")
 
 
+def test_30_remote_control_three_modes_and_exclusive_lock():
+    """Verify v7.22 Remote Control 3-mode selector (view / shared / exclusive) + Student exclusive input lock & dead-man's unlock."""
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import Qt
+    import student.student_app as sa
+    from teacher.remote_viewer import RemoteControlDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1) Teacher RemoteControlDialog 3-mode switching & queued protocol payloads
+    sent_events = []
+    dlg = RemoteControlDialog("牛大爷", "127.0.0.1", port=19998, initial_mode="shared")
+    dlg.audio_enabled = False
+    dlg._stop_audio_player()
+    dlg._send_input = lambda payload, force=False: sent_events.append((payload, force)) if (dlg.control_enabled or force) else None
+
+    assert dlg.control_mode == "shared" and dlg.control_enabled is True
+    assert dlg._exclusive_keepalive_timer.isActive() is False
+
+    # Switch to Exclusive Control -> locks student input & starts keepalive timer
+    dlg.btn_mode_exclusive.click()
+    assert dlg.control_mode == "exclusive" and dlg.control_enabled is True
+    assert dlg._exclusive_keepalive_timer.isActive() is True
+    assert "全权控制" in dlg.status_lbl.text()
+    assert any(p.get("type") == "control_mode" and p.get("mode") == "exclusive" for p, f in sent_events if f)
+
+    # Switch to View Mode -> stops keepalive, releases mods, blocks teacher input
+    sent_events.clear()
+    dlg.btn_mode_view.click()
+    assert dlg.control_mode == "view" and dlg.control_enabled is False
+    assert dlg._exclusive_keepalive_timer.isActive() is False
+    assert "观看模式" in dlg.status_lbl.text()
+    assert any(p.get("type") == "release_all_mods" for p, f in sent_events if f)
+    assert any(p.get("type") == "control_mode" and p.get("mode") == "view" for p, f in sent_events if f)
+    before_cnt = len(sent_events)
+    dlg._send_input({"type": "move", "x": 0.5, "y": 0.5})
+    assert len(sent_events) == before_cnt, "View mode must NOT send teacher mouse/keyboard input!"
+
+    # Switch back to Shared Mode
+    sent_events.clear()
+    dlg.btn_mode_shared.click()
+    assert dlg.control_mode == "shared" and dlg.control_enabled is True
+    assert any(p.get("type") == "control_mode" and p.get("mode") == "shared" for p, f in sent_events if f)
+
+    # Close must send unlock (control_mode=shared) cleanly
+    sent_events.clear()
+    dlg.close()
+    assert any(p.get("type") == "control_mode" and p.get("mode") == "shared" for p, f in sent_events if f)
+
+    # 2) Student exec_input_event control_mode / control_keepalive callback dispatch
+    got_modes = []
+    sa.set_remote_control_mode_callback(lambda m: got_modes.append(m))
+    try:
+        sa.exec_input_event({"type": "control_mode", "mode": "exclusive"})
+        sa.exec_input_event({"type": "control_keepalive", "mode": "exclusive"})
+        sa.exec_input_event({"type": "control_mode", "mode": "view"})
+        assert got_modes == ["exclusive", "exclusive", "view"], f"Unexpected callback modes: {got_modes}"
+    finally:
+        sa.set_remote_control_mode_callback(None)
+
+    # 3) Student ExclusiveControlBanner translucent + click-through attributes & StudentAgent lock/dead-man's switch
+    banner = sa.ExclusiveControlBanner()
+    assert banner.testAttribute(Qt.WA_TranslucentBackground) is True
+    assert bool(banner.windowFlags() & Qt.WindowTransparentForInput) is True
+    assert bool(banner.windowFlags() & Qt.WindowStaysOnTopHint) is True
+
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent._exclusive_ctrl_active = False
+    agent._exclusive_ctrl_until = 0.0
+    agent._excl_kb_hook_handle = None
+    agent._excl_mouse_hook_handle = None
+    agent._excl_banner = banner
+    agent._install_exclusive_input_hooks = MagicMock()
+    agent._uninstall_exclusive_input_hooks = MagicMock()
+    agent.casting = False
+    agent.teacher_casting = False
+    agent._hb_fail_count = 0
+    agent.overlay = MagicMock()
+    agent.overlay.isVisible.return_value = False
+    agent._set_exclusive_control = lambda en: sa.StudentAgent._set_exclusive_control(agent, en)
+
+    sa.StudentAgent._on_remote_ctrl_mode(agent, "exclusive")
+    assert agent._exclusive_ctrl_active is True
+    agent._install_exclusive_input_hooks.assert_called_once()
+    assert banner.isVisible() is True
+
+    # Simulate dead-man's switch expiry (e.g. Teacher crashed / Wi-Fi dropped >5.5s) -> auto-unlock!
+    agent._exclusive_ctrl_until = time.monotonic() - 1.0
+    sa.StudentAgent._cast_watchdog(agent)
+    assert agent._exclusive_ctrl_active is False
+    agent._uninstall_exclusive_input_hooks.assert_called_once()
+    assert banner.isVisible() is False
+
+    # Re-enter exclusive and switch explicitly to shared -> immediate unlock!
+    sa.StudentAgent._on_remote_ctrl_mode(agent, "exclusive")
+    assert agent._exclusive_ctrl_active is True
+    sa.StudentAgent._on_remote_ctrl_mode(agent, "shared")
+    assert agent._exclusive_ctrl_active is False
+    banner.close()
+    print("[PASS 30] Remote Control 3 modes (view/shared/exclusive), Student LL input lock & dead-man's auto-unlock verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2114,7 +2216,8 @@ def main():
     test_27_media_engine_auto_recovery_on_unexpected_crash()
     test_28_student_persistent_boot_guard_and_cast_toggle()
     test_29_teacher_hand_raise_floating_popup()
-    print("\n=== ALL 29 REGRESSION TESTS PASSED (v7.21 FULLY VERIFIED) ===")
+    test_30_remote_control_three_modes_and_exclusive_lock()
+    print("\n=== ALL 30 REGRESSION TESTS PASSED (v7.22 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
