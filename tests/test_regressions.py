@@ -2437,6 +2437,118 @@ def test_32_student_local_power_schedule_and_laptop_wifi_exemption():
     print("[PASS 32] Student-local scheduled tasks, Mon-Fri/Mon-Sun/cancel-all & strict laptop/Wi-Fi exemption verified")
 
 
+def test_33_region_capture_cast_and_record():
+    """Verify v7.25 interactive region capture for BOTH casting & recording (real FFmpeg ddagrab 640x480 MP4 decode + UI)."""
+    import re
+    import subprocess
+    import tempfile
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtCore import QRect, Qt
+    import teacher.media_engine as me
+    from teacher.dialogs import RegionBorderOverlay, RegionSelectorOverlay
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) Normalization & DXGI single-monitor vs cross-monitor region routing
+    assert me.normalize_capture_region([100, 80, 641, 481]) == [100, 80, 640, 480]
+    assert me.normalize_capture_region([10, 10, 80, 70]) == [10, 10, 160, 120]
+    assert me.normalize_capture_region([0, 0, 20, 20]) is None
+
+    with patch.object(me, "_enumerate_dxgi_outputs", return_value=[(0, 0, 0, 1920, 1080), (1, 1920, 0, 1920, 1080)]):
+        idx, ox, oy, rw, rh = me._resolve_region_for_dda([2020, 100, 640, 480])
+        assert (idx, ox, oy, rw, rh) == (1, 100, 100, 640, 480), "Monitor #1 region must use relative offset on output_idx=1!"
+        idx2, ox2, oy2, rw2, rh2 = me._resolve_region_for_dda([1700, 100, 640, 480])
+        assert idx2 is None and (ox2, oy2, rw2, rh2) == (1700, 100, 640, 480), "Cross-monitor region must fall back to gdigrab!"
+
+    # 2) RegionSelectorOverlay & RegionBorderOverlay click-through outer bounds
+    ov = RegionSelectorOverlay("测试划区")
+    ov._virt = QRect(0, 0, 1920, 1080)
+    ov._sel_rect = QRect(120, 80, 640, 480)
+    ov._confirm()
+    assert ov.selected_region is not None and ov.selected_region[2] >= 160 and ov.selected_region[3] >= 120
+    ov.close()
+
+    brd = RegionBorderOverlay("#007AFF")
+    assert bool(brd.windowFlags() & Qt.WindowTransparentForInput) is True
+    brd.show_region([120, 80, 640, 480])
+    assert brd.isVisible() is True and brd.width() > 640 // 2
+    brd.close()
+
+    # 3) Real hardware FFmpeg ddagrab region recording (640x480) -> strict decode & verify exact 640x480 video dimensions!
+    with tempfile.TemporaryDirectory(prefix="cc_reg_test_") as td:
+        eng = me.MediaEngine(on_stats=lambda _s: None, on_stopped=lambda _m: None)
+        rec_cfg = {
+            "fps": 30,
+            "record_fps": 30,
+            "record_quality": "1080p_hd",
+            "record_audio_mode": "none",
+            "record_dir": td,
+            "record_name_template": "region_test",
+            "record_max_mb": 700,
+            "monitor_index": 0,
+            "monitor_rect": [0, 0, 1920, 1080],
+            "monitor_is_primary": True,
+            "capture_region": [120, 80, 640, 480],
+        }
+        out_path = eng.start(rec_cfg, cast=False, record=True, record_dir=Path(td))
+        assert out_path is not None
+        time.sleep(1.5)
+        eng.stop(discard=False, finalize=True)
+        assert out_path.exists() and out_path.stat().st_size > 2048, f"Region MP4 missing/tiny: {out_path}"
+
+        ff = me.find_ffmpeg()
+        chk = subprocess.run(
+            [ff, "-hide_banner", "-v", "info", "-xerror", "-i", str(out_path), "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        assert chk.returncode == 0, f"Region MP4 failed strict decode: {chk.stderr[-400:]}"
+        m_dim = re.search(r"Video:.*?,\s*(\d{2,5})x(\d{2,5})", chk.stderr)
+        assert m_dim is not None, f"Could not parse video dimensions from ffmpeg output: {chk.stderr[-400:]}"
+        w_out, h_out = int(m_dim.group(1)), int(m_dim.group(2))
+        assert (w_out, h_out) == (640, 480), f"Expected exact 640x480 region video, got {w_out}x{h_out}"
+
+    # 4) Verify cast + Wi-Fi sub-stream with capture_region preserves aspect ratio (never stretches to 1280:720)
+    captured_cmds = []
+    cast_eng = me.MediaEngine(
+        on_stats=lambda _s: None,
+        on_stopped=lambda _m: None,
+        on_ts_chunk=lambda _b: None,
+        on_wifi_ts_chunk=lambda _b: None,
+    )
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = 0
+    fake_proc.stdout = None
+    fake_proc.stderr = None
+    fake_proc.stdin = None
+    with patch.object(me.subprocess, "Popen", lambda cmd, **kw: captured_cmds.append(list(cmd)) or fake_proc):
+        cast_eng.start(
+            {
+                "fps": 60,
+                "codec": "h264_nvenc",
+                "scale": "1920:1080",
+                "bitrate": "8M",
+                "maxrate": "9M",
+                "bufsize": "500k",
+                "audio_mode": "none",
+                "monitor_index": 0,
+                "monitor_rect": [0, 0, 1920, 1080],
+                "monitor_is_primary": True,
+                "capture_region": [100, 80, 600, 800],
+            },
+            cast=True,
+            record=False,
+        )
+        cast_eng.stop()
+    assert captured_cmds, "Expected cast FFmpeg invocation"
+    fc_str = " ".join(captured_cmds[0])
+    assert "offset_x=100:offset_y=80:video_size=600x800" in fc_str or ("-offset_x 100" in fc_str and "-video_size 600x800" in fc_str)
+    assert "force_original_aspect_ratio=decrease" in fc_str, "Wi-Fi sub-stream must preserve region aspect ratio!"
+    print("[PASS 33] Cast & Record interactive region capture (real 640x480 ddagrab MP4 strict-decoded + aspect-safe Wi-Fi) verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2471,7 +2583,8 @@ def main():
     test_30_remote_control_three_modes_and_exclusive_lock()
     test_31_scheduled_power_wake_and_silent_shutdown()
     test_32_student_local_power_schedule_and_laptop_wifi_exemption()
-    print("\n=== ALL 32 REGRESSION TESTS PASSED (v7.24 FULLY VERIFIED) ===")
+    test_33_region_capture_cast_and_record()
+    print("\n=== ALL 33 REGRESSION TESTS PASSED (v7.25 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

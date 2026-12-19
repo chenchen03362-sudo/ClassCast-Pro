@@ -23,14 +23,13 @@ from common.platform_utils import (
 from common.protocol import get_app_root
 
 
-def _resolve_dda_output_idx(mon_rect) -> Optional[int]:
-    """Match a monitor [x, y, w, h] to its exact DXGI output_idx for zero-copy GPU ddagrab."""
-    if os.name != "nt" or not mon_rect or len(mon_rect) != 4:
-        return None
+def _enumerate_dxgi_outputs() -> list[tuple[int, int, int, int, int]]:
+    """Return attached DXGI outputs as [(output_idx, left, top, width, height), ...] in physical desktop pixels."""
+    if os.name != "nt":
+        return []
+    outputs: list[tuple[int, int, int, int, int]] = []
     try:
         from ctypes import wintypes
-
-        mx, my, mw, mh = [int(v) for v in mon_rect]
 
         class _GUID(ctypes.Structure):
             _fields_ = [
@@ -57,12 +56,12 @@ def _resolve_dda_output_idx(mon_rect) -> Optional[int]:
         dxgi = ctypes.windll.dxgi
         factory = ctypes.c_void_p()
         if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0 or not factory:
-            return None
+            return []
         try:
             enum_adapters1 = _vtbl(factory, 12, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
             adapter = ctypes.c_void_p()
             if enum_adapters1(factory, 0, ctypes.byref(adapter)) != 0 or not adapter:
-                return None
+                return []
             try:
                 enum_outputs = _vtbl(adapter, 7, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
                 for idx in range(16):
@@ -73,14 +72,8 @@ def _resolve_dda_output_idx(mon_rect) -> Optional[int]:
                         desc = _DXGI_OUTPUT_DESC()
                         _vtbl(out, 7, ctypes.c_long, ctypes.POINTER(_DXGI_OUTPUT_DESC))(out, ctypes.byref(desc))
                         r = desc.DesktopCoordinates
-                        if (
-                            desc.AttachedToDesktop
-                            and r.left == mx
-                            and r.top == my
-                            and (r.right - r.left) == mw
-                            and (r.bottom - r.top) == mh
-                        ):
-                            return idx
+                        if desc.AttachedToDesktop and (r.right - r.left) > 0 and (r.bottom - r.top) > 0:
+                            outputs.append((idx, int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top)))
                     finally:
                         _vtbl(out, 2, ctypes.c_ulong)(out)
             finally:
@@ -88,7 +81,55 @@ def _resolve_dda_output_idx(mon_rect) -> Optional[int]:
         finally:
             _vtbl(factory, 2, ctypes.c_ulong)(factory)
     except Exception:
+        return []
+    return outputs
+
+
+def normalize_capture_region(region) -> Optional[list[int]]:
+    """Validate and normalize [x, y, w, h] capture region to even H.264/NVENC-safe dimensions (>=160x120)."""
+    if not isinstance(region, (list, tuple)) or len(region) != 4:
         return None
+    try:
+        x, y, w, h = [int(round(float(v))) for v in region]
+    except Exception:
+        return None
+    if w < 64 or h < 64:
+        return None
+    w = max(160, w - (w % 2))
+    h = max(120, h - (h % 2))
+    return [x, y, w, h]
+
+
+def _resolve_region_for_dda(region: list[int]) -> tuple[Optional[int], int, int, int, int]:
+    """Match a global physical capture region [rx, ry, rw, rh] to a single DXGI output_idx for zero-copy ddagrab.
+    Returns (output_idx, rel_x, rel_y, w, h) if completely inside one monitor, else (None, rx, ry, w, h) for gdigrab.
+    """
+    rx, ry, rw, rh = region
+    outputs = _enumerate_dxgi_outputs()
+    for idx, mx, my, mw, mh in outputs:
+        # Allow 2px tolerance at monitor edges and clamp safely inside the monitor bounds
+        if (
+            rx >= mx - 2
+            and ry >= my - 2
+            and (rx + rw) <= (mx + mw + 2)
+            and (ry + rh) <= (my + mh + 2)
+            and rw <= mw
+            and rh <= mh
+        ):
+            ox = max(0, min(mw - rw, rx - mx))
+            oy = max(0, min(mh - rh, ry - my))
+            return idx, ox, oy, rw, rh
+    return None, rx, ry, rw, rh
+
+
+def _resolve_dda_output_idx(mon_rect) -> Optional[int]:
+    """Match a monitor [x, y, w, h] to its exact DXGI output_idx for zero-copy GPU ddagrab."""
+    if os.name != "nt" or not mon_rect or len(mon_rect) != 4:
+        return None
+    mx, my, mw, mh = [int(v) for v in mon_rect]
+    for idx, ox, oy, ow, oh in _enumerate_dxgi_outputs():
+        if ox == mx and oy == my and ow == mw and oh == mh:
+            return idx
     return None
 
 
@@ -1280,12 +1321,28 @@ class MediaEngine:
         rec_preset = RECORD_QUALITY_PRESETS.get(rec_q_key, RECORD_QUALITY_PRESETS["1080p_hd"])
         rec_codec = rec_preset["codec"]
         rec_scale = rec_preset["scale"]
-        # If desktop is >1080p (e.g. 4K/2K) and user picked a 1080p recording preset, scale cleanly to 1920x1080;
-        # keep rec_scale="" on <=1080p displays for zero-copy GPU performance!
-        mon_rect_chk = cfg.get("monitor_rect")
+        # Region capture (optional [x, y, w, h] in physical desktop pixels)
+        cap_region = normalize_capture_region(cfg.get("capture_region"))
+        # If desktop/region is >1080p (e.g. 4K/2K) and user picked a 1080p recording preset, scale cleanly;
+        # keep rec_scale="" on <=1080p displays or regions for zero-copy GPU 1:1 clarity!
+        mon_rect_chk = cap_region if cap_region else cfg.get("monitor_rect")
         if not rec_scale and rec_q_key in ("1080p_std", "1080p_hd") and mon_rect_chk and len(mon_rect_chk) == 4:
             if int(mon_rect_chk[2]) > 1920 or int(mon_rect_chk[3]) > 1080:
                 rec_scale = "1920:1080"
+
+        def _fit_scale_expr(target_wh: str) -> str:
+            """Return FFmpeg scale filter string; when region capture is active, preserve aspect ratio & skip upscaling."""
+            if not target_wh:
+                return ""
+            if cap_region is None:
+                return f"scale={target_wh}:flags=fast_bilinear"
+            try:
+                tw, th = [int(v) for v in target_wh.split(":", 1)]
+                if cap_region[2] <= tw and cap_region[3] <= th:
+                    return ""
+                return f"scale={tw}:{th}:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            except Exception:
+                return f"scale={target_wh}:flags=fast_bilinear"
         rec_cq = rec_preset["cq"]
         rec_maxrate = rec_preset["maxrate"]
         rec_bufsize = rec_preset["bufsize"]
@@ -1374,20 +1431,34 @@ class MediaEngine:
 
         use_audio_pipe = (stdin_mode is not None) or (named_pipe_spec is not None)
 
-        # Multi-monitor capture:
-        # - macOS: AVFoundation native screen capture -> Apple VideoToolbox hardware encode
-        # - Windows: Zero-copy GPU ddagrab via DXGI output_idx (fallback to gdigrab for virtual displays)
+        # Multi-monitor / Region capture:
+        # - macOS: AVFoundation native screen capture (+ optional crop) -> Apple VideoToolbox hardware encode
+        # - Windows: Zero-copy GPU ddagrab (full monitor OR native offset_x/offset_y/video_size region!)
+        #            with automatic gdigrab fallback for virtual displays or cross-monitor regions
         mon_rect = cfg.get("monitor_rect")
         is_primary = cfg.get("monitor_is_primary", monitor_idx == 0)
         primary_aud_idx = cast_aud_idx if cast else rec_aud_idx
 
         dda_idx = None
+        dda_region_opts = ""
         if IS_WIN and not self._force_gdigrab:
-            dda_idx = _resolve_dda_output_idx(mon_rect) if mon_rect else (0 if is_primary else None)
-            if dda_idx is None and (is_primary or not mon_rect):
-                dda_idx = 0
+            if cap_region is not None:
+                dda_idx, rox, roy, rw, rh = _resolve_region_for_dda(cap_region)
+                if dda_idx is not None:
+                    dda_region_opts = f":offset_x={rox}:offset_y={roy}:video_size={rw}x{rh}"
+            else:
+                dda_idx = _resolve_dda_output_idx(mon_rect) if mon_rect else (0 if is_primary else None)
+                if dda_idx is None and (is_primary or not mon_rect):
+                    dda_idx = 0
 
         cast_scale = cfg.get("scale", "")
+        cast_scale_expr = _fit_scale_expr(cast_scale)
+        rec_scale_expr = _fit_scale_expr(rec_scale)
+        wifi_scale_expr = (
+            "scale=1280:720:force_original_aspect_ratio=decrease:flags=fast_bilinear,scale=trunc(iw/2)*2:trunc(ih/2)*2"
+            if cap_region is not None
+            else "scale=1280:720:flags=fast_bilinear"
+        )
         rec_map_label = "[v2]"
         if IS_MAC:
             screens = list_avfoundation_screens(ffmpeg)
@@ -1401,28 +1472,35 @@ class MediaEngine:
             ]
             v_in = f"{next_in_idx}:v"
             even_f = "scale=trunc(iw/2)*2:trunc(ih/2)*2:flags=fast_bilinear"
+            crop_pre = ""
+            if cap_region is not None:
+                mx_off = int(mon_rect[0]) if (mon_rect and len(mon_rect) == 4) else 0
+                my_off = int(mon_rect[1]) if (mon_rect and len(mon_rect) == 4) else 0
+                cx = max(0, cap_region[0] - mx_off)
+                cy = max(0, cap_region[1] - my_off)
+                crop_pre = f"crop={cap_region[2]}:{cap_region[3]}:{cx}:{cy},"
             if cast and record and rec_path:
-                fg_parts = [f"[{v_in}]split=2[c0][r0]"]
-                c_sc = f"scale={cast_scale}:flags=fast_bilinear" if cast_scale else even_f
+                fg_parts = [f"[{v_in}]{crop_pre}split=2[c0][r0]"]
+                c_sc = cast_scale_expr or even_f
                 fg_parts.append(f"[c0]{c_sc},format=yuv420p[v1]")
                 r_parts = []
                 if rec_fps != cast_fps:
                     r_parts.append(f"fps={rec_fps}")
-                r_parts.append(f"scale={rec_scale}:flags=fast_bilinear" if rec_scale else even_f)
+                r_parts.append(rec_scale_expr or even_f)
                 r_parts.append("format=yuv420p")
                 fg_parts.append(f"[r0]{','.join(r_parts)}[v2]")
                 rec_map_label = "[v2]"
                 cmd += ["-filter_complex", ";".join(fg_parts), "-map", "[v1]"]
             elif enable_wifi_sub:
-                fg_parts = [f"[{v_in}]split=2[c0][w0]"]
-                c_sc = f"scale={cast_scale}:flags=fast_bilinear" if cast_scale else even_f
+                fg_parts = [f"[{v_in}]{crop_pre}split=2[c0][w0]"]
+                c_sc = cast_scale_expr or even_f
                 fg_parts.append(f"[c0]{c_sc},format=yuv420p[vout]")
-                fg_parts.append("[w0]fps=30,scale=1280:720:flags=fast_bilinear,format=yuv420p[vwifi]")
+                fg_parts.append(f"[w0]fps=30,{wifi_scale_expr},format=yuv420p[vwifi]")
                 cmd += ["-filter_complex", ";".join(fg_parts), "-map", "[vout]"]
             else:
-                active_scale = cast_scale if cast else rec_scale
-                s_expr = f"scale={active_scale}:flags=fast_bilinear" if active_scale else even_f
-                cmd += ["-filter_complex", f"[{v_in}]{s_expr},format=yuv420p[vout]", "-map", "[vout]"]
+                active_scale_expr = cast_scale_expr if cast else rec_scale_expr
+                s_expr = active_scale_expr or even_f
+                cmd += ["-filter_complex", f"[{v_in}]{crop_pre}{s_expr},format=yuv420p[vout]", "-map", "[vout]"]
             if primary_aud_idx is not None:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
         elif dda_idx is not None:
@@ -1431,9 +1509,9 @@ class MediaEngine:
             need_hwdown = active_win_enc not in ("h264_nvenc", "hevc_nvenc")
             sw_fmt = "yuv420p" if active_win_enc == "libx264" else "nv12"
             if cast and record and rec_path:
-                fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={cast_fps}:draw_mouse=1,split=2[c0][r0]"]
-                if cast_scale:
-                    fg_parts.append(f"[c0]hwdownload,format=bgra,scale={cast_scale}:flags=fast_bilinear,format={sw_fmt}[v1]")
+                fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={cast_fps}:draw_mouse=1{dda_region_opts},split=2[c0][r0]"]
+                if cast_scale_expr:
+                    fg_parts.append(f"[c0]hwdownload,format=bgra,{cast_scale_expr},format={sw_fmt}[v1]")
                     cast_map = "[v1]"
                 elif need_hwdown:
                     fg_parts.append(f"[c0]hwdownload,format=bgra,format={sw_fmt}[v1]")
@@ -1444,8 +1522,8 @@ class MediaEngine:
                 r_chain = []
                 if rec_fps != cast_fps:
                     r_chain.append(f"fps={rec_fps}")
-                if rec_scale:
-                    r_chain.append(f"hwdownload,format=bgra,scale={rec_scale}:flags=fast_bilinear,format={sw_fmt}")
+                if rec_scale_expr:
+                    r_chain.append(f"hwdownload,format=bgra,{rec_scale_expr},format={sw_fmt}")
                 elif need_hwdown:
                     r_chain.append(f"hwdownload,format=bgra,format={sw_fmt}")
                 if r_chain:
@@ -1456,30 +1534,32 @@ class MediaEngine:
 
                 cmd += ["-filter_complex", ";".join(fg_parts), "-map", cast_map]
             else:
-                active_scale = cast_scale if cast else rec_scale
+                active_scale_expr = cast_scale_expr if cast else rec_scale_expr
                 if enable_wifi_sub:
-                    fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={capture_fps}:draw_mouse=1,split=2[c0][w0]"]
-                    if active_scale:
-                        fg_parts.append(f"[c0]hwdownload,format=bgra,scale={active_scale}:flags=fast_bilinear,format={sw_fmt}[vout]")
+                    fg_parts = [f"ddagrab=output_idx={dda_idx}:framerate={capture_fps}:draw_mouse=1{dda_region_opts},split=2[c0][w0]"]
+                    if active_scale_expr:
+                        fg_parts.append(f"[c0]hwdownload,format=bgra,{active_scale_expr},format={sw_fmt}[vout]")
                         cast_map = "[vout]"
                     elif need_hwdown:
                         fg_parts.append(f"[c0]hwdownload,format=bgra,format={sw_fmt}[vout]")
                         cast_map = "[vout]"
                     else:
                         cast_map = "[c0]"
-                    fg_parts.append(f"[w0]fps=30,hwdownload,format=bgra,scale=1280:720:flags=fast_bilinear,format={sw_fmt}[vwifi]")
+                    fg_parts.append(f"[w0]fps=30,hwdownload,format=bgra,{wifi_scale_expr},format={sw_fmt}[vwifi]")
                     cmd += ["-filter_complex", ";".join(fg_parts), "-map", cast_map]
                 else:
-                    base_vf = f"ddagrab=output_idx={dda_idx}:framerate={capture_fps}:draw_mouse=1"
-                    if active_scale:
-                        base_vf += f",hwdownload,format=bgra,scale={active_scale}:flags=fast_bilinear,format={sw_fmt}"
+                    base_vf = f"ddagrab=output_idx={dda_idx}:framerate={capture_fps}:draw_mouse=1{dda_region_opts}"
+                    if active_scale_expr:
+                        base_vf += f",hwdownload,format=bgra,{active_scale_expr},format={sw_fmt}"
                     elif need_hwdown:
                         base_vf += f",hwdownload,format=bgra,format={sw_fmt}"
                     cmd += ["-filter_complex", f"{base_vf}[vout]", "-map", "[vout]"]
             if primary_aud_idx is not None:
                 cmd += ["-map", f"{primary_aud_idx}:a"]
         else:
-            if mon_rect and len(mon_rect) == 4:
+            if cap_region is not None:
+                mx, my, mw, mh = cap_region
+            elif mon_rect and len(mon_rect) == 4:
                 mx, my, mw, mh = [int(v) for v in mon_rect]
             else:
                 mx, my, mw, mh = 0, 0, 1920, 1080
@@ -1504,27 +1584,27 @@ class MediaEngine:
             v_in = f"{next_in_idx}:v"
             if cast and record and rec_path:
                 fg_parts = [f"[{v_in}]split=2[c0][r0]"]
-                c_sc = f"scale={cast_scale}:flags=fast_bilinear," if cast_scale else ""
+                c_sc = f"{cast_scale_expr}," if cast_scale_expr else ""
                 fg_parts.append(f"[c0]{c_sc}format=nv12[v1]")
                 r_parts = []
                 if rec_fps != cast_fps:
                     r_parts.append(f"fps={rec_fps}")
-                if rec_scale:
-                    r_parts.append(f"scale={rec_scale}:flags=fast_bilinear")
+                if rec_scale_expr:
+                    r_parts.append(rec_scale_expr)
                 r_parts.append("format=nv12")
                 fg_parts.append(f"[r0]{','.join(r_parts)}[v2]")
                 rec_map_label = "[v2]"
                 cmd += ["-filter_complex", ";".join(fg_parts), "-map", "[v1]"]
             elif enable_wifi_sub:
                 fg_parts = [f"[{v_in}]split=2[c0][w0]"]
-                c_sc = f"scale={cast_scale}:flags=fast_bilinear," if cast_scale else ""
+                c_sc = f"{cast_scale_expr}," if cast_scale_expr else ""
                 fg_parts.append(f"[c0]{c_sc}format=yuv420p[vout]")
-                fg_parts.append("[w0]fps=30,scale=1280:720:flags=fast_bilinear,format=yuv420p[vwifi]")
+                fg_parts.append(f"[w0]fps=30,{wifi_scale_expr},format=yuv420p[vwifi]")
                 cmd += ["-filter_complex", ";".join(fg_parts), "-map", "[vout]"]
             else:
-                active_scale = cast_scale if cast else rec_scale
-                if active_scale:
-                    cmd += ["-filter_complex", f"[{v_in}]scale={active_scale}:flags=fast_bilinear,format=yuv420p[vout]", "-map", "[vout]"]
+                active_scale_expr = cast_scale_expr if cast else rec_scale_expr
+                if active_scale_expr:
+                    cmd += ["-filter_complex", f"[{v_in}]{active_scale_expr},format=yuv420p[vout]", "-map", "[vout]"]
                 else:
                     cmd += ["-map", v_in, "-pix_fmt", "yuv420p"]
             if primary_aud_idx is not None:

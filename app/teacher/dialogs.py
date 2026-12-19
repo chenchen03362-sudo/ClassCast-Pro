@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QTime, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -3209,3 +3209,367 @@ class GroupingDialog(QDialog):
                 lines.append(f"{gn} ({len(mems)}人)：" + ("、".join(mems) if mems else "无"))
         QGuiApplication.clipboard().setText("\n".join(lines))
         QMessageBox.information(self, "已复制", "分组名单已复制到剪贴板。")
+
+
+def logical_rect_to_physical(rect: QRect) -> list[int]:
+    """Convert a global Qt logical QRect into even physical pixel coordinates [x, y, w, h] for FFmpeg."""
+    r = rect.normalized()
+    sc = QGuiApplication.screenAt(r.center()) or QGuiApplication.primaryScreen()
+    if sc is None:
+        w = max(160, r.width() - (r.width() % 2))
+        h = max(120, r.height() - (r.height() % 2))
+        return [r.x(), r.y(), w, h]
+    g = sc.geometry()
+    dpr = float(sc.devicePixelRatio() or 1.0)
+    px = int(g.x() + round((r.x() - g.x()) * dpr))
+    py = int(g.y() + round((r.y() - g.y()) * dpr))
+    pw = int(round(r.width() * dpr))
+    ph = int(round(r.height() * dpr))
+    pw = max(160, pw - (pw % 2))
+    ph = max(120, ph - (ph % 2))
+    return [px, py, pw, ph]
+
+
+def physical_rect_to_logical(region: list[int]) -> QRect:
+    """Convert physical [x, y, w, h] capture region back into a global Qt logical QRect for overlay display."""
+    rx, ry, rw, rh = [int(v) for v in region]
+    screens = QGuiApplication.screens()
+    target_sc = None
+    for sc in screens:
+        g = sc.geometry()
+        dpr = float(sc.devicePixelRatio() or 1.0)
+        pw = int(round(g.width() * dpr))
+        ph = int(round(g.height() * dpr))
+        if g.x() - 4 <= rx <= g.x() + pw + 4 and g.y() - 4 <= ry <= g.y() + ph + 4:
+            target_sc = sc
+            break
+    sc = target_sc or QGuiApplication.primaryScreen()
+    if sc is None:
+        return QRect(rx, ry, rw, rh)
+    g = sc.geometry()
+    dpr = float(sc.devicePixelRatio() or 1.0)
+    lx = int(g.x() + round((rx - g.x()) / dpr))
+    ly = int(g.y() + round((ry - g.y()) / dpr))
+    lw = max(20, int(round(rw / dpr)))
+    lh = max(20, int(round(rh / dpr)))
+    return QRect(lx, ly, lw, lh)
+
+
+class RegionSelectorOverlay(QDialog):
+    """Apple-style live full-desktop interactive region selector spanning all monitors.
+    Supports drag-to-select, move box, 8-handle fine resize, Enter confirm, Esc/right-click cancel.
+    """
+
+    HANDLE_R = 6
+
+    def __init__(self, title_hint: str = "拖动框选投屏/录屏区域", initial_region: list[int] | None = None, parent=None):
+        super().__init__(parent)
+        self.title_hint = title_hint
+        self.selected_region: list[int] | None = None
+        self._sel_rect: QRect = QRect()
+        self._drag_mode: str = ""  # "", "new", "move", "tl","t","tr","r","br","b","bl","l"
+        self._drag_origin: QPoint = QPoint()
+        self._drag_start_rect: QRect = QRect()
+
+        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+
+        screens = QGuiApplication.screens()
+        if screens:
+            virt = QRect(screens[0].geometry())
+            for sc in screens[1:]:
+                virt = virt.united(sc.geometry())
+        else:
+            virt = QRect(0, 0, 1920, 1080)
+        self._virt = virt
+        self.setGeometry(virt)
+
+        # Floating action bar shown directly beneath the drawn region
+        self._bar = QFrame(self)
+        self._bar.setObjectName("RegActionBar")
+        self._bar.setStyleSheet(
+            "QFrame#RegActionBar { background: rgba(28, 28, 30, 236); border: 1px solid rgba(255,255,255,48); "
+            "border-radius: 10px; font-family: 'Microsoft YaHei UI'; }"
+            "QPushButton { background: rgba(255,255,255,22); color: #F5F5F7; border: none; border-radius: 7px; "
+            "padding: 5px 12px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: rgba(255,255,255,40); }"
+            "QPushButton#ConfirmBtn { background: #007AFF; color: #FFFFFF; }"
+            "QPushButton#ConfirmBtn:hover { background: #0066D6; }"
+        )
+        bl = QHBoxLayout(self._bar)
+        bl.setContentsMargins(8, 6, 8, 6)
+        bl.setSpacing(6)
+
+        self._lbl_size = QLabel("0 x 0", self._bar)
+        self._lbl_size.setStyleSheet("background: transparent; color: #AEAEB2; font-size: 12px; padding: 0px 4px;")
+        bl.addWidget(self._lbl_size)
+
+        self.btn_confirm = QPushButton("确认区域", self._bar)
+        self.btn_confirm.setObjectName("ConfirmBtn")
+        self.btn_confirm.setCursor(Qt.PointingHandCursor)
+        self.btn_confirm.clicked.connect(self._confirm)
+        bl.addWidget(self.btn_confirm)
+
+        self.btn_reset = QPushButton("重选", self._bar)
+        self.btn_reset.setCursor(Qt.PointingHandCursor)
+        self.btn_reset.clicked.connect(self._reset_selection)
+        bl.addWidget(self.btn_reset)
+
+        self.btn_cancel = QPushButton("取消", self._bar)
+        self.btn_cancel.setCursor(Qt.PointingHandCursor)
+        self.btn_cancel.clicked.connect(self.reject)
+        bl.addWidget(self.btn_cancel)
+
+        self._bar.adjustSize()
+        self._bar.hide()
+
+        if initial_region and len(initial_region) == 4:
+            lr = physical_rect_to_logical(initial_region)
+            local_r = QRect(lr.x() - virt.x(), lr.y() - virt.y(), lr.width(), lr.height())
+            if local_r.width() >= 40 and local_r.height() >= 40:
+                self._sel_rect = local_r.intersected(self.rect())
+                self._position_bar()
+
+    def _to_global_rect(self, local_r: QRect) -> QRect:
+        r = local_r.normalized()
+        return QRect(r.x() + self._virt.x(), r.y() + self._virt.y(), r.width(), r.height())
+
+    def _handle_rects(self, r: QRect) -> dict[str, QRect]:
+        cx, cy = r.center().x(), r.center().y()
+        hr = self.HANDLE_R
+        pts = {
+            "tl": QPoint(r.left(), r.top()),
+            "t": QPoint(cx, r.top()),
+            "tr": QPoint(r.right(), r.top()),
+            "r": QPoint(r.right(), cy),
+            "br": QPoint(r.right(), r.bottom()),
+            "b": QPoint(cx, r.bottom()),
+            "bl": QPoint(r.left(), r.bottom()),
+            "l": QPoint(r.left(), cy),
+        }
+        return {k: QRect(p.x() - hr, p.y() - hr, hr * 2, hr * 2) for k, p in pts.items()}
+
+    def _hit_test(self, pos: QPoint) -> str:
+        r = self._sel_rect.normalized()
+        if r.width() < 8 or r.height() < 8:
+            return ""
+        for k, hr in self._handle_rects(r).items():
+            if hr.adjusted(-3, -3, 3, 3).contains(pos):
+                return k
+        if r.contains(pos):
+            return "move"
+        return ""
+
+    def _position_bar(self):
+        r = self._sel_rect.normalized()
+        if r.width() < 20 or r.height() < 20:
+            self._bar.hide()
+            return
+        phys = logical_rect_to_physical(self._to_global_rect(r))
+        self._lbl_size.setText(f"{phys[2]} x {phys[3]}")
+        self._bar.adjustSize()
+        bx = max(12, min(self.width() - self._bar.width() - 12, r.right() - self._bar.width() + 1))
+        by = r.bottom() + 10
+        if by + self._bar.height() > self.height() - 12:
+            by = max(12, r.top() - self._bar.height() - 10)
+        self._bar.move(bx, by)
+        self._bar.show()
+        self._bar.raise_()
+
+    def _reset_selection(self):
+        self._sel_rect = QRect()
+        self._bar.hide()
+        self.setCursor(Qt.CrossCursor)
+        self.update()
+
+    def _confirm(self):
+        r = self._sel_rect.normalized()
+        if r.width() < 30 or r.height() < 30:
+            return
+        self.selected_region = logical_rect_to_physical(self._to_global_rect(r))
+        self.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape:
+            self.reject()
+            return
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self._confirm()
+            return
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.RightButton:
+            self.reject()
+            return
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position().toPoint()
+        hit = self._hit_test(pos)
+        if hit:
+            self._drag_mode = hit
+            self._drag_origin = pos
+            self._drag_start_rect = self._sel_rect.normalized()
+        else:
+            self._drag_mode = "new"
+            self._drag_origin = pos
+            self._sel_rect = QRect(pos, pos)
+            self._bar.hide()
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        pos = event.position().toPoint()
+        if not self._drag_mode:
+            hit = self._hit_test(pos)
+            cursor_map = {
+                "tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor,
+                "tr": Qt.SizeBDiagCursor, "bl": Qt.SizeBDiagCursor,
+                "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
+                "l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor,
+                "move": Qt.SizeAllCursor,
+            }
+            self.setCursor(cursor_map.get(hit, Qt.CrossCursor))
+            return
+
+        if self._drag_mode == "new":
+            self._sel_rect = QRect(self._drag_origin, pos).normalized().intersected(self.rect())
+        elif self._drag_mode == "move":
+            dx = pos.x() - self._drag_origin.x()
+            dy = pos.y() - self._drag_origin.y()
+            nr = QRect(self._drag_start_rect)
+            nr.translate(dx, dy)
+            if nr.left() < 0:
+                nr.moveLeft(0)
+            if nr.top() < 0:
+                nr.moveTop(0)
+            if nr.right() >= self.width():
+                nr.moveRight(self.width() - 1)
+            if nr.bottom() >= self.height():
+                nr.moveBottom(self.height() - 1)
+            self._sel_rect = nr
+        else:
+            nr = QRect(self._drag_start_rect)
+            if "l" in self._drag_mode:
+                nr.setLeft(min(pos.x(), nr.right() - 40))
+            if "r" in self._drag_mode:
+                nr.setRight(max(pos.x(), nr.left() + 40))
+            if "t" in self._drag_mode:
+                nr.setTop(min(pos.y(), nr.bottom() - 40))
+            if "b" in self._drag_mode:
+                nr.setBottom(max(pos.y(), nr.top() + 40))
+            self._sel_rect = nr.normalized().intersected(self.rect())
+        self._position_bar()
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._drag_mode:
+            self._drag_mode = ""
+            self._position_bar()
+            self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton and self._sel_rect.normalized().contains(event.position().toPoint()):
+            self._confirm()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        dim = QColor(15, 23, 42, 118)
+        r = self._sel_rect.normalized()
+
+        if r.width() >= 4 and r.height() >= 4:
+            # Draw 4 dim bands AROUND the clear capture hole (crystal-clear live desktop inside!)
+            p.fillRect(QRect(0, 0, self.width(), r.top()), dim)
+            p.fillRect(QRect(0, r.bottom() + 1, self.width(), self.height() - r.bottom() - 1), dim)
+            p.fillRect(QRect(0, r.top(), r.left(), r.height()), dim)
+            p.fillRect(QRect(r.right() + 1, r.top(), self.width() - r.right() - 1, r.height()), dim)
+
+            # Crisp Apple Blue selection border + subtle outer glow
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QPen(QColor(0, 122, 255, 245), 2.0))
+            p.drawRect(r)
+
+            # 8 white-filled Apple Blue handles
+            p.setBrush(QColor("#FFFFFF"))
+            p.setPen(QPen(QColor("#007AFF"), 1.6))
+            for hr in self._handle_rects(r).values():
+                p.drawEllipse(hr)
+
+            # Top-left live physical coordinate pill
+            phys = logical_rect_to_physical(self._to_global_rect(r))
+            tag_txt = f"{phys[2]} x {phys[3]}  ({phys[0]}, {phys[1]})"
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(tag_txt) + 18
+            th = 24
+            tx = max(10, min(self.width() - tw - 10, r.left()))
+            ty = r.top() - th - 6
+            if ty < 10:
+                ty = r.top() + 8
+            pill = QRectF(tx, ty, tw, th)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(28, 28, 30, 224))
+            p.drawRoundedRect(pill, 6.0, 6.0)
+            p.setPen(QColor("#F5F5F7"))
+            p.drawText(pill, Qt.AlignCenter, tag_txt)
+        else:
+            p.fillRect(self.rect(), dim)
+
+        # Top-center instruction pill on primary screen
+        prim = QGuiApplication.primaryScreen()
+        pg = prim.geometry() if prim else self._virt
+        tip_txt = f"{self.title_hint}  ·  拖动框选  ·  Enter 确认  ·  Esc / 右键取消"
+        fm = p.fontMetrics()
+        bw = fm.horizontalAdvance(tip_txt) + 28
+        bh = 32
+        bx = (pg.x() - self._virt.x()) + (pg.width() - bw) // 2
+        by = (pg.y() - self._virt.y()) + 18
+        tip_rect = QRectF(bx, by, bw, bh)
+        p.setPen(QPen(QColor(255, 255, 255, 55), 1.0))
+        p.setBrush(QColor(28, 28, 30, 232))
+        p.drawRoundedRect(tip_rect, 16.0, 16.0)
+        p.setPen(QColor("#F5F5F7"))
+        p.drawText(tip_rect, Qt.AlignCenter, tip_txt)
+
+
+class RegionBorderOverlay(QWidget):
+    """Click-through outline drawn strictly OUTSIDE the active capture region so it NEVER appears inside cast/recording."""
+
+    BORDER_W = 3
+
+    def __init__(self, color_hex: str = "#007AFF", parent=None):
+        super().__init__(parent)
+        self._color = QColor(color_hex)
+        self.setWindowFlags(
+            Qt.WindowStaysOnTopHint
+            | Qt.FramelessWindowHint
+            | Qt.Tool
+            | Qt.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def show_region(self, physical_region: list[int], color_hex: str | None = None):
+        if color_hex:
+            self._color = QColor(color_hex)
+        lr = physical_rect_to_logical(physical_region)
+        pad = self.BORDER_W + 2
+        # Expand strictly OUTSIDE the capture region so the border pixels are NEVER inside the FFmpeg crop box!
+        self.setGeometry(lr.adjusted(-pad, -pad, pad, pad))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(self._color, float(self.BORDER_W), Qt.DashLine)
+        pen.setDashPattern([6.0, 4.0])
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        half = self.BORDER_W / 2.0 + 0.5
+        p.drawRect(QRectF(half, half, max(10.0, self.width() - half * 2.0), max(10.0, self.height() - half * 2.0)))

@@ -77,6 +77,8 @@ from teacher.dialogs import (
     OpenTargetDialog,
     PollDialog,
     PowerControlDialog,
+    RegionBorderOverlay,
+    RegionSelectorOverlay,
     SendMessageDialog,
     TeacherChatDialog,
     UnifiedSettingsDialog,
@@ -89,6 +91,7 @@ from teacher.media_engine import (
     RECORD_QUALITY_PRESETS,
     concat_mp4_segments,
     get_default_record_dir,
+    normalize_capture_region,
 )
 from teacher.remote_viewer import RemoteControlDialog
 
@@ -708,6 +711,8 @@ class TeacherMainWindow(QMainWindow):
         self._demo_student_ip: str | None = None
         self._resync_ts: dict[str, float] = {}
         self._power_sched_sync_ts: dict[str, float] = {}
+        self._cast_region_border = RegionBorderOverlay("#007AFF")
+        self._rec_region_border = RegionBorderOverlay("#FF3B30")
         self._quitting = False
 
         hw_dir_str = self.cfg.get("homework_dir", "").strip()
@@ -949,6 +954,13 @@ class TeacherMainWindow(QMainWindow):
         self.cmb_monitor = QComboBox()
         self._populate_monitors()
         bar2.addWidget(self.cmb_monitor)
+
+        self.btn_region = QPushButton("划区选择")
+        self.btn_region.setObjectName("GhostBtn")
+        self.btn_region.setCursor(Qt.PointingHandCursor)
+        self.btn_region.clicked.connect(self._open_region_menu)
+        bar2.addWidget(self.btn_region)
+        self._refresh_region_btn()
 
         bar2.addStretch()
 
@@ -1250,6 +1262,153 @@ class TeacherMainWindow(QMainWindow):
         save_config(self.cfg)
         self._log(f"已将【{self.cmb_monitor.currentText()}】设为默认投屏显示器。")
 
+    def _refresh_region_btn(self):
+        if not hasattr(self, "btn_region"):
+            return
+        cr = normalize_capture_region(self.cfg.get("cast_region"))
+        rr = normalize_capture_region(self.cfg.get("record_region"))
+        if cr and rr and cr == rr:
+            self.btn_region.setText(f"划区 {cr[2]}x{cr[3]}")
+            self.btn_region.setStyleSheet(
+                "QPushButton { background: #EBF4FF; color: #0066D6; border: 1px solid #B5D6FF; "
+                "border-radius: 7px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover { background: #DCEBFF; }"
+            )
+            self.btn_region.setToolTip(
+                f"投屏与录屏均已启用划区：{cr[2]}x{cr[3]} (起点 {cr[0]},{cr[1]})\n点击可重选或恢复全屏"
+            )
+        elif cr or rr:
+            if cr and rr:
+                lbl = "双划区"
+            elif cr:
+                lbl = f"投屏划区 {cr[2]}x{cr[3]}"
+            else:
+                lbl = f"录屏划区 {rr[2]}x{rr[3]}"
+            self.btn_region.setText(lbl)
+            self.btn_region.setStyleSheet(
+                "QPushButton { background: #EBF4FF; color: #0066D6; border: 1px solid #B5D6FF; "
+                "border-radius: 7px; padding: 4px 10px; font-size: 12px; font-weight: 600; }"
+                "QPushButton:hover { background: #DCEBFF; }"
+            )
+            c_txt = f"划区 {cr[2]}x{cr[3]} ({cr[0]},{cr[1]})" if cr else "全屏"
+            r_txt = f"划区 {rr[2]}x{rr[3]} ({rr[0]},{rr[1]})" if rr else "全屏"
+            self.btn_region.setToolTip(f"投屏：{c_txt}\n录屏：{r_txt}\n点击可调整或恢复全屏")
+        else:
+            self.btn_region.setText("划区选择")
+            self.btn_region.setStyleSheet("")
+            self.btn_region.setToolTip("支持自由框选投屏区域或录屏区域（可分别设置或同时生效）")
+
+    def _refresh_region_borders(self):
+        cr = normalize_capture_region(self.cfg.get("cast_region"))
+        rr = normalize_capture_region(self.cfg.get("record_region"))
+        show_cast = bool(self.media.is_casting and not self._demo_student_ip and cr is not None)
+        show_rec = bool((self.recorder.is_recording or self._rec_paused) and rr is not None)
+        if show_cast and show_rec and cr == rr:
+            # Same region for both cast & record -> show single clean red REC frame to avoid double border
+            self._cast_region_border.hide()
+            self._rec_region_border.show_region(rr, "#FF3B30")
+            return
+        if show_cast and cr is not None:
+            self._cast_region_border.show_region(cr, "#007AFF")
+        else:
+            self._cast_region_border.hide()
+        if show_rec and rr is not None:
+            self._rec_region_border.show_region(rr, "#FF3B30")
+        else:
+            self._rec_region_border.hide()
+
+    def _open_region_menu(self):
+        cr = normalize_capture_region(self.cfg.get("cast_region"))
+        rr = normalize_capture_region(self.cfg.get("record_region"))
+        menu = QMenu(self)
+        menu.setStyleSheet(APPLE_MENU_STYLE)
+        act_both = menu.addAction("框选投屏与录屏区域...")
+        act_cast = menu.addAction("仅框选投屏区域...")
+        act_rec = menu.addAction("仅框选录屏区域...")
+        act_clr_cast = act_clr_rec = act_clr_all = None
+        if cr or rr:
+            menu.addSeparator()
+            if cr:
+                act_clr_cast = menu.addAction(f"恢复全屏投屏（当前 {cr[2]}x{cr[3]}）")
+            if rr:
+                act_clr_rec = menu.addAction(f"恢复全屏录屏（当前 {rr[2]}x{rr[3]}）")
+            if cr and rr:
+                act_clr_all = menu.addAction("全部恢复全屏")
+        chosen = menu.exec(self.btn_region.mapToGlobal(QPoint(0, self.btn_region.height() + 4)))
+        if chosen is None:
+            return
+        if chosen == act_both:
+            self._select_capture_region("both")
+        elif chosen == act_cast:
+            self._select_capture_region("cast")
+        elif chosen == act_rec:
+            self._select_capture_region("record")
+        elif act_clr_cast is not None and chosen == act_clr_cast:
+            self._clear_capture_region("cast")
+        elif act_clr_rec is not None and chosen == act_clr_rec:
+            self._clear_capture_region("record")
+        elif act_clr_all is not None and chosen == act_clr_all:
+            self._clear_capture_region("both")
+
+    def _select_capture_region(self, target: str = "both"):
+        title_map = {
+            "both": "框选投屏与录屏区域",
+            "cast": "框选投屏区域",
+            "record": "框选录屏区域",
+        }
+        init_r = normalize_capture_region(
+            self.cfg.get("record_region") if target == "record" else self.cfg.get("cast_region")
+        )
+        was_vis = self.isVisible()
+        self._cast_region_border.hide()
+        self._rec_region_border.hide()
+        if was_vis:
+            self.hide()
+            QApplication.processEvents()
+            time.sleep(0.08)
+        try:
+            ov = RegionSelectorOverlay(title_map.get(target, "框选区域"), initial_region=init_r)
+            res = ov.exec()
+            picked = ov.selected_region if res == QDialog.Accepted else None
+        finally:
+            if was_vis:
+                self.show()
+                self.raise_()
+                self.activateWindow()
+        if not picked:
+            self._refresh_region_borders()
+            return
+        self._apply_capture_region(target, picked)
+
+    def _apply_capture_region(self, target: str, region: list[int] | None):
+        norm = normalize_capture_region(region) if region is not None else None
+        if target in ("both", "cast"):
+            self.cfg["cast_region"] = norm
+        if target in ("both", "record"):
+            self.cfg["record_region"] = norm
+        save_config(self.cfg)
+        self._refresh_region_btn()
+
+        label_map = {"both": "投屏与录屏", "cast": "投屏", "record": "录屏"}
+        if norm is not None:
+            self._log(f"[划区选择] 已设置{label_map.get(target, '')}区域：{norm[2]}x{norm[3]} (坐标 {norm[0]},{norm[1]})")
+        else:
+            self._log(f"[划区选择] 已恢复{label_map.get(target, '')}为全屏模式。")
+
+        # Hot-apply new cast region immediately if currently casting Teacher screen!
+        if target in ("both", "cast") and self.media.is_casting and not self._demo_student_ip:
+            self._sync_cfg_from_ui()
+            try:
+                self.media.start(self.cfg, cast=True, record=False)
+                self._log("[划区选择] 正在投屏中，已实时热切换学生端画面范围。")
+            except Exception as e:
+                self._log(f"[警告] 热切换投屏区域失败：{e}")
+        self._refresh_region_borders()
+        self._refresh_status_bar()
+
+    def _clear_capture_region(self, target: str = "both"):
+        self._apply_capture_region(target, None)
+
     def _sync_cfg_from_ui(self):
         idx_a = self.cmb_audio.currentIndex()
         self.cfg["audio_mode"] = ["loopback", "both", "mic", "none"][idx_a]
@@ -1286,6 +1445,7 @@ class TeacherMainWindow(QMainWindow):
         self.cfg["force_fullscreen"] = self.chk_force_fs.isChecked()
         self.cfg["sync_record"] = self.chk_sync_rec.isChecked()
         self.cfg["cast_quality_idx"] = idx_q
+        self.cfg["capture_region"] = normalize_capture_region(self.cfg.get("cast_region"))
         save_config(self.cfg)
 
     def _on_force_fs_toggled(self, checked: bool):
@@ -1348,6 +1508,7 @@ class TeacherMainWindow(QMainWindow):
             rec_cfg["monitor_index"] = 0
             rec_cfg["monitor_rect"] = None
             rec_cfg["monitor_is_primary"] = True
+        rec_cfg["capture_region"] = normalize_capture_region(self.cfg.get("record_region"))
         self._active_rec_mon_idx = int(rec_cfg["monitor_index"])
         return rec_cfg
 
@@ -1560,10 +1721,14 @@ class TeacherMainWindow(QMainWindow):
         )
         self._update_media_buttons()
         self._refresh_recording_ui()
-        extra = f" + 同步录屏(显示器 #{self._active_rec_mon_idx}, {rec_path.name})" if rec_path else ""
+        cr_now = normalize_capture_region(self.cfg.get("cast_region"))
+        rr_now = normalize_capture_region(self.cfg.get("record_region"))
+        c_scope = f"划区 {cr_now[2]}x{cr_now[3]}" if cr_now else f"显示器 #{self.cfg.get('monitor_index', 0)}"
+        r_scope = f"划区 {rr_now[2]}x{rr_now[3]}" if rr_now else f"显示器 #{self._active_rec_mon_idx}"
+        extra = f" + 同步录屏({r_scope}, {rec_path.name})" if rec_path else ""
         mode = "强制全屏" if self.cfg["force_fullscreen"] else "小窗模式"
         enc_tag = f", 编码 {self.media.active_encoder}" if self.media.active_encoder else ""
-        self._log(f"开始 60FPS 高清投屏 ({mode}, {'含声音' if with_audio else '静音'}{enc_tag}){extra}")
+        self._log(f"开始 60FPS 高清投屏 ({c_scope}, {mode}, {'含声音' if with_audio else '静音'}{enc_tag}){extra}")
 
     def _toggle_record(self):
         if self.recorder.is_recording or self._rec_paused:
@@ -1590,7 +1755,9 @@ class TeacherMainWindow(QMainWindow):
             r_fps = int(self.cfg.get("record_fps", 60))
             ctx = "（投屏中同步录制，不中断学生画面）" if self.media.is_casting else ""
             enc_tag = f" · {self.recorder.active_encoder}" if self.recorder.active_encoder else ""
-            self._log(f"开始录屏{ctx} (显示器 #{self._active_rec_mon_idx} · {r_fps} FPS · {q_lbl}{enc_tag})：{rec_path}")
+            rr_now = normalize_capture_region(self.cfg.get("record_region"))
+            r_scope = f"划区 {rr_now[2]}x{rr_now[3]}" if rr_now else f"显示器 #{self._active_rec_mon_idx}"
+            self._log(f"开始录屏{ctx} ({r_scope} · {r_fps} FPS · {q_lbl}{enc_tag})：{rec_path}")
         except Exception as e:
             QMessageBox.critical(self, "录屏启动失败", str(e))
 
@@ -3345,6 +3512,7 @@ class TeacherMainWindow(QMainWindow):
         self.lbl_rec_badge.setVisible(rec_active)
         self.rec_btn.style().unpolish(self.rec_btn)
         self.rec_btn.style().polish(self.rec_btn)
+        self._refresh_region_borders()
 
     def _lock_students(self, targets_override: list[str] | None = None):
         targets = targets_override if isinstance(targets_override, list) else self._get_targets()
@@ -5033,22 +5201,26 @@ class TeacherMainWindow(QMainWindow):
             lim_mb = max(0, int(self.cfg.get("record_max_mb", 700)))
             sz_part = f" · {cur_mb:.1f}/{lim_mb} MB" if lim_mb > 0 else (f" · {cur_mb:.1f} MB" if cur_mb > 0 else "")
             seg_part = f" · 第{self._rec_seg_index}段" if self._rec_seg_index > 1 else ""
+            rr_now = normalize_capture_region(self.cfg.get("record_region"))
+            r_src = f"划区 {rr_now[2]}x{rr_now[3]}" if rr_now else f"显示器 #{self._active_rec_mon_idx}"
             if self._rec_paused:
-                parts.append(f"[录屏已暂停] 累计时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx}{sz_part}")
+                parts.append(f"[录屏已暂停] 累计时长 {dur_str}{seg_part} · {r_src}{sz_part}")
             elif rs:
-                parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx} · {rs['fps']} FPS · {rs['bitrate']}{sz_part}")
+                parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · {r_src} · {rs['fps']} FPS · {rs['bitrate']}{sz_part}")
             else:
-                parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · 显示器 #{self._active_rec_mon_idx}{sz_part}")
+                parts.append(f"[录屏中] 总时长 {dur_str}{seg_part} · {r_src}{sz_part}")
         if self.media.is_casting:
             cs = self._last_cast_stat
             ns = self.http_srv.get_cast_net_stats()
             viewers = f"{ns['wired']}有线" + (f"+{ns['wifi']}无线" if ns["wifi"] else "")
             pct = min(100, int(round(ns["mbps"] / 10.0)))
             net_part = f" · {viewers} 总带宽 {ns['mbps']:.0f} Mbps (千兆 {pct}%)" if (ns["wired"] + ns["wifi"]) > 0 else ""
+            cr_now = normalize_capture_region(self.cfg.get("cast_region"))
+            c_reg_part = f" · 划区 {cr_now[2]}x{cr_now[3]}" if (cr_now and not self._demo_student_ip) else ""
             if cs:
-                parts.append(f"[60FPS 投屏中] {cs['fps']} FPS · {cs['bitrate']} · 时长 {cs['time']}{net_part}")
+                parts.append(f"[60FPS 投屏中{c_reg_part}] {cs['fps']} FPS · {cs['bitrate']} · 时长 {cs['time']}{net_part}")
             else:
-                parts.append(f"[60FPS 投屏中]{net_part}")
+                parts.append(f"[60FPS 投屏中{c_reg_part}]{net_part}")
         if parts:
             self.status_lbl.setText("  |  ".join(parts))
         else:
@@ -5174,6 +5346,11 @@ class TeacherMainWindow(QMainWindow):
     def _force_quit(self):
         self._quitting = True
         self._active_cast_targets = None
+        for brd in (self._cast_region_border, self._rec_region_border):
+            try:
+                brd.close()
+            except Exception:
+                pass
         for pop in list(self._floating_hands.values()):
             try:
                 pop.close()
