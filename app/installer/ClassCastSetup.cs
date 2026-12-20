@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ClassCast Classroom Systems")]
 [assembly: AssemblyProduct("ClassCast Pro 高清多媒体电子教室系统")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 ClassCast Classroom Systems")]
-[assembly: AssemblyVersion("7.25.0.0")]
-[assembly: AssemblyFileVersion("7.25.0.0")]
+[assembly: AssemblyVersion("7.26.0.0")]
+[assembly: AssemblyFileVersion("7.26.0.0")]
 
 namespace ClassCastSetup
 {
@@ -33,7 +33,7 @@ namespace ClassCastSetup
 
 #if ROLE_TEACHER
         public const bool IsTeacher = true;
-        public const string RoleTitle = "ClassCast Pro 教师端 v7.25";
+        public const string RoleTitle = "ClassCast Pro 教师端 v7.26";
         public const string SubFolder = "Teacher";
         public const string ExeName = "ClassCast教师端.exe";
         public const string TaskName = "ClassCastProTeacher";
@@ -41,13 +41,44 @@ namespace ClassCastSetup
         public const string ShortcutName = "ClassCast Pro 教师端";
 #else
         public const bool IsTeacher = false;
-        public const string RoleTitle = "ClassCast Pro 学生端 v7.25";
+        public const string RoleTitle = "ClassCast Pro 学生端 v7.26";
         public const string SubFolder = "Student";
         public const string ExeName = "ClassCast学生端.exe";
         public const string TaskName = "ClassCastProStudent";
+        public const string BootTaskName = "ClassCastProStudentBoot";
         public const string UninstallKeyName = "ClassCastProStudent";
         public const string ShortcutName = "ClassCast Pro 学生端";
 #endif
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct SYSTEM_POWER_STATUS
+        {
+            public byte ACLineStatus;
+            public byte BatteryFlag;
+            public byte BatteryLifePercent;
+            public byte SystemStatusFlag;
+            public uint BatteryLifeTime;
+            public uint BatteryFullLifeTime;
+        }
+
+        [DllImport("kernel32.dll")]
+        static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS lpSystemPowerStatus);
+
+        public static bool IsLaptopDevice()
+        {
+            try
+            {
+                SYSTEM_POWER_STATUS st;
+                if (GetSystemPowerStatus(out st))
+                {
+                    // 128 (0x80) = No system battery; 255 = Unknown
+                    if (st.BatteryFlag == 255 || (st.BatteryFlag & 128) != 0) return false;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
 
         public static bool IsAdmin()
         {
@@ -108,6 +139,7 @@ namespace ClassCastSetup
             {
                 SetMaintenanceFlag(true);
                 RunHidden("schtasks.exe", "/End /TN \"" + TaskName + "\"", 5000);
+                RunHidden("schtasks.exe", "/End /TN \"ClassCastProStudentBoot\"", 5000);
             }
             string[] matchNames = IsTeacher
                 ? new[] { "ClassCast教师端", "ClassCastTeacher", "teacher_app" }
@@ -287,6 +319,76 @@ namespace ClassCastSetup
                     RunHidden("schtasks.exe", "/Create /TN \"" + TaskName + "\" /XML \"" + tmpXml + "\" /F");
                     string startupLnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), TaskName + ".lnk");
                     if (File.Exists(startupLnk)) File.Delete(startupLnk);
+
+                    // Desktop PCs ONLY (laptops exempt): also register OS-boot SYSTEM pre-logon silent service
+                    // so classroom desktops connect & display live screen to Teacher immediately on power-on!
+                    if (!IsTeacher)
+                    {
+                        try
+                        {
+                            string pdDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "ClassCastPro");
+                            Directory.CreateDirectory(pdDir);
+                            RunHidden("icacls.exe", "\"" + pdDir + "\" /grant *S-1-5-32-545:(OI)(CI)M /T /Q", 6000);
+                        }
+                        catch { }
+
+                        if (IsLaptopDevice())
+                        {
+                            RunHidden("schtasks.exe", "/Delete /TN \"ClassCastProStudentBoot\" /F", 5000);
+                        }
+                        else
+                        {
+                            string bootXml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                                "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                                "  <RegistrationInfo>\r\n" +
+                                "    <Description>ClassCast Pro Desktop Pre-Logon Silent Boot Service (ClassCastProStudentBoot)</Description>\r\n" +
+                                "    <Author>ClassCast Classroom Systems</Author>\r\n" +
+                                "  </RegistrationInfo>\r\n" +
+                                "  <Triggers>\r\n" +
+                                "    <BootTrigger><Delay>PT3S</Delay><Enabled>true</Enabled></BootTrigger>\r\n" +
+                                "  </Triggers>\r\n" +
+                                "  <Principals>\r\n" +
+                                "    <Principal id=\"Author\">\r\n" +
+                                "      <UserId>S-1-5-18</UserId>\r\n" +
+                                "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                                "    </Principal>\r\n" +
+                                "  </Principals>\r\n" +
+                                "  <Settings>\r\n" +
+                                "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                                "    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>\r\n" +
+                                "    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>\r\n" +
+                                "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                                "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+                                "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+                                "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+                                "    <Enabled>true</Enabled>\r\n" +
+                                "    <Hidden>true</Hidden>\r\n" +
+                                "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+                                "    <WakeToRun>false</WakeToRun>\r\n" +
+                                "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                                "    <Priority>5</Priority>\r\n" +
+                                "    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>\r\n" +
+                                "  </Settings>\r\n" +
+                                "  <Actions Context=\"Author\">\r\n" +
+                                "    <Exec>\r\n" +
+                                "      <Command>" + escExe + "</Command>\r\n" +
+                                "      <Arguments>--boot-agent</Arguments>\r\n" +
+                                "      <WorkingDirectory>" + escDir + "</WorkingDirectory>\r\n" +
+                                "    </Exec>\r\n" +
+                                "  </Actions>\r\n" +
+                                "</Task>";
+                            string tmpBootXml = Path.Combine(Path.GetTempPath(), "cc_boot_" + Guid.NewGuid().ToString("N") + ".xml");
+                            try
+                            {
+                                File.WriteAllText(tmpBootXml, bootXml, Encoding.Unicode);
+                                RunHidden("schtasks.exe", "/Create /TN \"ClassCastProStudentBoot\" /XML \"" + tmpBootXml + "\" /F");
+                            }
+                            finally
+                            {
+                                try { if (File.Exists(tmpBootXml)) File.Delete(tmpBootXml); } catch { }
+                            }
+                        }
+                    }
                     return;
                 }
                 catch { }
@@ -465,6 +567,7 @@ namespace ClassCastSetup
             RunHidden("schtasks.exe", "/Delete /TN \"" + TaskName + "\" /F");
             if (!IsTeacher)
             {
+                RunHidden("schtasks.exe", "/Delete /TN \"ClassCastProStudentBoot\" /F");
                 // Clean up any synced Student local scheduled power tasks (ClassCastProPower_*)
                 RunHidden("powershell.exe", "-NoProfile -NonInteractive -Command \"Get-ScheduledTask -TaskName 'ClassCastProPower_*' -ErrorAction SilentlyContinue | Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue\"");
                 SetMaintenanceFlag(true);

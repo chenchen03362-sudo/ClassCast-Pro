@@ -9,7 +9,80 @@ from common.protocol import get_app_root
 
 TEACHER_TASK_NAME = "ClassCastProTeacher"
 STUDENT_TASK_NAME = "ClassCastProStudent"
+STUDENT_BOOT_TASK_NAME = "ClassCastProStudentBoot"
 STUDENT_POWER_TASK_PREFIX = "ClassCastProPower_"
+
+
+def get_shared_programdata_dir() -> Path:
+    if os.name == "nt":
+        pd = os.environ.get("ProgramData") or os.environ.get("ALLUSERSPROFILE") or ""
+        if pd:
+            return Path(pd) / "ClassCastPro"
+    return Path(tempfile.gettempdir()) / "ClassCastPro"
+
+
+def get_student_boot_config_path() -> Path:
+    return get_shared_programdata_dir() / "student_boot_config.json"
+
+
+def save_student_boot_config(cfg: dict) -> None:
+    """Mirror essential student connection fields into %ProgramData%\\ClassCastPro so SYSTEM --boot-agent
+    has exact teacher_ip / channel / student_note immediately at OS power-on before user login.
+    """
+    import json as _json
+    p = get_student_boot_config_path()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        subset = {
+            "teacher_ip": str(cfg.get("teacher_ip") or "192.168.1.0"),
+            "http_port": int(cfg.get("http_port", 12345)),
+            "ctrl_port": int(cfg.get("ctrl_port", 12341)),
+            "remote_ctrl_port": int(cfg.get("remote_ctrl_port", 12346)),
+            "channel": max(1, min(32, int(cfg.get("channel", 1)))),
+            "student_note": str(cfg.get("student_note") or "").strip()[:32],
+            "power_schedules_ver": str(cfg.get("power_schedules_ver") or ""),
+        }
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(_json.dumps(subset, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def load_student_boot_config() -> dict:
+    import json as _json
+    p = get_student_boot_config_path()
+    if p.exists():
+        try:
+            data = _json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def touch_student_interactive_alive() -> None:
+    """Updated every ~2s by interactive StudentAgent so SYSTEM --boot-agent knows user-session GUI is active."""
+    import time as _t
+    p = get_shared_programdata_dir() / "interactive_alive.ts"
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"{_t.time():.3f}|{os.getpid()}", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def is_student_interactive_alive(max_age_sec: float = 6.5) -> bool:
+    import time as _t
+    p = get_shared_programdata_dir() / "interactive_alive.ts"
+    try:
+        if not p.exists():
+            return False
+        age = abs(_t.time() - p.stat().st_mtime)
+        return age <= max_age_sec
+    except Exception:
+        return False
 
 
 def get_student_maintenance_flag_path() -> Path:
@@ -702,3 +775,112 @@ def sync_student_power_tasks(
             pass
 
     return {"applied": applied, "removed": removed, "skipped_reason": ""}
+
+
+def build_desktop_boot_task_xml(exe_path: Path) -> str:
+    """Build hidden Windows Task Scheduler <BootTrigger> XML running as SYSTEM on desktop PCs ONLY.
+    - Starts silently at OS boot BEFORE any user logs in.
+    - DisallowStartIfOnBatteries=true provides an OS-level battery/laptop guard.
+    - RestartOnFailure ensures continuous availability across network or session changes.
+    """
+    def _xml_esc(s: str) -> str:
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+    exe_str = str(exe_path.resolve())
+    work_str = str(exe_path.resolve().parent)
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>ClassCast Pro Desktop Pre-Logon Silent Boot Service ({STUDENT_BOOT_TASK_NAME})</Description>
+    <Author>ClassCast Classroom Systems</Author>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Delay>PT3S</Delay>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{_xml_esc(exe_str)}</Command>
+      <Arguments>--boot-agent</Arguments>
+      <WorkingDirectory>{_xml_esc(work_str)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def register_desktop_boot_task(exe_path: Path, *, is_laptop: bool = False) -> tuple[bool, str]:
+    """Register (on desktop PCs) or remove (on laptops) the OS-boot silent SYSTEM service task."""
+    if os.name != "nt":
+        return False, "non_windows"
+    if is_laptop:
+        unregister_desktop_boot_task()
+        return False, "laptop_exempt"
+    if not is_admin():
+        return False, "not_admin"
+    xml = build_desktop_boot_task_xml(exe_path)
+    tmp_xml = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(suffix=".xml", prefix="cc_boot_")
+        os.close(fd)
+        tmp_xml = Path(tmp_path)
+        tmp_xml.write_bytes(xml.encode("utf-16"))
+        r = subprocess.run(
+            ["schtasks.exe", "/Create", "/TN", STUDENT_BOOT_TASK_NAME, "/XML", str(tmp_xml), "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=12,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return (r.returncode == 0), ("已注册台式机开机静默启动服务" if r.returncode == 0 else "注册失败")
+    except Exception as e:
+        return False, str(e)
+    finally:
+        if tmp_xml and tmp_xml.exists():
+            try:
+                tmp_xml.unlink()
+            except Exception:
+                pass
+
+
+def unregister_desktop_boot_task() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        r = subprocess.run(
+            ["schtasks.exe", "/Delete", "/TN", STUDENT_BOOT_TASK_NAME, "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False

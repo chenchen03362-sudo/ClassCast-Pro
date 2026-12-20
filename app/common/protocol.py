@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.25"
+APP_VERSION = "v7.26"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -404,6 +404,17 @@ class MulticastControlListener:
         self.group = new_group
         self.start()
 
+    def update_local_ip(self, new_ip: str) -> None:
+        """Rebind multicast group membership when Ethernet/Wi-Fi DHCP IP arrives after boot."""
+        clean = str(new_ip or "").strip()
+        if not clean or clean == self.local_ip:
+            return
+        self.stop()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self.local_ip = clean
+        self.start()
+
     def start(self) -> None:
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -421,9 +432,17 @@ class MulticastControlListener:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("", self.port))
-        iface = socket.inet_aton(self.local_ip) if self.local_ip else struct.pack("=I", socket.INADDR_ANY)
+        use_any = (not self.local_ip) or self.local_ip.startswith(("127.", "169.254."))
+        iface = struct.pack("=I", socket.INADDR_ANY) if use_any else socket.inet_aton(self.local_ip)
         mreq = socket.inet_aton(self.group) + iface
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        try:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        except OSError:
+            try:
+                mreq_any = socket.inet_aton(self.group) + struct.pack("=I", socket.INADDR_ANY)
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq_any)
+            except OSError:
+                pass
         sock.settimeout(1.0)
         self._sock = sock
 

@@ -2549,6 +2549,72 @@ def test_33_region_capture_cast_and_record():
     print("[PASS 33] Cast & Record interactive region capture (real 640x480 ddagrab MP4 strict-decoded + aspect-safe Wi-Fi) verified")
 
 
+def test_34_desktop_boot_silent_start_and_prelogon_screen():
+    """Verify v7.26 desktop-only OS-boot silent startup, pre-logon screen capture, DHCP multicast rebind & laptop exemption."""
+    import tempfile
+    from unittest.mock import MagicMock, patch
+    import common.protocol as pr
+    import common.win_integration as wi
+    import student.student_app as sa
+
+    # 1) BootTrigger SYSTEM XML & laptop exemption
+    bxml = wi.build_desktop_boot_task_xml(Path(r"C:\Program Files\ClassCastPro\Student\ClassCast学生端.exe"))
+    assert "<BootTrigger>" in bxml
+    assert "<UserId>S-1-5-18</UserId>" in bxml
+    assert "<RunLevel>HighestAvailable</RunLevel>" in bxml
+    assert "<Hidden>true</Hidden>" in bxml
+    assert "<DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries>" in bxml
+    assert "<Arguments>--boot-agent</Arguments>" in bxml
+    assert "<RestartOnFailure>" in bxml
+
+    with patch.object(wi, "unregister_desktop_boot_task", return_value=True) as m_unreg:
+        ok, reason = wi.register_desktop_boot_task(Path(r"C:\Program Files\ClassCastPro\Student\ClassCast学生端.exe"), is_laptop=True)
+        assert ok is False and reason == "laptop_exempt"
+        m_unreg.assert_called_once()
+
+    # 2) Shared boot config & interactive alive marker round-trip in isolated temp ProgramData
+    with tempfile.TemporaryDirectory(prefix="cc_boot_cfg_") as td:
+        with patch.object(wi, "get_shared_programdata_dir", return_value=Path(td)):
+            wi.save_student_boot_config({"teacher_ip": "192.168.1.10", "http_port": 12345, "channel": 5, "student_note": "3号桌"})
+            loaded = wi.load_student_boot_config()
+            assert loaded["teacher_ip"] == "192.168.1.10" and loaded["channel"] == 5 and loaded["student_note"] == "3号桌"
+            assert wi.is_student_interactive_alive(max_age_sec=5.0) is False
+            wi.touch_student_interactive_alive()
+            assert wi.is_student_interactive_alive(max_age_sec=5.0) is True
+
+    # 3) MulticastControlListener DHCP post-boot IP rebind
+    lst = pr.MulticastControlListener("239.255.10.10", 19876, "127.0.0.1", lambda _m: None, channel=1)
+    lst.start()
+    time.sleep(0.08)
+    lan_ip = pr.detect_lan_ip()
+    lst.update_local_ip(lan_ip)
+    assert lst.local_ip == lan_ip
+    lst.stop()
+
+    # 4) Headless --capture-frame captures a valid non-black screen JPEG
+    with tempfile.TemporaryDirectory(prefix="cc_cap_frame_") as td:
+        out_jpg = Path(td) / "frame.jpg"
+        sa._run_capture_frame_cli(str(out_jpg))
+        assert out_jpg.exists() and out_jpg.stat().st_size > 1000, "Headless frame capture must produce real JPEG!"
+        assert out_jpg.read_bytes()[:3] == b"\xff\xd8\xff"
+
+    # 5) TEACHER_HELLO auto-persists teacher_ip & updates RemoteControlServer allowed IP + triggers immediate heartbeat
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent.teacher_http = "http://192.168.1.99:12345"
+    agent.cfg = {"teacher_ip": "192.168.1.99", "http_port": 12345, "channel": 1}
+    agent.remote_srv = MagicMock(allowed_teacher_ip="192.168.1.99")
+    pushed = []
+    agent._push_heartbeat_soon = lambda d=0.1: pushed.append(d)
+    with patch.object(sa, "save_config", lambda _c: None), patch.object(sa, "save_student_boot_config", lambda _c: None):
+        sa.StudentAgent._handle_cmd_ui(agent, {"cmd": "TEACHER_HELLO", "http_url": "http://192.168.1.5:12345"})
+        time.sleep(0.05)
+    assert agent.teacher_http == "http://192.168.1.5:12345"
+    assert agent.remote_srv.allowed_teacher_ip == "192.168.1.5"
+    assert agent.cfg["teacher_ip"] == "192.168.1.5"
+    assert len(pushed) >= 1
+    print("[PASS 34] Desktop OS-boot SYSTEM pre-logon silent startup, live frame capture, DHCP multicast rebind & laptop exemption verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2584,7 +2650,8 @@ def main():
     test_31_scheduled_power_wake_and_silent_shutdown()
     test_32_student_local_power_schedule_and_laptop_wifi_exemption()
     test_33_region_capture_cast_and_record()
-    print("\n=== ALL 33 REGRESSION TESTS PASSED (v7.25 FULLY VERIFIED) ===")
+    test_34_desktop_boot_silent_start_and_prelogon_screen()
+    print("\n=== ALL 34 REGRESSION TESTS PASSED (v7.26 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

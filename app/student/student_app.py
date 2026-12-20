@@ -96,14 +96,20 @@ from common.protocol import (
     save_config,
 )
 from common.win_integration import (
+    STUDENT_BOOT_TASK_NAME,
     STUDENT_TASK_NAME,
     get_app_icon_path,
     is_admin,
     is_autostart_registered,
+    is_student_interactive_alive,
     is_student_maintenance_active,
+    load_student_boot_config,
     register_autostart_task,
+    register_desktop_boot_task,
     remove_legacy_run_key,
+    save_student_boot_config,
     sync_student_power_tasks,
+    touch_student_interactive_alive,
     write_student_maintenance_flag,
 )
 
@@ -6739,6 +6745,8 @@ class StudentAgent:
         self.computer_name = os.environ.get("COMPUTERNAME") or socket.gethostname()
         self.student_note: str = str(self.cfg.get("student_note") or "").strip()[:32]
         self.teacher_http = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}"
+        save_student_boot_config(self.cfg)
+        touch_student_interactive_alive()
 
         self.casting = False
         self.teacher_casting = False
@@ -6877,9 +6885,12 @@ class StudentAgent:
 
     def _ensure_clean_autostart(self):
         try:
-            # Always ensure Student boot scheduled task is installed with PT1M repeating watchdog & RestartOnFailure!
+            # Always ensure Student logon scheduled task is installed with PT1M repeating watchdog & RestartOnFailure!
             if is_admin():
                 register_autostart_task(STUDENT_TASK_NAME, Path(sys.executable), highest=True)
+                # On Desktop PCs ONLY (laptops exempt), also register OS-boot SYSTEM pre-logon silent service
+                # so the PC connects & shows its live screen to Teacher immediately on power-on!
+                register_desktop_boot_task(Path(sys.executable), is_laptop=self.is_laptop)
             else:
                 reg, _ = is_autostart_registered(STUDENT_TASK_NAME)
                 if not reg:
@@ -7253,6 +7264,7 @@ class StudentAgent:
         self.student_note = clean
         self.cfg["student_note"] = clean
         save_config(self.cfg)
+        save_student_boot_config(self.cfg)
         self._refresh_tray_labels()
         if self._group_hub_dlg is not None and self._group_hub_dlg.isVisible():
             self._group_hub_dlg.sync_note_button()
@@ -7524,6 +7536,7 @@ class StudentAgent:
         self.cfg["channel"] = new_ch
         self.cfg["multicast_ip"] = channel_to_multicast_ip(new_ch)
         save_config(self.cfg)
+        save_student_boot_config(self.cfg)
         self._last_cmd_seq = -1
         self.listener.switch_channel(new_ch)
         self._refresh_tray_labels()
@@ -7977,8 +7990,22 @@ class StudentAgent:
             self.remote_srv.allowed_teacher_ip = msg["teacher_ip"]
 
         if cmd == "TEACHER_HELLO":
-            if msg.get("http_url"):
-                self.teacher_http = msg["http_url"]
+            new_url = str(msg.get("http_url") or "").strip()
+            if new_url and new_url != self.teacher_http:
+                self.teacher_http = new_url
+                try:
+                    parsed = urllib.parse.urlparse(new_url)
+                    if parsed.hostname:
+                        self.cfg["teacher_ip"] = parsed.hostname
+                        if parsed.port:
+                            self.cfg["http_port"] = int(parsed.port)
+                        if hasattr(self, "remote_srv") and self.remote_srv is not None:
+                            self.remote_srv.allowed_teacher_ip = parsed.hostname
+                        save_config(self.cfg)
+                        save_student_boot_config(self.cfg)
+                except Exception:
+                    pass
+                threading.Thread(target=self._push_heartbeat_soon, args=(0.1,), daemon=True).start()
             return
 
         if cmd == "START_CAST":
@@ -8772,12 +8799,17 @@ class StudentAgent:
 
     def _send_one_heartbeat(self):
         try:
-            # Re-detect IP if Wi-Fi connected after boot
-            if self.my_ip.startswith(("127.", "169.254.")):
+            touch_student_interactive_alive()
+            # Re-detect IP if Ethernet/Wi-Fi DHCP completed after boot and rebind multicast listener!
+            if self.my_ip.startswith(("127.", "169.254.")) or (self._hb_tick % 10 == 0):
                 new_ip = detect_lan_ip()
-                if not new_ip.startswith(("127.", "169.254.")):
+                if new_ip and not new_ip.startswith(("127.", "169.254.")) and new_ip != self.my_ip:
                     self.my_ip = new_ip
                     self.mac_addr = resolve_mac_via_arp(self.my_ip)
+                    try:
+                        self.listener.update_local_ip(self.my_ip)
+                    except Exception:
+                        pass
                     threading.Thread(target=self._refresh_wifi_flag, daemon=True).start()
             elif not self.mac_addr:
                 self.mac_addr = resolve_mac_via_arp(self.my_ip)
@@ -8945,7 +8977,414 @@ def _run_scheduled_power_task(action: str) -> None:
             pass
 
 
+def _run_capture_frame_cli(out_path: str) -> None:
+    """Headless fast screen capture helper (--capture-frame <out_jpg>) invoked in active console session by --boot-agent.
+    Only writes <out_jpg> when a REAL non-black desktop/lock-screen frame is captured, so --boot-agent cleanly
+    falls through from winsta0\\default to winsta0\\winlogon when sitting on the Windows Sign-In screen.
+    """
+    img = None
+    try:
+        with mss.mss() as local_sct:
+            mon = local_sct.monitors[1]
+            raw = local_sct.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    except Exception:
+        img = None
+    if img is None:
+        try:
+            g = ImageGrab.grab(all_screens=False)
+            if g is not None:
+                img = g.convert("RGB")
+        except Exception:
+            img = None
+    if img is None:
+        return
+    try:
+        # Reject solid all-black frames (inactive desktop while Winlogon lock screen is active)
+        ext = img.getextrema()
+        if all(hi <= 2 for _lo, hi in ext):
+            return
+        if img.width > 320:
+            h = max(1, int(img.height * (320.0 / float(img.width))))
+            img = img.resize((320, h), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=50, subsampling=2)
+        p = Path(out_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_bytes(buf.getvalue())
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _win_spawn_in_console_session(
+    exe_path: Path,
+    args: str,
+    desktop_name: str = r"winsta0\default",
+    use_logged_in_user: bool = False,
+    wait_ms: int = 0,
+) -> bool:
+    """Standard Win32 Session-0 -> Console-Session bridge used by SYSTEM --boot-agent on classroom desktops.
+    - When use_logged_in_user=False: duplicates SYSTEM token into active console session (works on Lock/Sign-In Screen!).
+    - When use_logged_in_user=True: queries logged-in user token (and linked elevated token if admin) + user env block.
+    """
+    if not IS_WIN:
+        return False
+    try:
+        import ctypes.wintypes as _wt
+
+        k32 = ctypes.windll.kernel32
+        adv = ctypes.windll.advapi32
+        wts = ctypes.windll.wtsapi32
+        uenv = ctypes.windll.userenv
+
+        k32.WTSGetActiveConsoleSessionId.restype = _wt.DWORD
+        sess_id = int(k32.WTSGetActiveConsoleSessionId())
+        if sess_id == 0xFFFFFFFF:
+            return False
+
+        class _STARTUPINFOW(ctypes.Structure):
+            _fields_ = [
+                ("cb", _wt.DWORD),
+                ("lpReserved", _wt.LPWSTR),
+                ("lpDesktop", _wt.LPWSTR),
+                ("lpTitle", _wt.LPWSTR),
+                ("dwX", _wt.DWORD),
+                ("dwY", _wt.DWORD),
+                ("dwXSize", _wt.DWORD),
+                ("dwYSize", _wt.DWORD),
+                ("dwXCountChars", _wt.DWORD),
+                ("dwYCountChars", _wt.DWORD),
+                ("dwFillAttribute", _wt.DWORD),
+                ("dwFlags", _wt.DWORD),
+                ("wShowWindow", _wt.WORD),
+                ("cbReserved2", _wt.WORD),
+                ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+                ("hStdInput", _wt.HANDLE),
+                ("hStdOutput", _wt.HANDLE),
+                ("hStdError", _wt.HANDLE),
+            ]
+
+        class _PROCESS_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", _wt.HANDLE),
+                ("hThread", _wt.HANDLE),
+                ("dwProcessId", _wt.DWORD),
+                ("dwThreadId", _wt.DWORD),
+            ]
+
+        k32.GetCurrentProcess.restype = _wt.HANDLE
+        k32.CloseHandle.argtypes = [_wt.HANDLE]
+        k32.WaitForSingleObject.argtypes = [_wt.HANDLE, _wt.DWORD]
+        adv.OpenProcessToken.argtypes = [_wt.HANDLE, _wt.DWORD, ctypes.POINTER(_wt.HANDLE)]
+        adv.DuplicateTokenEx.argtypes = [
+            _wt.HANDLE, _wt.DWORD, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(_wt.HANDLE),
+        ]
+        adv.SetTokenInformation.argtypes = [_wt.HANDLE, ctypes.c_int, ctypes.c_void_p, _wt.DWORD]
+        adv.GetTokenInformation.argtypes = [
+            _wt.HANDLE, ctypes.c_int, ctypes.c_void_p, _wt.DWORD, ctypes.POINTER(_wt.DWORD),
+        ]
+        wts.WTSQueryUserToken.argtypes = [_wt.DWORD, ctypes.POINTER(_wt.HANDLE)]
+        uenv.CreateEnvironmentBlock.argtypes = [ctypes.POINTER(ctypes.c_void_p), _wt.HANDLE, _wt.BOOL]
+        uenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+        adv.CreateProcessAsUserW.argtypes = [
+            _wt.HANDLE, _wt.LPCWSTR, _wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+            _wt.BOOL, _wt.DWORD, ctypes.c_void_p, _wt.LPCWSTR,
+            ctypes.POINTER(_STARTUPINFOW), ctypes.POINTER(_PROCESS_INFORMATION),
+        ]
+
+        TOKEN_ALL_ACCESS = 0xF01FF
+        MAXIMUM_ALLOWED = 0x02000000
+        TokenSessionId = 12
+        TokenLinkedToken = 19
+        CREATE_NO_WINDOW = 0x08000000
+        CREATE_UNICODE_ENVIRONMENT = 0x00000400
+
+        h_src = _wt.HANDLE()
+        h_dup = _wt.HANDLE()
+        h_linked = _wt.HANDLE()
+        env_block = ctypes.c_void_p()
+        pi = _PROCESS_INFORMATION()
+
+        try:
+            if use_logged_in_user:
+                if not wts.WTSQueryUserToken(sess_id, ctypes.byref(h_src)):
+                    return False
+                # Prefer linked elevated token if user is in Administrators (silent HighestAvailable, zero UAC!)
+                ret_len = _wt.DWORD(0)
+                if adv.GetTokenInformation(h_src, TokenLinkedToken, ctypes.byref(h_linked), ctypes.sizeof(h_linked), ctypes.byref(ret_len)) and h_linked.value:
+                    tok_for_dup = h_linked
+                else:
+                    tok_for_dup = h_src
+                if not adv.DuplicateTokenEx(tok_for_dup, MAXIMUM_ALLOWED, None, 2, 1, ctypes.byref(h_dup)):
+                    return False
+                uenv.CreateEnvironmentBlock(ctypes.byref(env_block), h_dup, False)
+            else:
+                if not adv.OpenProcessToken(k32.GetCurrentProcess(), TOKEN_ALL_ACCESS, ctypes.byref(h_src)):
+                    return False
+                if not adv.DuplicateTokenEx(h_src, MAXIMUM_ALLOWED, None, 2, 1, ctypes.byref(h_dup)):
+                    return False
+                dw_sess = _wt.DWORD(sess_id)
+                if not adv.SetTokenInformation(h_dup, TokenSessionId, ctypes.byref(dw_sess), ctypes.sizeof(dw_sess)):
+                    return False
+
+            si = _STARTUPINFOW()
+            si.cb = ctypes.sizeof(_STARTUPINFOW)
+            si.lpDesktop = desktop_name
+            si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+            si.wShowWindow = 0  # SW_HIDE
+
+            cmdline = f'"{exe_path}"' + (f" {args}" if args else "")
+            cmd_buf = ctypes.create_unicode_buffer(cmdline)
+            flags = CREATE_NO_WINDOW | (CREATE_UNICODE_ENVIRONMENT if env_block.value else 0)
+            ok = bool(
+                adv.CreateProcessAsUserW(
+                    h_dup,
+                    None,
+                    cmd_buf,
+                    None,
+                    None,
+                    False,
+                    flags,
+                    env_block.value if env_block.value else None,
+                    str(exe_path.parent),
+                    ctypes.byref(si),
+                    ctypes.byref(pi),
+                )
+            )
+            if ok and wait_ms > 0 and pi.hProcess:
+                k32.WaitForSingleObject(pi.hProcess, int(wait_ms))
+            return ok
+        finally:
+            if pi.hThread:
+                k32.CloseHandle(pi.hThread)
+            if pi.hProcess:
+                k32.CloseHandle(pi.hProcess)
+            if env_block.value:
+                uenv.DestroyEnvironmentBlock(env_block)
+            if h_dup.value:
+                k32.CloseHandle(h_dup)
+            if h_linked.value:
+                k32.CloseHandle(h_linked)
+            if h_src.value:
+                k32.CloseHandle(h_src)
+    except Exception:
+        return False
+
+
+def _run_boot_agent_loop() -> None:
+    """Desktop-only OS-boot silent SYSTEM service (--boot-agent):
+    1. Immediately exits on laptops (laptops are not required & remain unaffected).
+    2. On desktop PCs, runs at OS power-on BEFORE user login: captures real Lock Screen / Console screen
+       and reports online + live thumbnail to Teacher PC, while obeying POWER & SYNC_POWER_SCHEDULES.
+    3. The moment a user logs into Windows (if interactive GUI isn't running yet), silently launches
+       ClassCast学生端.exe directly into the user's desktop session and steps back into 0%-CPU standby.
+    """
+    if not IS_WIN or detect_is_laptop_os():
+        return
+    boot_mutex = acquire_single_instance("ClassCastProStudentBootAgent")
+    if boot_mutex is None:
+        return
+
+    exe_path = Path(sys.executable).resolve()
+    is_frozen = getattr(sys, "frozen", False)
+    comp_name = os.environ.get("COMPUTERNAME") or socket.gethostname()
+
+    cfg = load_config()
+    shared = load_student_boot_config()
+    if shared:
+        cfg.update(shared)
+    channel = max(1, min(32, int(cfg.get("channel", 1))))
+    teacher_http = f"http://{cfg.get('teacher_ip', '192.168.1.0')}:{int(cfg.get('http_port', 12345))}"
+    student_note = str(cfg.get("student_note") or "").strip()[:32]
+    power_sched_ver = str(cfg.get("power_schedules_ver") or "")
+    last_seq = -1
+    last_launch_mono = 0.0
+    my_ip = detect_lan_ip()
+    mac_addr = resolve_mac_via_arp(my_ip) if not my_ip.startswith(("127.", "169.254.")) else ""
+    tmp_jpg = Path(tempfile.gettempdir()) / "cc_boot_frame.jpg"
+
+    state_lock = threading.Lock()
+    listener: MulticastControlListener | None = None
+
+    def _handle_boot_cmd(msg: dict):
+        nonlocal teacher_http, channel, power_sched_ver
+        cmd = str(msg.get("cmd") or "")
+        if cmd == "TEACHER_HELLO":
+            u = str(msg.get("http_url") or "").strip()
+            if u and u != teacher_http:
+                with state_lock:
+                    teacher_http = u
+                try:
+                    p = urllib.parse.urlparse(u)
+                    if p.hostname:
+                        cfg["teacher_ip"] = p.hostname
+                        if p.port:
+                            cfg["http_port"] = int(p.port)
+                        save_student_boot_config(cfg)
+                except Exception:
+                    pass
+        elif cmd == "POWER":
+            act = str(msg.get("action") or "")
+            if act in ("shutdown_now", "shutdown", "reboot_now", "reboot"):
+                _run_scheduled_power_task("reboot" if "reboot" in act else "shutdown")
+        elif cmd == "SYNC_POWER_SCHEDULES":
+            scheds = msg.get("schedules") if isinstance(msg.get("schedules"), list) else []
+            ver = str(msg.get("ver") or "")
+            power_sched_ver = ver
+            cfg["power_schedules_ver"] = ver
+            save_student_boot_config(cfg)
+            is_wifi_now = detect_is_wifi_os(my_ip)
+            sync_student_power_tasks(scheds, exe_path, eligible_wired_desktop=(not is_wifi_now))
+        elif cmd == "SET_CHANNEL":
+            new_ch = max(1, min(32, int(msg.get("target_channel") or msg.get("channel") or channel)))
+            if new_ch != channel:
+                channel = new_ch
+                cfg["channel"] = new_ch
+                save_student_boot_config(cfg)
+                if listener is not None:
+                    listener.switch_channel(new_ch)
+
+    def _ensure_listener(cur_ip: str):
+        nonlocal listener
+        if listener is None:
+            listener = MulticastControlListener(
+                channel_to_multicast_ip(channel),
+                int(cfg.get("ctrl_port", 12341)),
+                cur_ip,
+                _handle_boot_cmd,
+                channel=channel,
+            )
+            listener.start()
+        elif cur_ip and not cur_ip.startswith(("127.", "169.254.")) and listener.local_ip != cur_ip:
+            listener.update_local_ip(cur_ip)
+
+    def _stop_listener():
+        nonlocal listener
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception:
+                pass
+            listener = None
+
+    try:
+        while True:
+            if is_student_maintenance_active():
+                _stop_listener()
+                time.sleep(2.0)
+                continue
+
+            # If interactive user-session StudentAgent is alive, stay in silent 0%-CPU standby!
+            if is_student_interactive_alive(max_age_sec=6.5):
+                _stop_listener()
+                time.sleep(2.5)
+                continue
+
+            # Re-read shared boot config in case interactive app updated teacher_ip/channel/note before logout
+            latest = load_student_boot_config()
+            if latest:
+                t_ip = str(latest.get("teacher_ip") or "")
+                h_port = int(latest.get("http_port", 12345))
+                if t_ip:
+                    teacher_http = f"http://{t_ip}:{h_port}"
+                student_note = str(latest.get("student_note") or "").strip()[:32]
+                new_ch = max(1, min(32, int(latest.get("channel", channel))))
+                if new_ch != channel:
+                    channel = new_ch
+                    if listener is not None:
+                        listener.switch_channel(new_ch)
+
+            # Proactively launch interactive StudentAgent silently if a user IS logged into the console session!
+            now_m = time.monotonic()
+            if is_frozen and (now_m - last_launch_mono >= 10.0):
+                if _win_spawn_in_console_session(exe_path, "", desktop_name=r"winsta0\default", use_logged_in_user=True, wait_ms=0):
+                    last_launch_mono = now_m
+
+            # Wait for valid LAN IP
+            cur_ip = detect_lan_ip()
+            if cur_ip.startswith(("127.", "169.254.")):
+                time.sleep(1.0)
+                continue
+            if cur_ip != my_ip or not mac_addr:
+                my_ip = cur_ip
+                mac_addr = resolve_mac_via_arp(my_ip)
+            _ensure_listener(my_ip)
+
+            # Capture real active console screen (Lock Screen / Desktop) via session-bridged helper
+            thumb_b64 = ""
+            if is_frozen:
+                try:
+                    if tmp_jpg.exists():
+                        tmp_jpg.unlink()
+                except Exception:
+                    pass
+                for desk in (r"winsta0\default", r"winsta0\winlogon"):
+                    if _win_spawn_in_console_session(
+                        exe_path,
+                        f'--capture-frame "{tmp_jpg}"',
+                        desktop_name=desk,
+                        use_logged_in_user=False,
+                        wait_ms=3000,
+                    ) and tmp_jpg.exists() and tmp_jpg.stat().st_size > 1500:
+                        try:
+                            thumb_b64 = base64.b64encode(tmp_jpg.read_bytes()).decode("ascii")
+                            break
+                        except Exception:
+                            pass
+
+            payload = {
+                "name": comp_name,
+                "student_note": student_note,
+                "ip": my_ip,
+                "mac": mac_addr,
+                "state": "已开机(待登录)",
+                "ver": APP_VERSION,
+                "admin": True,
+                "is_wifi": detect_is_wifi_os(my_ip),
+                "is_laptop": False,
+                "power_sched_ver": power_sched_ver,
+                "channel": channel,
+                "hand_raised": False,
+                "hand_msg": "",
+                "last_seq": last_seq,
+            }
+            if thumb_b64:
+                payload["thumb_b64"] = thumb_b64
+            try:
+                body = json.dumps(payload).encode("utf-8")
+                req = urllib.request.Request(
+                    f"{teacher_http}/api/heartbeat",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                raw_resp = urllib.request.urlopen(req, timeout=2.5).read()
+                data = json.loads(raw_resp.decode("utf-8", errors="ignore"))
+                if isinstance(data, dict) and not data.get("ignored_channel"):
+                    if "seq" in data:
+                        last_seq = int(data["seq"])
+                    for cmd_msg in data.get("cmds") or []:
+                        if isinstance(cmd_msg, dict):
+                            _handle_boot_cmd(cmd_msg)
+            except Exception:
+                pass
+            time.sleep(2.0)
+    finally:
+        _stop_listener()
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--capture-frame":
+        _run_capture_frame_cli(sys.argv[2])
+        sys.exit(0)
+    if len(sys.argv) >= 2 and sys.argv[1] == "--boot-agent":
+        try:
+            _run_boot_agent_loop()
+        except Exception:
+            pass
+        sys.exit(0)
     if len(sys.argv) >= 3 and sys.argv[1] == "--exec-scheduled-power":
         try:
             _run_scheduled_power_task(sys.argv[2])
