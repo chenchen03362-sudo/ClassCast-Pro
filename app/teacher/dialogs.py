@@ -325,6 +325,10 @@ class UnifiedSettingsDialog(QDialog):
         self.cmb_mic_dev = QComboBox()
         form.addRow("麦克风设备：", self.cmb_mic_dev)
 
+        self.chk_mic_denoise = QCheckBox("启用麦克风智能降电流声与人声增强（消除 50Hz 嗡嗡声并自动提亮人声）")
+        self.chk_mic_denoise.setChecked(bool(self.cfg.get("mic_denoise_boost", True)))
+        form.addRow("人声优化：", self.chk_mic_denoise)
+
         lay.addLayout(form)
         lay.addStretch()
         return w
@@ -582,6 +586,7 @@ class UnifiedSettingsDialog(QDialog):
         self.cfg["record_audio_mode"] = draft["record_audio_mode"]
         self.cfg["loopback_device"] = draft["loopback_device"]
         self.cfg["mic_device"] = draft["mic_device"]
+        self.cfg["mic_denoise_boost"] = bool(self.chk_mic_denoise.isChecked())
         save_config(self.cfg)
         self.accept()
 

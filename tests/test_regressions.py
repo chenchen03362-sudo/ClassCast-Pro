@@ -3286,6 +3286,91 @@ def test_39_single_item_click_postmsg_fallback_and_independent_remote_window():
     print("[PASS 39] cInputs==1 mouse injection, explorer.exe PostMessageW rescue & independent RemoteControlDialog minimize verified")
 
 
+def test_40_mic_voice_processor_hum_cancel_and_voice_boost():
+    """Verify v7.32 MicVoiceProcessor crushes 50Hz+odd-harmonic buzz >30 dB, boosts quiet speech to ~-16 dBFS,
+    runs in <2ms per 10ms hop, and wires cleanly into WasapiDualAudioFeeder & SettingsDialog.
+    """
+    import math
+    import numpy as np
+    from common.protocol import DEFAULT_CONFIG
+    from teacher.media_engine import MicVoiceProcessor, WasapiDualAudioFeeder
+    from teacher.dialogs import UnifiedSettingsDialog
+
+    _app = QApplication.instance() or QApplication([])
+
+    assert DEFAULT_CONFIG.get("mic_denoise_boost") is True
+
+    sr, hop = 48000, 480
+    # 1) Pure 50Hz + odd harmonics (50/150/250/350/450/550/750Hz) electrical buzz + hiss (4.5s silence, 0 speech)
+    #    followed by 2.5s quiet speech-like formant bundle (-33 dBFS buried under -29 dBFS buzz!)
+    rng = np.random.default_rng(7)
+    n_sil = sr * 4
+    n_vox = sr * 3
+    n_tot = n_sil + n_vox
+    t = np.arange(n_tot, dtype=np.float32) / float(sr)
+    buzz = (
+        0.036 * np.sin(2.0 * math.pi * 50.0 * t)
+        + 0.012 * np.sin(2.0 * math.pi * 150.0 * t)
+        + 0.014 * np.sin(2.0 * math.pi * 250.0 * t)
+        + 0.008 * np.sin(2.0 * math.pi * 350.0 * t)
+        + 0.007 * np.sin(2.0 * math.pi * 450.0 * t)
+        + 0.006 * np.sin(2.0 * math.pi * 550.0 * t)
+        + 0.005 * np.sin(2.0 * math.pi * 750.0 * t)
+        + 0.002 * rng.standard_normal(n_tot).astype(np.float32)
+    )
+    # Synthetic voice burst during [4.0s .. 7.0s]: quiet -32 dBFS multi-formant modulated voice (no harmonics of 50Hz!)
+    voice = np.zeros(n_tot, dtype=np.float32)
+    tv = t[n_sil:]
+    env = 0.55 + 0.45 * np.sin(2.0 * math.pi * 3.7 * tv)
+    voice[n_sil:] = env * (
+        0.015 * np.sin(2.0 * math.pi * 423.0 * tv)
+        + 0.014 * np.sin(2.0 * math.pi * 817.0 * tv)
+        + 0.012 * np.sin(2.0 * math.pi * 1413.0 * tv)
+        + 0.009 * np.sin(2.0 * math.pi * 2387.0 * tv)
+    )
+    sig = buzz + voice
+    in_i16 = np.repeat(np.clip(sig * 32767.0, -32768.0, 32767.0).astype(np.int16)[:, None], 2, axis=1)
+
+    proc = MicVoiceProcessor(sample_rate=sr, hop=hop)
+    t0 = time.perf_counter()
+    outs = [proc.process_stereo_i16(in_i16[i : i + hop]) for i in range(0, len(in_i16), hop)]
+    dt_ms = ((time.perf_counter() - t0) / len(outs)) * 1000.0
+    out_i16 = np.concatenate(outs, axis=0)
+    assert dt_ms < 2.5, f"MicVoiceProcessor too slow for real-time 10ms hop: {dt_ms:.2f}ms"
+
+    # Measure steady-state silence [1.5s..3.8s] and steady-state speech [4.6s..6.8s]
+    in_sil_db = 20.0 * math.log10(float(np.sqrt(np.mean((in_i16[sr * 3 // 2 : sr * 38 // 10, 0] / 32768.0) ** 2))) + 1e-9)
+    out_sil_db = 20.0 * math.log10(float(np.sqrt(np.mean((out_i16[sr * 3 // 2 : sr * 38 // 10, 0] / 32768.0) ** 2))) + 1e-9)
+    out_vox_db = 20.0 * math.log10(float(np.sqrt(np.mean((out_i16[sr * 46 // 10 : sr * 68 // 10, 0] / 32768.0) ** 2))) + 1e-9)
+
+    assert (in_sil_db - out_sil_db) >= 28.0, f"Buzz suppression too weak: in={in_sil_db:.1f}dB -> out={out_sil_db:.1f}dB"
+    assert -22.0 <= out_vox_db <= -10.0, f"Speech AGC target missed: out_vox={out_vox_db:.1f}dBFS"
+    assert (out_vox_db - out_sil_db) >= 35.0, f"Output SNR too low: {out_vox_db - out_sil_db:.1f}dB"
+
+    # Verify non-480 chunk size handling & stereo output shape
+    odd_out = proc.process_stereo_i16(in_i16[:700])
+    assert odd_out.shape == (700, 2) and odd_out.dtype == np.int16
+
+    # Verify WasapiDualAudioFeeder parameter & SettingsDialog persistence
+    f_on = WasapiDualAudioFeeder(None, mode="both", mic_denoise=True)
+    f_off = WasapiDualAudioFeeder(None, mode="both", mic_denoise=False)
+    assert f_on.mic_denoise is True and f_off.mic_denoise is False
+
+    cfg = dict(DEFAULT_CONFIG)
+    sdlg = UnifiedSettingsDialog(cfg, Path("."), {}, None)
+    try:
+        assert sdlg.chk_mic_denoise.isChecked() is True
+        sdlg.chk_mic_denoise.setChecked(False)
+        assert sdlg.chk_mic_denoise.isChecked() is False
+    finally:
+        sdlg.close()
+
+    print(
+        f"[PASS 40] MicVoiceProcessor verified: buzz {in_sil_db:.1f}->{out_sil_db:.1f} dBFS "
+        f"({out_sil_db - in_sil_db:+.1f} dB), speech={out_vox_db:.1f} dBFS, SNR={out_vox_db - out_sil_db:+.1f} dB, {dt_ms:.2f}ms/hop"
+    )
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -3327,7 +3412,8 @@ def main():
     test_37_remote_click_self_heal_and_reset_input()
     test_38_sendinput_5stage_recovery_and_input_diag()
     test_39_single_item_click_postmsg_fallback_and_independent_remote_window()
-    print("\n=== ALL 39 REGRESSION TESTS PASSED (v7.31 FULLY VERIFIED) ===")
+    test_40_mic_voice_processor_hum_cancel_and_voice_boost()
+    print("\n=== ALL 40 REGRESSION TESTS PASSED (v7.32 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

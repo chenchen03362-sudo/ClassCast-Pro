@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.31"
+APP_VERSION = "v7.32"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -106,6 +106,7 @@ DEFAULT_CONFIG = {
     "record_audio_mode": "both",
     "loopback_device": "",
     "mic_device": "",
+    "mic_denoise_boost": True,
     "student_aliases": {},
     "known_students": {},
     "student_order": [],
