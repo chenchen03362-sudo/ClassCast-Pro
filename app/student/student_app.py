@@ -1086,6 +1086,32 @@ def _win_is_vk_down(vk: int) -> bool:
         return False
 
 
+def _append_win_mod_sync(mods: dict, batch: list) -> None:
+    """Append atomic modifier keydown/keyup SendInput items so Ctrl/Shift/Alt match Teacher's exact state."""
+    if not isinstance(mods, dict):
+        return
+    for mod_key, left_vk, right_vk, gen_vk in (
+        ("ctrl", 0xA2, 0xA3, 0x11),
+        ("shift", 0xA0, 0xA1, 0x10),
+        ("alt", 0xA4, 0xA5, 0x12),
+    ):
+        if mod_key not in mods:
+            continue
+        want = bool(mods.get(mod_key))
+        l_down = _win_is_vk_down(left_vk)
+        r_down = _win_is_vk_down(right_vk)
+        g_down = l_down or r_down or _win_is_vk_down(gen_vk)
+        if want and not g_down:
+            batch.append(_build_win_kb_input(left_vk, keyup=False))
+        elif (not want) and g_down:
+            if l_down:
+                batch.append(_build_win_kb_input(left_vk, keyup=True))
+            if r_down:
+                batch.append(_build_win_kb_input(right_vk, keyup=True))
+            if (not l_down) and (not r_down):
+                batch.append(_build_win_kb_input(left_vk, keyup=True))
+
+
 def exec_input_event(evt: dict) -> None:
     """Execute a normalized mouse/keyboard input event on the local desktop (Win32 64-bit SendInput / macOS Quartz)."""
     t = evt.get("type")
@@ -1104,57 +1130,56 @@ def exec_input_event(evt: dict) -> None:
     if not IS_WIN or user32 is None:
         return
     with _INPUT_LOCK:
-        sw = max(1, int(user32.GetSystemMetrics(0)))
-        sh = max(1, int(user32.GetSystemMetrics(1)))
         if t in ("move", "down", "up"):
-            x = max(0, min(sw - 1, int(round(float(evt.get("x", 0)) * (sw - 1)))))
-            y = max(0, min(sh - 1, int(round(float(evt.get("y", 0)) * (sh - 1)))))
-            user32.SetCursorPos(x, y)
+            rx = max(0.0, min(1.0, float(evt.get("x", 0.0))))
+            ry = max(0.0, min(1.0, float(evt.get("y", 0.0))))
+            # Primary-monitor normalized SendInput absolute coordinates [0..65535] match mss.monitors[1] 1:1
+            # and deliver genuine hardware-like mouse move/drag/hover events with LLMHF_INJECTED passthrough!
+            ax = int(round(rx * 65535.0))
+            ay = int(round(ry * 65535.0))
             btn = evt.get("btn", "left")
-            if t == "down":
+            batch: list = []
+            if t == "move":
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
+            elif t == "down":
+                _append_win_mod_sync(evt.get("mods"), batch)
                 flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
-                _send_win_inputs([_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0)))])
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001 | flag, 0, 0))))
             elif t == "up":
                 flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
-                _send_win_inputs([_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0)))])
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001 | flag, 0, 0))))
+            _send_win_inputs(batch)
         elif t == "wheel":
             delta = int(evt.get("delta", 0))
-            _send_win_inputs([
-                _INPUT(
-                    type=_INPUT_MOUSE,
-                    ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, 0x0800, 0, 0)),
+            hdelta = int(evt.get("hdelta", 0))
+            batch = []
+            _append_win_mod_sync(evt.get("mods"), batch)
+            if delta != 0:
+                batch.append(
+                    _INPUT(
+                        type=_INPUT_MOUSE,
+                        ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, 0x0800, 0, 0)),
+                    )
                 )
-            ])
+            if hdelta != 0:
+                batch.append(
+                    _INPUT(
+                        type=_INPUT_MOUSE,
+                        ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, hdelta & 0xFFFFFFFF, 0x1000, 0, 0)),
+                    )
+                )
+            if batch:
+                _send_win_inputs(batch)
         elif t in ("key_down", "key_up", "key"):
             vk = int(evt.get("vk", 0))
             scan = int(evt.get("scan", 0)) & 0xFF
             ext = bool(evt.get("ext", False))
             if 0 < vk < 255:
-                batch: list = []
+                batch = []
                 # Atomic modifier synchronization before any non-modifier key_down so Qt6/JianyingPro shortcuts
                 # (Ctrl+B, Ctrl+Z, Ctrl+Shift+Z, B, V, Space, Delete) never fail due to missed or stuck modifiers!
-                mods = evt.get("mods")
-                if t in ("key_down", "key") and isinstance(mods, dict) and vk not in _MODIFIER_VKS:
-                    for mod_key, left_vk, right_vk, gen_vk in (
-                        ("ctrl", 0xA2, 0xA3, 0x11),
-                        ("shift", 0xA0, 0xA1, 0x10),
-                        ("alt", 0xA4, 0xA5, 0x12),
-                    ):
-                        if mod_key not in mods:
-                            continue
-                        want = bool(mods.get(mod_key))
-                        l_down = _win_is_vk_down(left_vk)
-                        r_down = _win_is_vk_down(right_vk)
-                        g_down = l_down or r_down or _win_is_vk_down(gen_vk)
-                        if want and not g_down:
-                            batch.append(_build_win_kb_input(left_vk, keyup=False))
-                        elif (not want) and g_down:
-                            if l_down:
-                                batch.append(_build_win_kb_input(left_vk, keyup=True))
-                            if r_down:
-                                batch.append(_build_win_kb_input(right_vk, keyup=True))
-                            if (not l_down) and (not r_down):
-                                batch.append(_build_win_kb_input(left_vk, keyup=True))
+                if t in ("key_down", "key") and vk not in _MODIFIER_VKS:
+                    _append_win_mod_sync(evt.get("mods"), batch)
 
                 if t == "key_down":
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=False))
@@ -1398,9 +1423,10 @@ class StudentPcmHub:
 
                 ordered_lbs = []
                 seen_idx: set[int] = set()
+                # ALWAYS include the actual Windows default speaker loopback first (even if Bluetooth Hands-Free!)
                 if def_lb is not None:
                     di = int(def_lb.get("index", -1))
-                    if di >= 0 and (di in {int(x.get("index", -2)) for x in pool} or not pool):
+                    if di >= 0:
                         ordered_lbs.append(def_lb)
                         seen_idx.add(di)
                 for d in pool:
@@ -1549,7 +1575,7 @@ class StudentPcmHub:
                             need_reopen = True
                         else:
                             try:
-                                if not any(bool(s.is_active()) for s in streams):
+                                if not all(bool(s.is_active()) for s in streams):
                                     need_reopen = True
                             except Exception:
                                 need_reopen = True
@@ -8342,6 +8368,30 @@ class StudentAgent:
             return
 
         if cmd == "START_CAST":
+            # Hard anti-mirror guard: if THIS student is the demo source or currently under Teacher remote control,
+            # NEVER open mpv (and immediately close any existing mpv!) to prevent infinite mirror recursion!
+            ex_ips = set(str(x) for x in (msg.get("exclude_ips") or []) if x)
+            demo_ip = str(msg.get("demo_student_ip") or "").strip()
+            if demo_ip:
+                ex_ips.add(demo_ip)
+            ex_macs = {normalize_mac(m) for m in (msg.get("exclude_macs") or []) if m}
+            my_ip_s = str(getattr(self, "my_ip", "") or "")
+            my_mac_n = normalize_mac(getattr(self, "mac_addr", "") or "")
+            if (my_ip_s and my_ip_s in ex_ips) or (my_mac_n and my_mac_n in ex_macs):
+                if self.casting or self.teacher_casting or self.mpv_proc is not None:
+                    self.teacher_casting = False
+                    self.cast_hidden_by_student = False
+                    self.casting = False
+                    self.cast_locked = False
+                    self._uninstall_cast_lock_hook()
+                    self._kill_mpv()
+                    self.state_text = "在线"
+                    if getattr(self, "dock_bar", None) is not None:
+                        self.dock_bar.set_suppressed(False)
+                    self._refresh_tray_labels()
+                    threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
+                return
+
             self.overlay.hide()
             self._mpv_fail_times.clear()
             was_teacher_casting = self.teacher_casting

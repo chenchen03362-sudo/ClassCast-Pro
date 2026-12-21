@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.27"
+APP_VERSION = "v7.28"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -464,6 +464,10 @@ class MulticastControlListener:
                 if msg_ch is not None and int(msg_ch) != self.channel:
                     continue
                 targets = msg.get("targets", ["ALL"])
+                exclude_ips = msg.get("exclude_ips") or []
+                if self.local_ip and self.local_ip in exclude_ips:
+                    if msg.get("cmd") != "START_CAST":
+                        continue
                 if "ALL" in targets or self.local_ip in targets or os.environ.get("COMPUTERNAME") in targets:
                     self.callback(msg)
             except socket.timeout:

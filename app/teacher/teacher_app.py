@@ -1448,23 +1448,87 @@ class TeacherMainWindow(QMainWindow):
         self.cfg["capture_region"] = normalize_capture_region(self.cfg.get("cast_region"))
         save_config(self.cfg)
 
+    def _cast_excluded_identities(self, extra_ips: list[str] | None = None) -> tuple[list[str], list[str]]:
+        """Collect all student IPs & MACs that MUST NEVER receive START_CAST (demo source + active remote control)
+        to make hall-of-mirrors infinite recursion mathematically impossible!
+        """
+        ex_ips: set[str] = set()
+        if self._demo_student_ip:
+            ex_ips.add(self._demo_student_ip)
+        for rip in list(self._open_remote_dialogs.keys()):
+            if rip:
+                ex_ips.add(rip)
+        for eip in (extra_ips or []):
+            if eip:
+                ex_ips.add(eip)
+        ex_macs: set[str] = set()
+        for eip in ex_ips:
+            card = self.cards.get(eip)
+            if card is not None and getattr(card, "mac", ""):
+                nm = normalize_mac(card.mac)
+                if nm:
+                    ex_macs.add(nm)
+            sinfo = self.http_srv.students.get(eip)
+            if isinstance(sinfo, dict) and sinfo.get("mac"):
+                nm = normalize_mac(sinfo["mac"])
+                if nm:
+                    ex_macs.add(nm)
+        return sorted(ex_ips), sorted(ex_macs)
+
+    def _send_start_cast(
+        self,
+        targets: list[str],
+        *,
+        force_fullscreen: bool,
+        with_audio: bool,
+        repeat: int = 3,
+        extra_exclude_ips: list[str] | None = None,
+    ) -> list[str]:
+        """Centralized anti-mirror START_CAST dispatcher: strips excluded students, attaches exclude_ips/exclude_macs,
+        and explicitly sends STOP_CAST to any excluded student so mirror recursion can NEVER happen!
+        """
+        ex_ips, ex_macs = self._cast_excluded_identities(extra_ips=extra_exclude_ips)
+        ex_set = set(ex_ips)
+        if not targets or "ALL" in targets:
+            if ex_set:
+                # Expand ALL -> explicit online non-excluded list so even older students (pre-v7.28) never mirror!
+                resolved = [ip for ip, c in self.cards.items() if c.online and ip not in ex_set]
+            else:
+                resolved = ["ALL"]
+        else:
+            resolved = [ip for ip in targets if ip not in ex_set]
+
+        if ex_ips:
+            self.ctrl_sender.send("STOP_CAST", list(ex_ips), repeat=2)
+        if not resolved:
+            return []
+        self.ctrl_sender.send(
+            "START_CAST",
+            resolved,
+            repeat=repeat,
+            stream_url=self._get_stream_url(),
+            wifi_stream_url=self._get_wifi_stream_url(),
+            audio_url=(self._get_audio_url() if with_audio else ""),
+            wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
+            force_fullscreen=bool(force_fullscreen),
+            with_audio=bool(with_audio),
+            unlock_password=self.cfg.get("unlock_password", "admin"),
+            exclude_ips=ex_ips,
+            exclude_macs=ex_macs,
+            demo_student_ip=self._demo_student_ip or "",
+        )
+        return resolved
+
     def _on_force_fs_toggled(self, checked: bool):
         self.cfg["force_fullscreen"] = bool(checked)
         save_config(self.cfg)
         if self.media.is_casting and self._active_cast_targets:
-            stream_url = self._get_stream_url()
-            with_audio = self.cfg.get("audio_mode", "loopback") != "none"
-            self.ctrl_sender.send(
-                "START_CAST",
+            with_audio = True if self._demo_student_ip else (self.cfg.get("audio_mode", "loopback") != "none")
+            self._send_start_cast(
                 list(self._active_cast_targets),
-                repeat=3,
-                stream_url=stream_url,
-                wifi_stream_url=self._get_wifi_stream_url(),
-                audio_url=(self._get_audio_url() if with_audio else ""),
-                wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
                 force_fullscreen=bool(checked),
                 with_audio=with_audio,
-                unlock_password=self.cfg.get("unlock_password", "admin"),
+                repeat=3,
             )
             mode_txt = "强制全屏防切屏" if checked else "自由小窗模式"
             self._log(f"已实时切换学生投屏窗口为：{mode_txt}")
@@ -1702,23 +1766,19 @@ class TeacherMainWindow(QMainWindow):
             except Exception as e:
                 self._log(f"[警告] 同步录屏启动失败：{e}")
 
-        stream_url = self._get_stream_url()
         with_audio = self.cfg["audio_mode"] != "none"
         targets = self._get_targets()
         self._active_cast_targets = list(targets)
         self._active_lock_targets = None
-        self.ctrl_sender.send(
-            "START_CAST",
+        ex_ips, _ = self._cast_excluded_identities()
+        self._send_start_cast(
             targets,
-            repeat=3,
-            stream_url=stream_url,
-            wifi_stream_url=self._get_wifi_stream_url(),
-            audio_url=(self._get_audio_url() if with_audio else ""),
-            wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
             force_fullscreen=self.cfg["force_fullscreen"],
             with_audio=with_audio,
-            unlock_password=self.cfg.get("unlock_password", "admin"),
+            repeat=3,
         )
+        if ex_ips:
+            self._log(f"已自动排除正在远程控制的学生（{', '.join(ex_ips)}），避免画面重复镜像。")
         self._update_media_buttons()
         self._refresh_recording_ui()
         cr_now = normalize_capture_region(self.cfg.get("cast_region"))
@@ -3692,20 +3752,13 @@ class TeacherMainWindow(QMainWindow):
         self._open_remote_dialogs.pop(ip, None)
         if not self._open_remote_dialogs:
             self.http_srv.stop_student_relay()
-        if paused_cast_for_student and self.media.is_casting and self._demo_student_ip is None:
-            stream_url = self._get_stream_url()
+        if paused_cast_for_student and self.media.is_casting and self._demo_student_ip is None and ip not in self._open_remote_dialogs:
             with_audio = self.cfg["audio_mode"] != "none"
-            self.ctrl_sender.send(
-                "START_CAST",
+            self._send_start_cast(
                 [ip],
-                repeat=2,
-                stream_url=stream_url,
-                wifi_stream_url=self._get_wifi_stream_url(),
-                audio_url=(self._get_audio_url() if with_audio else ""),
-                wifi_audio_url=(self._get_wifi_audio_url() if with_audio else ""),
                 force_fullscreen=self.cfg["force_fullscreen"],
                 with_audio=with_audio,
-                unlock_password=self.cfg.get("unlock_password", "admin"),
+                repeat=2,
             )
 
     def _handle_reverse_rc_toggle(self, student_ip: str, enable: bool, quality: str = "fast"):
@@ -3731,13 +3784,23 @@ class TeacherMainWindow(QMainWindow):
             self._log(f"已停止学生演示（{demo_student_ip}），全班已恢复桌面。")
             return
 
-        # Cleanly stop any previous cast before switching to RTX NVENC student demo broadcast
+        # Cleanly stop any previous cast & purge stale START_CAST commands before starting student demo
         self.media.stop()
         self.http_srv.stop_student_relay()
         self.http_srv.close_all_ts_clients()
         self.http_srv.close_all_wifi_ts_clients()
         self.http_srv.close_all_pcm_clients()
-        self.ctrl_sender.send("STOP_CAST", [demo_student_ip], repeat=2)
+        self.http_srv.clear_stale_cast_commands("ALL")
+        self.ctrl_sender.send("STOP_CAST", [demo_student_ip], repeat=3)
+
+        # Ensure no other open RemoteControlDialog still shows demo_casting checked
+        for other_ip, other_dlg in list(self._open_remote_dialogs.items()):
+            if other_ip != demo_student_ip and getattr(other_dlg, "demo_casting", False):
+                other_dlg.demo_casting = False
+                other_dlg.demo_btn.blockSignals(True)
+                other_dlg.demo_btn.setChecked(False)
+                other_dlg.demo_btn.setText("投屏给全班看 (30FPS)")
+                other_dlg.demo_btn.blockSignals(False)
 
         rport = int(self.cfg.get("remote_ctrl_port", 12346))
         hport = int(self.cfg.get("http_port", 12345))
@@ -3751,8 +3814,7 @@ class TeacherMainWindow(QMainWindow):
             audio_pcm_url = f"http://{demo_student_ip}:{rport}/audio.pcm"
 
         self._demo_student_ip = demo_student_ip
-        other_ips = [ip for ip, c in self.cards.items() if c.online and ip != demo_student_ip]
-        self._active_cast_targets = list(other_ips)
+        self._active_cast_targets = ["ALL"]
 
         try:
             self.media.start_student_demo(
@@ -3770,27 +3832,19 @@ class TeacherMainWindow(QMainWindow):
 
         self._update_media_buttons()
         self._refresh_status_bar()
-        self._log(f"正在通过教师机 GPU 硬编全班转播学生 {demo_student_ip} 的画面与声音（有线 + Wi-Fi 同步）...")
+        self._log(f"正在通过教师机 GPU 硬编全班转播学生 {demo_student_ip} 的画面与声音（有线 + Wi-Fi 同步，已自动隔离被演示学生防止镜像）...")
 
         # Wait ~450ms for first NVENC IDR keyframe before telling the class to connect -> instant 0-error join!
         def _notify_class():
             if self._demo_student_ip != demo_student_ip or not self.media.is_casting:
                 return
-            targets = [ip for ip, c in self.cards.items() if c.online and ip != demo_student_ip]
-            self._active_cast_targets = list(targets)
-            if targets:
-                self.ctrl_sender.send(
-                    "START_CAST",
-                    targets,
-                    repeat=3,
-                    stream_url=self._get_stream_url(),
-                    wifi_stream_url=self._get_wifi_stream_url(),
-                    audio_url=self._get_audio_url(),
-                    wifi_audio_url=self._get_wifi_audio_url(),
-                    force_fullscreen=self.cfg["force_fullscreen"],
-                    with_audio=True,
-                    unlock_password=self.cfg.get("unlock_password", "admin"),
-                )
+            self._send_start_cast(
+                ["ALL"],
+                force_fullscreen=self.cfg["force_fullscreen"],
+                with_audio=True,
+                repeat=3,
+                extra_exclude_ips=[demo_student_ip],
+            )
 
         QTimer.singleShot(450, _notify_class)
 
@@ -4994,29 +5048,32 @@ class TeacherMainWindow(QMainWindow):
         self._refresh_online_label()
 
         # Auto-sync late-booting or rebooted students into active 60FPS cast or black-screen lock!
+        # + Active anti-mirror watchdog: if demoed/remotely-controlled student ever reports "收看投屏", kill it immediately!
         st = info.get("state", "在线")
         now = time.time()
-        if now - self._resync_ts.get(ip, 0.0) >= 6.0:
+        is_excluded_cast_student = bool(
+            (self._demo_student_ip and ip == self._demo_student_ip)
+            or (ip in self._open_remote_dialogs)
+        )
+        if self.media.is_casting and is_excluded_cast_student:
+            if st.startswith("收看投屏") and now - self._resync_ts.get(ip, 0.0) >= 2.0:
+                self._resync_ts[ip] = now
+                self.ctrl_sender.send("STOP_CAST", [ip], repeat=2)
+        elif now - self._resync_ts.get(ip, 0.0) >= 6.0:
             if (
                 self.media.is_casting
                 and self._active_cast_targets
                 and ("ALL" in self._active_cast_targets or ip in self._active_cast_targets)
-                and ip not in self._open_remote_dialogs
                 and not st.startswith("收看投屏")
+                and st != "在线(已关投屏)"
             ):
                 self._resync_ts[ip] = now
-                with_aud = self.cfg["audio_mode"] != "none"
-                self.ctrl_sender.send(
-                    "START_CAST",
+                with_aud = True if self._demo_student_ip else (self.cfg["audio_mode"] != "none")
+                self._send_start_cast(
                     [ip],
-                    repeat=2,
-                    stream_url=self._get_stream_url(),
-                    wifi_stream_url=self._get_wifi_stream_url(),
-                    audio_url=(self._get_audio_url() if with_aud else ""),
-                    wifi_audio_url=(self._get_wifi_audio_url() if with_aud else ""),
                     force_fullscreen=self.cfg["force_fullscreen"],
                     with_audio=with_aud,
-                    unlock_password=self.cfg.get("unlock_password", "admin"),
+                    repeat=2,
                 )
             elif (
                 not self.media.is_casting

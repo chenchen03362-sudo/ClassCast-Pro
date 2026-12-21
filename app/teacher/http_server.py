@@ -262,10 +262,44 @@ class TeacherHttpServer:
             except Exception:
                 pass
 
+    def clear_stale_cast_commands(self, target_ip: Optional[str] = None) -> None:
+        """Purge older START_CAST entries from the TCP command log so stopped/demoed students never replay stale casts."""
+        with self._cmd_lock:
+            if not target_ip or target_ip == "ALL":
+                self._cmd_log = [(s, e, m) for (s, e, m) in self._cmd_log if m.get("cmd") != "START_CAST"]
+            else:
+                kept = []
+                for s, e, m in self._cmd_log:
+                    if m.get("cmd") == "START_CAST":
+                        ex = list(m.get("exclude_ips") or [])
+                        if target_ip not in ex:
+                            m = dict(m)
+                            m["exclude_ips"] = ex + [target_ip]
+                    kept.append((s, e, m))
+                self._cmd_log = kept
+
     def enqueue_command(self, msg: dict, ttl_sec: float = 25.0) -> int:
         """Record a control command for TCP unicast delivery to Wi-Fi / cross-VLAN students."""
         now = time.time()
+        cmd = msg.get("cmd")
         with self._cmd_lock:
+            if cmd == "STOP_CAST":
+                t_list = msg.get("targets") or ["ALL"]
+                if "ALL" in t_list:
+                    self._cmd_log = [(s, e, m) for (s, e, m) in self._cmd_log if m.get("cmd") != "START_CAST"]
+                else:
+                    stop_set = set(t_list)
+                    updated = []
+                    for s, e, m in self._cmd_log:
+                        if m.get("cmd") == "START_CAST":
+                            m = dict(m)
+                            ex = set(m.get("exclude_ips") or []) | stop_set
+                            m["exclude_ips"] = sorted(ex)
+                        updated.append((s, e, m))
+                    self._cmd_log = updated
+            elif cmd == "START_CAST":
+                # Keep only the newest START_CAST in queue so rapid mode switches never replay outdated cast targets
+                self._cmd_log = [(s, e, m) for (s, e, m) in self._cmd_log if m.get("cmd") != "START_CAST"]
             self._cmd_seq += 1
             seq = self._cmd_seq
             self._cmd_log.append((seq, now + ttl_sec, msg))
@@ -284,6 +318,12 @@ class TeacherHttpServer:
             out: list[dict] = []
             for seq, exp, msg in self._cmd_log:
                 if seq <= last_seq or exp < now:
+                    continue
+                exclude_ips = msg.get("exclude_ips") or []
+                if student_ip in exclude_ips and msg.get("cmd") != "START_CAST":
+                    continue
+                if student_ip in exclude_ips and msg.get("cmd") == "START_CAST":
+                    # Let START_CAST pass with exclude_ips ONLY if student is v7.28+ — safer: skip delivering START_CAST to excluded IP!
                     continue
                 targets = msg.get("targets", ["ALL"])
                 if "ALL" in targets or student_ip in targets or (student_name and student_name in targets):

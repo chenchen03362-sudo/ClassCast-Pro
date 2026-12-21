@@ -2780,6 +2780,159 @@ def test_35_remote_keyboard_sendinput_and_student_audio():
     print("[PASS 35] JianyingPro/Qt6 64-bit SendInput + Qt fallback & WinWaveOut/multi-loopback student audio verified")
 
 
+def test_36_anti_mirror_cast_and_remote_control_stability():
+    """Verify v7.28 4-layer anti-mirror cast exclusion & remote mouse drag/release/wheel/queue stability."""
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+    from PySide6.QtGui import QMouseEvent, QWheelEvent
+    from common.platform_utils import IS_WIN
+    import student.student_app as sa
+    import teacher.http_server as hs
+    import teacher.remote_viewer as rv
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) TeacherHttpServer stale START_CAST purge + exclude_ips filtering in pull_commands
+    srv = hs.TeacherHttpServer("127.0.0.1", 0, Path("."))
+    seq0 = srv.enqueue_command({"cmd": "START_CAST", "targets": ["ALL"]})
+    # Enqueue STOP_CAST for 192.168.1.96 -> older START_CAST must exclude 192.168.1.96!
+    srv.enqueue_command({"cmd": "STOP_CAST", "targets": ["192.168.1.96"]})
+    _, cmds_96 = srv.pull_commands(seq0 - 1, "192.168.1.96", "STU96")
+    assert not any(c.get("cmd") == "START_CAST" for c in cmds_96), f"Excluded student received stale START_CAST: {cmds_96}"
+    assert any(c.get("cmd") == "STOP_CAST" for c in cmds_96)
+    _, cmds_other = srv.pull_commands(seq0 - 1, "192.168.1.26", "STU26")
+    assert any(c.get("cmd") == "START_CAST" for c in cmds_other)
+    # Enqueue STOP_CAST ALL -> purges all prior START_CAST
+    srv.enqueue_command({"cmd": "STOP_CAST", "targets": ["ALL"]})
+    _, cmds_after_all = srv.pull_commands(seq0 - 1, "192.168.1.26", "STU26")
+    assert not any(c.get("cmd") == "START_CAST" for c in cmds_after_all)
+
+    # 2) Teacher _send_start_cast excludes demo_student_ip & _open_remote_dialogs + sends STOP_CAST to excluded
+    dummy = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    dummy._demo_student_ip = "192.168.1.96"
+    dummy._open_remote_dialogs = {"192.168.1.96": MagicMock()}
+    dummy.cards = {
+        "192.168.1.96": MagicMock(online=True, mac="58:11:22:8A:B0:AB"),
+        "192.168.1.26": MagicMock(online=True, mac="D8:43:AE:4E:B3:C0"),
+        "192.168.1.59": MagicMock(online=True, mac="18:C0:4D:1B:EB:FC"),
+    }
+    dummy.http_srv = MagicMock(students={"192.168.1.96": {"mac": "58:11:22:8A:B0:AB"}})
+    dummy.cfg = {"teacher_ip": "192.168.1.0", "http_port": 12345, "unlock_password": "admin"}
+    sent_cmds = []
+    dummy.ctrl_sender = MagicMock(send=lambda cmd, targets, **kw: sent_cmds.append((cmd, list(targets), dict(kw))))
+    dummy._get_stream_url = lambda: "http://192.168.1.0:12345/live.ts"
+    dummy._get_wifi_stream_url = lambda: "http://192.168.1.0:12345/live_wifi.ts"
+    dummy._get_audio_url = lambda: "http://192.168.1.0:12345/live_audio.pcm"
+    dummy._get_wifi_audio_url = lambda: "http://192.168.1.0:12345/live_audio_wifi.pcm"
+    dummy._cast_excluded_identities = lambda extra_ips=None: ta.TeacherMainWindow._cast_excluded_identities(dummy, extra_ips=extra_ips)
+
+    resolved = ta.TeacherMainWindow._send_start_cast(dummy, ["ALL"], force_fullscreen=False, with_audio=True, repeat=2)
+    assert "192.168.1.96" not in resolved and set(resolved) == {"192.168.1.26", "192.168.1.59"}
+    assert any(c == "STOP_CAST" and "192.168.1.96" in tgts for c, tgts, _ in sent_cmds)
+    start_calls = [(tgts, kw) for c, tgts, kw in sent_cmds if c == "START_CAST"]
+    assert len(start_calls) == 1
+    assert "192.168.1.96" in start_calls[0][1]["exclude_ips"]
+    assert "58:11:22:8A:B0:AB" in start_calls[0][1]["exclude_macs"]
+
+    # 3) StudentAgent hard anti-mirror guard on START_CAST (both IP & MAC match kill any active mpv!)
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent.my_ip = "192.168.1.96"
+    agent.mac_addr = "58:11:22:8A:B0:AB"
+    agent.casting = True
+    agent.teacher_casting = True
+    agent.cast_locked = False
+    agent.mpv_proc = MagicMock()
+    agent.state_text = "收看投屏(小窗)"
+    agent.remote_srv = MagicMock()
+    agent.overlay = MagicMock()
+    agent.dock_bar = MagicMock()
+    killed = []
+    launched = []
+    agent._uninstall_cast_lock_hook = lambda: None
+    agent._kill_mpv = lambda: killed.append(True)
+    agent._launch_mpv = lambda: launched.append(True)
+    agent._refresh_tray_labels = lambda: None
+    agent._push_heartbeat_soon = lambda d=0.2: None
+    sa.StudentAgent._handle_cmd_ui(
+        agent,
+        {"cmd": "START_CAST", "targets": ["ALL"], "exclude_ips": ["10.0.0.1"], "exclude_macs": ["58:11:22:8A:B0:AB"]},
+    )
+    assert len(killed) == 1 and len(launched) == 0 and agent.casting is False and agent.state_text == "在线"
+
+    # 4) RemoteControlDialog: off-canvas mouse release NEVER drops up, view-mode auto-releases stuck buttons,
+    #    reinstall_kb_hook preserves _held_mods, wheel forwards dy+dx+mods, queue overflow sheds moves first!
+    dlg = rv.RemoteControlDialog("防卡键测试机", "127.0.0.1", port=19996, initial_mode="shared")
+    dlg.audio_enabled = False
+    try:
+        dlg.video_box.draw_rect = QRect(100, 50, 800, 450)
+        evts: list[dict] = []
+        dlg._send_input = lambda payload, force=False: evts.append(dict(payload))
+
+        # Press inside canvas (500, 275), release OUTSIDE canvas on black letterbox (10, 10) -> MUST send clamped up!
+        m_down = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(500, 275), Qt.LeftButton, Qt.LeftButton, Qt.ControlModifier)
+        m_up = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(10, 10), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
+        dlg.eventFilter(dlg.video_box, m_down)
+        dlg.eventFilter(dlg.video_box, m_up)
+        assert any(e.get("type") == "down" and e.get("btn") == "left" and e.get("mods", {}).get("ctrl") is True for e in evts)
+        up_evts = [e for e in evts if e.get("type") == "up" and e.get("btn") == "left"]
+        assert len(up_evts) == 1 and up_evts[0]["x"] == 0.0 and up_evts[0]["y"] == 0.0, f"Off-canvas release dropped: {evts}"
+        assert not dlg._pressed_mouse_btns
+
+        # Ctrl + Wheel forwards delta + hdelta + mods.ctrl=True
+        evts.clear()
+        w_ev = QWheelEvent(QPointF(500, 275), QPointF(500, 275), QPoint(0, 0), QPoint(60, 120), Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False)
+        dlg.eventFilter(dlg.video_box, w_ev)
+        assert len(evts) == 1 and evts[0]["type"] == "wheel" and evts[0]["delta"] == 120 and evts[0]["hdelta"] == 60 and evts[0]["mods"]["ctrl"] is True
+
+        # Switching to view mode while mouse held auto-releases held mouse button
+        evts.clear()
+        dlg._pressed_mouse_btns.add("left")
+        dlg.set_control_mode("view", notify_student=True)
+        assert any(e.get("type") == "up" and e.get("btn") == "left" for e in evts)
+        assert not dlg._pressed_mouse_btns
+
+        # _reinstall_kb_hook must NOT wipe _held_mods!
+        dlg._held_mods.add(0xA2)
+        dlg._last_hook_reinstall_ts = 0.0
+        dlg._reinstall_kb_hook()
+        assert 0xA2 in dlg._held_mods, "_reinstall_kb_hook wiped held Ctrl modifier!"
+
+        # Queue-full priority shedding drops move, preserves critical key_up/up!
+        dlg.control_enabled = True
+        dlg._send_input = rv.RemoteControlDialog._send_input.__get__(dlg, rv.RemoteControlDialog)
+        while not dlg._input_q.empty():
+            dlg._input_q.get_nowait()
+        for i in range(512):
+            dlg._input_q.put_nowait({"type": "move", "x": i / 512.0, "y": 0.5})
+        dlg._send_input({"type": "up", "btn": "left", "x": 0.5, "y": 0.5})
+        drained = []
+        while not dlg._input_q.empty():
+            drained.append(dlg._input_q.get_nowait())
+        assert drained[-1]["type"] == "up", "Critical mouse up was lost on full input queue!"
+    finally:
+        dlg.close()
+
+    # 5) Student 64-bit SendInput absolute mouse coords (0..65535) + wheel vertical/horizontal + mod sync
+    if IS_WIN:
+        batches = []
+        down_vks: set[int] = set()
+        with patch.object(sa, "_send_win_inputs", side_effect=lambda items: batches.append(list(items)) or len(items)), \
+             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks):
+            sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.5, "mods": {"ctrl": True, "shift": False, "alt": False}})
+            assert len(batches) == 1 and len(batches[0]) == 2
+            assert batches[0][0].type == sa._INPUT_KEYBOARD and batches[0][0].ii.ki.wVk == 0xA2
+            mi = batches[0][1].ii.mi
+            assert batches[0][1].type == sa._INPUT_MOUSE and mi.dx == 32768 and mi.dy == 32768 and mi.dwFlags == (0x8001 | 0x0002)
+
+            batches.clear()
+            sa.exec_input_event({"type": "wheel", "delta": 120, "hdelta": -120, "mods": {"ctrl": True}})
+            assert len(batches) == 1 and len(batches[0]) == 3  # LCtrl down + vertical wheel + horizontal wheel
+            assert batches[0][1].ii.mi.dwFlags == 0x0800 and batches[0][2].ii.mi.dwFlags == 0x1000
+
+    print("[PASS 36] 4-layer anti-mirror cast exclusion & remote control mouse/wheel/queue stability verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2817,7 +2970,8 @@ def main():
     test_33_region_capture_cast_and_record()
     test_34_desktop_boot_silent_start_and_prelogon_screen()
     test_35_remote_keyboard_sendinput_and_student_audio()
-    print("\n=== ALL 35 REGRESSION TESTS PASSED (v7.27 FULLY VERIFIED) ===")
+    test_36_anti_mirror_cast_and_remote_control_stability()
+    print("\n=== ALL 36 REGRESSION TESTS PASSED (v7.28 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

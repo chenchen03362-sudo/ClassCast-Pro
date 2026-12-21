@@ -627,6 +627,8 @@ class RemoteControlDialog(QDialog):
 
         self._last_move_ts = 0.0
         self._input_q: queue.Queue = queue.Queue(maxsize=512)
+        self._pressed_mouse_btns: set[str] = set()
+        self._last_mapped_pos: tuple[float, float] = (0.5, 0.5)
 
         self._exclusive_keepalive_timer = QTimer(self)
         self._exclusive_keepalive_timer.setInterval(1500)
@@ -891,18 +893,27 @@ class RemoteControlDialog(QDialog):
         if now - self._last_hook_reinstall_ts < 2.0:
             return
         self._last_hook_reinstall_ts = now
-        self._uninstall_kb_hook()
+        self._uninstall_kb_hook(clear_mods=False)
         self._sync_window_handle()
         self._install_kb_hook()
 
-    def _uninstall_kb_hook(self):
+    def _uninstall_kb_hook(self, clear_mods: bool = True):
         if self._hook_handle and user32 is not None:
             try:
                 user32.UnhookWindowsHookEx(self._hook_handle)
             except Exception:
                 pass
             self._hook_handle = None
-        self._held_mods.clear()
+        if clear_mods:
+            self._held_mods.clear()
+
+    def _release_all_mouse_btns(self):
+        if not self._pressed_mouse_btns:
+            return
+        lx, ly = self._last_mapped_pos
+        for btn in list(self._pressed_mouse_btns):
+            self._pressed_mouse_btns.discard(btn)
+            self._send_input({"type": "up", "btn": btn, "x": lx, "y": ly}, force=True)
 
     def _forward_qt_key(self, event, is_down: bool) -> bool:
         """Cross-platform Qt keyboard forwarder (macOS primary + Windows resilient fallback if WH_KEYBOARD_LL drops)."""
@@ -1018,8 +1029,12 @@ class RemoteControlDialog(QDialog):
 
         if notify_student:
             if mode == "view":
+                self._release_all_mouse_btns()
+                self._held_mods.clear()
                 self._send_input({"type": "release_all_mods"}, force=True)
             self._send_input({"type": "control_mode", "mode": mode}, force=True)
+        if mode != "view":
+            self.video_box.setFocus()
 
     def _toggle_ctrl(self, checked: bool):
         self.set_control_mode("shared" if checked else "view")
@@ -1032,13 +1047,19 @@ class RemoteControlDialog(QDialog):
         else:
             self._stop_audio_player()
 
-    def _map_pos(self, pos) -> tuple[float, float] | None:
+    def _map_pos(self, pos, clamp: bool = False) -> tuple[float, float] | None:
         r = self.video_box.draw_rect
         if r.width() <= 10 or r.height() <= 10:
-            return None
+            return self._last_mapped_pos if clamp else None
         rx = (pos.x() - r.x()) / float(r.width())
         ry = (pos.y() - r.y()) / float(r.height())
+        if clamp:
+            rx = max(0.0, min(1.0, rx))
+            ry = max(0.0, min(1.0, ry))
+            self._last_mapped_pos = (rx, ry)
+            return rx, ry
         if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+            self._last_mapped_pos = (rx, ry)
             return rx, ry
         return None
 
@@ -1048,10 +1069,30 @@ class RemoteControlDialog(QDialog):
         try:
             self._input_q.put_nowait(payload)
         except queue.Full:
+            # Never drop critical button-up / key-up / mode events: shed move events first!
+            if payload.get("type") == "move":
+                return
+            dropped = False
+            kept = []
             try:
-                self._input_q.get_nowait()
+                while True:
+                    item = self._input_q.get_nowait()
+                    if (not dropped) and item.get("type") == "move":
+                        dropped = True
+                        continue
+                    kept.append(item)
+            except queue.Empty:
+                pass
+            if not dropped and kept:
+                kept.pop(0)
+            for item in kept:
+                try:
+                    self._input_q.put_nowait(item)
+                except queue.Full:
+                    break
+            try:
                 self._input_q.put_nowait(payload)
-            except Exception:
+            except queue.Full:
                 pass
 
     def _input_worker(self):
@@ -1079,20 +1120,20 @@ class RemoteControlDialog(QDialog):
                         pending_next = nxt
                         break
             body = json.dumps(payload).encode("utf-8")
-            want_rev = self._reverse_mode
-            if conn is not None and conn_rev != want_rev:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                conn = None
             for _ in range(2):
+                want_rev = self._reverse_mode
+                if conn is not None and conn_rev != want_rev:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
                 try:
                     if conn is None:
                         if want_rev:
                             conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=1.5)
                         else:
-                            conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=1.0)
+                            conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=0.6)
                         conn_rev = want_rev
                         conn.connect()
                         if conn.sock:
@@ -1125,27 +1166,37 @@ class RemoteControlDialog(QDialog):
             etype = event.type()
             if obj is self.video_box:
                 if etype == QEvent.Type.MouseMove:
+                    dragging = bool(event.buttons() != Qt.NoButton) or bool(self._pressed_mouse_btns)
                     now = time.perf_counter()
-                    if now - self._last_move_ts > 0.008:
-                        p = self._map_pos(event.position())
+                    min_dt = 0.006 if dragging else 0.008
+                    if now - self._last_move_ts > min_dt:
+                        p = self._map_pos(event.position(), clamp=dragging)
                         if p:
                             self._last_move_ts = now
                             self._send_input({"type": "move", "x": p[0], "y": p[1]})
                 elif etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
                     if not self.video_box.hasFocus():
                         self.video_box.setFocus()
-                    p = self._map_pos(event.position())
+                    p = self._map_pos(event.position(), clamp=False)
                     if p:
                         btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
-                        self._send_input({"type": "down", "btn": btn, "x": p[0], "y": p[1]})
+                        self._pressed_mouse_btns.add(btn)
+                        mods = self._current_mods_state(qt_mods=event.modifiers())
+                        self._send_input({"type": "down", "btn": btn, "x": p[0], "y": p[1], "mods": mods})
                 elif etype == QEvent.Type.MouseButtonRelease:
-                    p = self._map_pos(event.position())
-                    if p:
-                        btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
+                    btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
+                    was_pressed = btn in self._pressed_mouse_btns
+                    self._pressed_mouse_btns.discard(btn)
+                    # Always clamp release position so dragging onto letterbox/window edge NEVER leaves student mouse stuck down!
+                    p = self._map_pos(event.position(), clamp=True)
+                    if p and (was_pressed or self._map_pos(event.position(), clamp=False) is not None):
                         self._send_input({"type": "up", "btn": btn, "x": p[0], "y": p[1]})
                 elif etype == QEvent.Type.Wheel:
-                    delta = event.angleDelta().y()
-                    self._send_input({"type": "wheel", "delta": delta})
+                    dy = int(event.angleDelta().y())
+                    dx = int(event.angleDelta().x())
+                    if dy != 0 or dx != 0:
+                        mods = self._current_mods_state(qt_mods=event.modifiers())
+                        self._send_input({"type": "wheel", "delta": dy, "hdelta": dx, "mods": mods})
             if obj in (self, self.video_box):
                 if etype == QEvent.Type.ShortcutOverride:
                     # Prevent QDialog/Qt from consuming Esc, Tab, Space, Enter, Ctrl+B/Z/C/V locally
@@ -1189,6 +1240,7 @@ class RemoteControlDialog(QDialog):
     def hideEvent(self, event):
         self._win_visible = False
         self._held_mods.clear()
+        self._release_all_mouse_btns()
         super().hideEvent(event)
 
     def changeEvent(self, event):
@@ -1199,6 +1251,7 @@ class RemoteControlDialog(QDialog):
                 self.video_box.setFocus()
             else:
                 self._held_mods.clear()
+                self._release_all_mouse_btns()
                 if self.control_enabled:
                     self._send_input({"type": "release_all_mods"}, force=True)
         super().changeEvent(event)
@@ -1210,6 +1263,7 @@ class RemoteControlDialog(QDialog):
         if self.demo_casting and self.on_demo_toggle:
             self.demo_casting = False
             self.on_demo_toggle(self.student_ip, False)
+        self._release_all_mouse_btns()
         self._send_input({"type": "release_all_mods"}, force=True)
         self._send_input({"type": "control_mode", "mode": "shared"}, force=True)
         # Allow up to 220ms for the unlock/release commands to flush over the active input socket before closing
