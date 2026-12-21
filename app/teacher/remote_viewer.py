@@ -48,6 +48,7 @@ _MOD_VKS = frozenset({0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B
 _CTRL_VKS = frozenset({0x11, 0xA2, 0xA3})
 _SHIFT_VKS = frozenset({0x10, 0xA0, 0xA1})
 _ALT_VKS = frozenset({0x12, 0xA4, 0xA5})
+_WIN_VKS = frozenset({0x5B, 0x5C})
 _EXT_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5, 0x6F, 0x90})
 
 user32 = None
@@ -569,6 +570,16 @@ class RemoteControlDialog(QDialog):
         self.snap_btn.clicked.connect(self._take_snapshot)
         bar.addWidget(self.snap_btn)
 
+        self.reset_input_btn = QPushButton("重置键鼠")
+        self.reset_input_btn.setFocusPolicy(Qt.NoFocus)
+        self.reset_input_btn.setToolTip("释放学生端所有卡住的鼠标/快捷键并重连控制通道")
+        self.reset_input_btn.setStyleSheet(
+            "QPushButton { background: #2C2C2E; color: #F5F5F7; border: 1px solid #3A3A3C; border-radius: 7px; padding: 6px 10px; font-size: 12px; }"
+            "QPushButton:hover { background: #3A3A3C; }"
+        )
+        self.reset_input_btn.clicked.connect(self._reset_remote_input)
+        bar.addWidget(self.reset_input_btn)
+
         self.audio_btn = QPushButton("学生声音：已开启")
         self.audio_btn.setCheckable(True)
         self.audio_btn.setChecked(True)
@@ -627,8 +638,10 @@ class RemoteControlDialog(QDialog):
 
         self._last_move_ts = 0.0
         self._input_q: queue.Queue = queue.Queue(maxsize=512)
+        self._reset_conn_ev = threading.Event()
         self._pressed_mouse_btns: set[str] = set()
         self._last_mapped_pos: tuple[float, float] = (0.5, 0.5)
+        self._last_uipi_warn_ts: float = 0.0
 
         self._exclusive_keepalive_timer = QTimer(self)
         self._exclusive_keepalive_timer.setInterval(1500)
@@ -638,6 +651,7 @@ class RemoteControlDialog(QDialog):
         self._win_visible: bool = False
         self._held_mods: set[int] = set()
         self._last_hook_reinstall_ts: float = 0.0
+        self._hook_last_ctrl_shift_ts: float = 0.0
         self._hook_handle = None
         self._hook_proc = None
         self._sync_window_handle()
@@ -698,6 +712,7 @@ class RemoteControlDialog(QDialog):
     def _mjpeg_worker(self):
         """Reads direct MJPEG stream (~30ms) with automatic outbound reverse-tunnel fallback for Wi-Fi firewalled PCs."""
         direct_fails = 0
+        ever_connected = False
         while not self._stop.is_set():
             with self._stream_lock:
                 gen = self._stream_gen
@@ -709,7 +724,7 @@ class RemoteControlDialog(QDialog):
                     conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=6.0)
                     req_path = f"/api/rev_stream?ip={urllib.parse.quote(self.student_ip)}"
                 else:
-                    conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=1.5)
+                    conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=2.0)
                     req_path = f"/stream.mjpeg?q={qual}"
                 conn.connect()
                 if conn.sock:
@@ -725,6 +740,7 @@ class RemoteControlDialog(QDialog):
                     time.sleep(0.3)
                     continue
                 direct_fails = 0
+                ever_connected = True
                 rfile = resp.fp
                 while not self._stop.is_set() and gen == self._stream_gen:
                     # Read multipart headers until blank line
@@ -764,7 +780,10 @@ class RemoteControlDialog(QDialog):
             except Exception:
                 if not use_rev and not self._stop.is_set() and gen == self._stream_gen:
                     direct_fails += 1
-                    if direct_fails >= 1 and self.on_reverse_toggle is not None:
+                    # Require 3 consecutive fails once direct LAN already connected (2 before first frame)
+                    # so a brief wired stutter NEVER permanently hijacks input onto reverse tunnel!
+                    fail_threshold = 3 if ever_connected else 2
+                    if direct_fails >= fail_threshold and self.on_reverse_toggle is not None:
                         self._reverse_mode = True
                         self._vsig.status_msg.emit(
                             f"[Wi-Fi穿透] 正在通过反向通道连接 {self.student_name} ({self.student_ip})...", "#fbbf24"
@@ -823,21 +842,33 @@ class RemoteControlDialog(QDialog):
                 pass
 
     def _current_mods_state(self, qt_mods=None) -> dict:
-        ctrl = bool(self._held_mods & _CTRL_VKS)
-        shift = bool(self._held_mods & _SHIFT_VKS)
-        alt = bool(self._held_mods & _ALT_VKS)
+        # On Windows, _ll_cb NEVER swallows Ctrl/Shift so GetAsyncKeyState is 100% live hardware truth
+        # (impossible to get stuck!). Only Alt/Win are swallowed by _ll_cb and globally cleared on keyup.
+        if IS_WIN and user32 is not None:
+            try:
+                ctrl = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                shift = bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+                alt = bool(self._held_mods & _ALT_VKS) or bool(user32.GetAsyncKeyState(0x12) & 0x8000)
+                win = (
+                    bool(self._held_mods & _WIN_VKS)
+                    or bool(user32.GetAsyncKeyState(0x5B) & 0x8000)
+                    or bool(user32.GetAsyncKeyState(0x5C) & 0x8000)
+                )
+            except Exception:
+                ctrl = bool(self._held_mods & _CTRL_VKS)
+                shift = bool(self._held_mods & _SHIFT_VKS)
+                alt = bool(self._held_mods & _ALT_VKS)
+                win = bool(self._held_mods & _WIN_VKS)
+        else:
+            ctrl = bool(self._held_mods & _CTRL_VKS)
+            shift = bool(self._held_mods & _SHIFT_VKS)
+            alt = bool(self._held_mods & _ALT_VKS)
+            win = bool(self._held_mods & _WIN_VKS)
         if qt_mods is not None:
             ctrl = ctrl or bool(qt_mods & Qt.ControlModifier)
             shift = shift or bool(qt_mods & Qt.ShiftModifier)
             alt = alt or bool(qt_mods & Qt.AltModifier)
-        if IS_WIN and user32 is not None:
-            try:
-                ctrl = ctrl or bool(user32.GetAsyncKeyState(0x11) & 0x8000)
-                shift = shift or bool(user32.GetAsyncKeyState(0x10) & 0x8000)
-                alt = alt or bool(user32.GetAsyncKeyState(0x12) & 0x8000)
-            except Exception:
-                pass
-        return {"ctrl": ctrl, "shift": shift, "alt": alt}
+        return {"ctrl": ctrl, "shift": shift, "alt": alt, "win": win}
 
     def _install_kb_hook(self):
         if not IS_WIN or user32 is None or self._hook_handle:
@@ -845,39 +876,67 @@ class RemoteControlDialog(QDialog):
         try:
             def _ll_cb(nCode, wParam, lParam):
                 # CRITICAL: Zero PySide6 calls inside WH_KEYBOARD_LL (<5us pure ctypes) so Windows never drops the hook!
-                if nCode == 0 and self.control_enabled and not self._stop.is_set() and self._win_visible:
-                    hwnd = self._my_hwnd
-                    if hwnd:
-                        try:
-                            fg = user32.GetForegroundWindow()
-                            if fg and (fg == hwnd or user32.IsChild(hwnd, fg) or user32.GetAncestor(fg, GA_ROOT) == hwnd):
-                                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                                if not (kb.flags & LLKHF_INJECTED):
-                                    vk = int(kb.vkCode)
-                                    scan = int(kb.scanCode) & 0xFF
-                                    ext = bool(kb.flags & LLKHF_EXTENDED) or (vk in _EXT_VKS)
-                                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                                        if vk in _MOD_VKS:
-                                            # Deduplicate modifier auto-repeat while held so Ctrl+B/Z never floods queue
-                                            if vk in self._held_mods:
+                if nCode == 0 and not self._stop.is_set():
+                    try:
+                        kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        if not (kb.flags & LLKHF_INJECTED):
+                            vk = int(kb.vkCode)
+                            scan = int(kb.scanCode) & 0xFF
+                            ext = bool(kb.flags & LLKHF_EXTENDED) or (vk in _EXT_VKS)
+
+                            # GLOBAL modifier key-up tracking (even if focus left window!) so _held_mods can NEVER get stuck!
+                            if wParam in (WM_KEYUP, WM_SYSKEYUP) and vk in _MOD_VKS:
+                                was_held = vk in self._held_mods
+                                self._held_mods.discard(vk)
+                                if was_held and self.control_enabled:
+                                    self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+                                # Never swallow Ctrl/Shift key-up (or any modifier that local OS thinks is down)
+                                if vk in (_CTRL_VKS | _SHIFT_VKS):
+                                    self._hook_last_ctrl_shift_ts = time.perf_counter()
+                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+                                hwnd_chk = self._my_hwnd
+                                fg_chk = user32.GetForegroundWindow() if (hwnd_chk and self._win_visible) else 0
+                                is_mine = bool(
+                                    fg_chk
+                                    and hwnd_chk
+                                    and (
+                                        fg_chk == hwnd_chk
+                                        or user32.IsChild(hwnd_chk, fg_chk)
+                                        or user32.GetAncestor(fg_chk, GA_ROOT) == hwnd_chk
+                                    )
+                                )
+                                if (not is_mine) or (not was_held) or bool(user32.GetAsyncKeyState(vk) & 0x8000):
+                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+                                return 1
+
+                            if self.control_enabled and self._win_visible:
+                                hwnd = self._my_hwnd
+                                if hwnd:
+                                    fg = user32.GetForegroundWindow()
+                                    if fg and (fg == hwnd or user32.IsChild(hwnd, fg) or user32.GetAncestor(fg, GA_ROOT) == hwnd):
+                                        if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                                            if vk in (_CTRL_VKS | _SHIFT_VKS):
+                                                # Forward Ctrl/Shift ONCE on initial press, and let local OS pass through
+                                                # so Windows GetAsyncKeyState & Qt event.modifiers() NEVER get out of sync!
+                                                self._hook_last_ctrl_shift_ts = time.perf_counter()
+                                                if vk not in self._held_mods:
+                                                    self._held_mods.add(vk)
+                                                    self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
+                                                return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+                                            if vk in (_ALT_VKS | _WIN_VKS):
+                                                if vk in self._held_mods:
+                                                    return 1
+                                                self._held_mods.add(vk)
+                                                self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
                                                 return 1
-                                            self._held_mods.add(vk)
-                                            self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
+                                            mods = self._current_mods_state()
+                                            self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
                                             return 1
-                                        mods = self._current_mods_state()
-                                        self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
-                                        return 1
-                                    elif wParam in (WM_KEYUP, WM_SYSKEYUP):
-                                        was_held = vk in self._held_mods
-                                        if vk in _MOD_VKS:
-                                            self._held_mods.discard(vk)
-                                        self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
-                                        # If a modifier was pressed before entering this window, let local OS see its keyup too
-                                        if vk in _MOD_VKS and (not was_held) and bool(user32.GetAsyncKeyState(vk) & 0x8000):
-                                            return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
-                                        return 1
-                        except Exception:
-                            pass
+                                        elif wParam in (WM_KEYUP, WM_SYSKEYUP):
+                                            self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+                                            return 1
+                    except Exception:
+                        pass
                 return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
             hmod = kernel32.GetModuleHandleW(None) if kernel32 is not None else None
@@ -915,6 +974,19 @@ class RemoteControlDialog(QDialog):
             self._pressed_mouse_btns.discard(btn)
             self._send_input({"type": "up", "btn": btn, "x": lx, "y": ly}, force=True)
 
+    def _reset_remote_input(self):
+        """One-click failsafe: clears local held state, reconnects input socket, re-syncs hook & resets student mouse/mods."""
+        self._held_mods.clear()
+        self._pressed_mouse_btns.clear()
+        self._reset_conn_ev.set()
+        self._sync_window_handle()
+        self._last_hook_reinstall_ts = 0.0
+        self._reinstall_kb_hook()
+        self._send_input({"type": "reset_all_input"}, force=True)
+        self.video_box.setFocus()
+        self._temp_status_until = time.perf_counter() + 2.5
+        self._vsig.status_msg.emit("已重置学生端鼠标按键与快捷键状态", "#38bdf8")
+
     def _forward_qt_key(self, event, is_down: bool) -> bool:
         """Cross-platform Qt keyboard forwarder (macOS primary + Windows resilient fallback if WH_KEYBOARD_LL drops)."""
         if not self.control_enabled or self._stop.is_set():
@@ -939,6 +1011,9 @@ class RemoteControlDialog(QDialog):
             except Exception:
                 scan = 0
         ext = vk in _EXT_VKS
+        if IS_WIN and vk in (_CTRL_VKS | _SHIFT_VKS) and (time.perf_counter() - self._hook_last_ctrl_shift_ts) < 0.08:
+            # Already handled by WH_KEYBOARD_LL passthrough -> avoid duplicate event or hook reinstall
+            return True
         if vk in _MOD_VKS:
             if is_down:
                 if event.isAutoRepeat() or vk in self._held_mods:
@@ -1047,7 +1122,7 @@ class RemoteControlDialog(QDialog):
         else:
             self._stop_audio_player()
 
-    def _map_pos(self, pos, clamp: bool = False) -> tuple[float, float] | None:
+    def _map_pos(self, pos, clamp: bool = False, edge_tol: float = 0.0) -> tuple[float, float] | None:
         r = self.video_box.draw_rect
         if r.width() <= 10 or r.height() <= 10:
             return self._last_mapped_pos if clamp else None
@@ -1058,7 +1133,9 @@ class RemoteControlDialog(QDialog):
             ry = max(0.0, min(1.0, ry))
             self._last_mapped_pos = (rx, ry)
             return rx, ry
-        if 0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0:
+        if -edge_tol <= rx <= 1.0 + edge_tol and -edge_tol <= ry <= 1.0 + edge_tol:
+            rx = max(0.0, min(1.0, rx))
+            ry = max(0.0, min(1.0, ry))
             self._last_mapped_pos = (rx, ry)
             return rx, ry
         return None
@@ -1122,6 +1199,14 @@ class RemoteControlDialog(QDialog):
             body = json.dumps(payload).encode("utf-8")
             for _ in range(2):
                 want_rev = self._reverse_mode
+                if self._reset_conn_ev.is_set():
+                    self._reset_conn_ev.clear()
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
                 if conn is not None and conn_rev != want_rev:
                     try:
                         conn.close()
@@ -1147,6 +1232,19 @@ class RemoteControlDialog(QDialog):
                     )
                     r = conn.getresponse()
                     r.read()
+                    if r.status != 200:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                        continue
+                    if r.getheader("X-SendInput") == "0" and payload.get("type") in ("down", "key_down"):
+                        now_u = time.perf_counter()
+                        if now_u - self._last_uipi_warn_ts > 6.0:
+                            self._last_uipi_warn_ts = now_u
+                            self._temp_status_until = now_u + 4.0
+                            self._vsig.status_msg.emit("提示：学生端当前前台窗口权限较高（UIPI拦截），请确认学生端以管理员运行", "#fbbf24")
                     break
                 except Exception:
                     if conn:
@@ -1177,7 +1275,10 @@ class RemoteControlDialog(QDialog):
                 elif etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
                     if not self.video_box.hasFocus():
                         self.video_box.setFocus()
-                    p = self._map_pos(event.position(), clamp=False)
+                    if not self._my_hwnd or not self._win_visible:
+                        self._win_visible = True
+                        self._sync_window_handle()
+                    p = self._map_pos(event.position(), clamp=False, edge_tol=0.015)
                     if p:
                         btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
                         self._pressed_mouse_btns.add(btn)

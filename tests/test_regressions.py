@@ -2920,10 +2920,12 @@ def test_36_anti_mirror_cast_and_remote_control_stability():
         with patch.object(sa, "_send_win_inputs", side_effect=lambda items: batches.append(list(items)) or len(items)), \
              patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks):
             sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.5, "mods": {"ctrl": True, "shift": False, "alt": False}})
-            assert len(batches) == 1 and len(batches[0]) == 2
+            assert len(batches) == 1 and len(batches[0]) == 3  # LCtrl down + pure MOVE|ABSOLUTE + pure LEFTDOWN
             assert batches[0][0].type == sa._INPUT_KEYBOARD and batches[0][0].ii.ki.wVk == 0xA2
-            mi = batches[0][1].ii.mi
-            assert batches[0][1].type == sa._INPUT_MOUSE and mi.dx == 32768 and mi.dy == 32768 and mi.dwFlags == (0x8001 | 0x0002)
+            mi_mv = batches[0][1].ii.mi
+            mi_dn = batches[0][2].ii.mi
+            assert batches[0][1].type == sa._INPUT_MOUSE and mi_mv.dx == 32768 and mi_mv.dy == 32768 and mi_mv.dwFlags == 0x8001
+            assert batches[0][2].type == sa._INPUT_MOUSE and mi_dn.dwFlags == 0x0002
 
             batches.clear()
             sa.exec_input_event({"type": "wheel", "delta": 120, "hdelta": -120, "mods": {"ctrl": True}})
@@ -2931,6 +2933,69 @@ def test_36_anti_mirror_cast_and_remote_control_stability():
             assert batches[0][1].ii.mi.dwFlags == 0x0800 and batches[0][2].ii.mi.dwFlags == 0x1000
 
     print("[PASS 36] 4-layer anti-mirror cast exclusion & remote control mouse/wheel/queue stability verified")
+
+
+def test_37_remote_click_self_heal_and_reset_input():
+    """Verify v7.29 taskbar click self-heal (stuck L/R/M mouse + Win/Alt mods), edge tolerance & reset_all_input."""
+    from unittest.mock import patch
+    from PySide6.QtCore import QEvent, QPointF, QRect, Qt
+    from PySide6.QtGui import QMouseEvent
+    from common.platform_utils import IS_WIN
+    import student.student_app as sa
+    import teacher.remote_viewer as rv
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) Student exec_input_event: left-click auto-heals stuck LBUTTON + RBUTTON + LWIN + ALT before clicking!
+    if IS_WIN:
+        batches = []
+        down_vks = {0x01, 0x02, 0x5B, 0xA4}  # LBTN + RBTN + LWIN + LALT all stuck down!
+        with patch.object(sa, "_send_win_inputs", side_effect=lambda items: batches.append(list(items)) or len(items)), \
+             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks):
+            sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.99, "mods": {"ctrl": False, "shift": False, "alt": False, "win": False}})
+            assert sent == len(batches[0])
+            flags_kb = [(it.ii.ki.wVk, it.ii.ki.dwFlags) for it in batches[0] if it.type == sa._INPUT_KEYBOARD]
+            flags_ms = [it.ii.mi.dwFlags for it in batches[0] if it.type == sa._INPUT_MOUSE]
+            # Must release stuck LALT (0xA4) & LWIN (0x5B) via KEYUP (0x0002)!
+            assert any(vk == 0xA4 and (fl & 0x0002) for vk, fl in flags_kb), f"Stuck Alt not released: {flags_kb}"
+            assert any(vk == 0x5B and (fl & 0x0002) for vk, fl in flags_kb), f"Stuck LWin not released: {flags_kb}"
+            # Must release stuck LEFTUP (0x0004) & RIGHTUP (0x0010), then pure MOVE (0x8001), then pure LEFTDOWN (0x0002)!
+            assert flags_ms == [0x0004, 0x0010, 0x8001, 0x0002], f"Unexpected mouse recovery sequence: {flags_ms}"
+
+            # reset_all_input clears ALL stuck mouse buttons & modifiers in one atomic SendInput
+            batches.clear()
+            down_vks = {0x01, 0x04, 0xA2, 0x5B}
+            sa.exec_input_event({"type": "reset_all_input"})
+            assert len(batches) == 1
+            ms_r = [it.ii.mi.dwFlags for it in batches[0] if it.type == sa._INPUT_MOUSE]
+            kb_r = [it.ii.ki.wVk for it in batches[0] if it.type == sa._INPUT_KEYBOARD and (it.ii.ki.dwFlags & 0x0002)]
+            assert set(ms_r) == {0x0004, 0x0040} and set(kb_r) == {0xA2, 0x5B}
+
+    # 2) Teacher RemoteControlDialog: taskbar bottom-edge click tolerance + _reset_remote_input button
+    dlg = rv.RemoteControlDialog("任务栏点击测试", "127.0.0.1", port=19995, initial_mode="shared")
+    dlg.audio_enabled = False
+    try:
+        dlg.video_box.draw_rect = QRect(100, 50, 800, 450)
+        evts = []
+        dlg._send_input = lambda payload, force=False: evts.append(dict(payload))
+
+        # Click 3px below bottom of draw_rect (ry = 453/450 = 1.0067, within 1.5% taskbar tolerance) -> clamped to y=1.0!
+        m_tb = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(500, 503), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+        dlg.eventFilter(dlg.video_box, m_tb)
+        assert any(e.get("type") == "down" and e.get("y") == 1.0 and e.get("mods", {}).get("win") is False for e in evts), f"Taskbar click dropped: {evts}"
+
+        # _reset_remote_input clears held mods/buttons, signals socket reset & sends reset_all_input
+        evts.clear()
+        dlg._held_mods.add(0xA4)
+        dlg._pressed_mouse_btns.add("left")
+        dlg._reset_remote_input()
+        assert not dlg._held_mods and not dlg._pressed_mouse_btns
+        assert dlg._reset_conn_ev.is_set()
+        assert any(e.get("type") == "reset_all_input" for e in evts)
+    finally:
+        dlg.close()
+
+    print("[PASS 37] Taskbar click stuck-button/Win/Alt self-heal, bottom-edge tolerance & reset_all_input verified")
 
 
 def main():
@@ -2971,7 +3036,8 @@ def main():
     test_34_desktop_boot_silent_start_and_prelogon_screen()
     test_35_remote_keyboard_sendinput_and_student_audio()
     test_36_anti_mirror_cast_and_remote_control_stability()
-    print("\n=== ALL 36 REGRESSION TESTS PASSED (v7.28 FULLY VERIFIED) ===")
+    test_37_remote_click_self_heal_and_reset_input()
+    print("\n=== ALL 37 REGRESSION TESTS PASSED (v7.29 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

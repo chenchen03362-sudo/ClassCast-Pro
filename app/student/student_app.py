@@ -1087,13 +1087,14 @@ def _win_is_vk_down(vk: int) -> bool:
 
 
 def _append_win_mod_sync(mods: dict, batch: list) -> None:
-    """Append atomic modifier keydown/keyup SendInput items so Ctrl/Shift/Alt match Teacher's exact state."""
+    """Append atomic modifier keydown/keyup SendInput items so Ctrl/Shift/Alt/Win match Teacher's exact state."""
     if not isinstance(mods, dict):
         return
     for mod_key, left_vk, right_vk, gen_vk in (
         ("ctrl", 0xA2, 0xA3, 0x11),
         ("shift", 0xA0, 0xA1, 0x10),
         ("alt", 0xA4, 0xA5, 0x12),
+        ("win", 0x5B, 0x5C, 0x5B),
     ):
         if mod_key not in mods:
             continue
@@ -1106,14 +1107,16 @@ def _append_win_mod_sync(mods: dict, batch: list) -> None:
         elif (not want) and g_down:
             if l_down:
                 batch.append(_build_win_kb_input(left_vk, keyup=True))
-            if r_down:
+            if r_down and right_vk != left_vk:
                 batch.append(_build_win_kb_input(right_vk, keyup=True))
             if (not l_down) and (not r_down):
                 batch.append(_build_win_kb_input(left_vk, keyup=True))
 
 
-def exec_input_event(evt: dict) -> None:
-    """Execute a normalized mouse/keyboard input event on the local desktop (Win32 64-bit SendInput / macOS Quartz)."""
+def exec_input_event(evt: dict) -> int:
+    """Execute a normalized mouse/keyboard input event on the local desktop (Win32 64-bit SendInput / macOS Quartz).
+    Returns number of injected Win32 input events (0 indicates UIPI/OS rejection; -1 for non-input/control events).
+    """
     t = evt.get("type")
     if t in ("control_mode", "control_keepalive"):
         mode = str(evt.get("mode") or "shared").strip().lower()
@@ -1123,32 +1126,61 @@ def exec_input_event(evt: dict) -> None:
                 cb(mode)
             except Exception:
                 pass
-        return
+        return -1
     if IS_MAC:
         exec_input_event_mac(evt)
-        return
+        return -1
     if not IS_WIN or user32 is None:
-        return
+        return -1
     with _INPUT_LOCK:
         if t in ("move", "down", "up"):
             rx = max(0.0, min(1.0, float(evt.get("x", 0.0))))
             ry = max(0.0, min(1.0, float(evt.get("y", 0.0))))
-            # Primary-monitor normalized SendInput absolute coordinates [0..65535] match mss.monitors[1] 1:1
-            # and deliver genuine hardware-like mouse move/drag/hover events with LLMHF_INJECTED passthrough!
+            sw = max(1, int(user32.GetSystemMetrics(0)))
+            sh = max(1, int(user32.GetSystemMetrics(1)))
+            px = max(0, min(sw - 1, int(round(rx * (sw - 1)))))
+            py = max(0, min(sh - 1, int(round(ry * (sh - 1)))))
             ax = int(round(rx * 65535.0))
             ay = int(round(ry * 65535.0))
             btn = evt.get("btn", "left")
             batch: list = []
             if t == "move":
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
+                sent = _send_win_inputs(batch)
+                if sent == 0:
+                    user32.SetCursorPos(px, py)
+                return sent
             elif t == "down":
-                _append_win_mod_sync(evt.get("mods"), batch)
+                # Sync modifiers (and ALWAYS release stuck Win key if not explicitly held!)
+                mods_in = evt.get("mods")
+                if isinstance(mods_in, dict):
+                    m_sync = dict(mods_in)
+                    m_sync.setdefault("win", False)
+                else:
+                    m_sync = {"win": False}
+                _append_win_mod_sync(m_sync, batch)
+                # Self-heal stuck mouse buttons before pressing down (prevents Windows ignoring LEFTDOWN on taskbar/apps!)
+                if btn == "left":
+                    if _win_is_vk_down(0x01):
+                        batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0))))
+                    if _win_is_vk_down(0x02):
+                        batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
+                    if _win_is_vk_down(0x04):
+                        batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
+                elif btn == "right" and _win_is_vk_down(0x02):
+                    batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
+                elif btn == "middle" and _win_is_vk_down(0x04):
+                    batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
+                # Use TWO separate INPUT items ([MOVE|ABSOLUTE, BUTTON_DOWN]) for 100% Taskbar/Shell/Qt6 compatibility!
                 flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
-                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001 | flag, 0, 0))))
-            elif t == "up":
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0))))
+                return _send_win_inputs(batch)
+            else:  # up
                 flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
-                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001 | flag, 0, 0))))
-            _send_win_inputs(batch)
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
+                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0))))
+                return _send_win_inputs(batch)
         elif t == "wheel":
             delta = int(evt.get("delta", 0))
             hdelta = int(evt.get("hdelta", 0))
@@ -1168,8 +1200,7 @@ def exec_input_event(evt: dict) -> None:
                         ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, hdelta & 0xFFFFFFFF, 0x1000, 0, 0)),
                     )
                 )
-            if batch:
-                _send_win_inputs(batch)
+            return _send_win_inputs(batch) if batch else -1
         elif t in ("key_down", "key_up", "key"):
             vk = int(evt.get("vk", 0))
             scan = int(evt.get("scan", 0)) & 0xFF
@@ -1188,15 +1219,29 @@ def exec_input_event(evt: dict) -> None:
                 else:
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=False))
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=True))
-                _send_win_inputs(batch)
+                return _send_win_inputs(batch)
+            return -1
         elif t == "release_all_mods":
             # Only send KEYUP for modifiers currently pressed (avoids stray Alt KEYUP focusing window menu bars!)
             rel: list = []
             for mv in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
                 if _win_is_vk_down(mv):
                     rel.append(_build_win_kb_input(mv, keyup=True))
-            if rel:
-                _send_win_inputs(rel)
+            return _send_win_inputs(rel) if rel else -1
+        elif t == "reset_all_input":
+            # Full emergency release of ALL pressed mouse buttons + ALL modifier keys in one atomic SendInput!
+            rel = []
+            if _win_is_vk_down(0x01):
+                rel.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0))))
+            if _win_is_vk_down(0x02):
+                rel.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
+            if _win_is_vk_down(0x04):
+                rel.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
+            for mv in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
+                if _win_is_vk_down(mv):
+                    rel.append(_build_win_kb_input(mv, keyup=True))
+            return _send_win_inputs(rel) if rel else -1
+        return -1
 
 
 class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
@@ -1626,6 +1671,13 @@ class RemoteControlServer:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self):
+                try:
+                    self.connection.settimeout(30.0)
+                except Exception:
+                    pass
+                super().setup()
+
             def log_message(self, format, *args):
                 pass
 
@@ -1636,6 +1688,8 @@ class RemoteControlServer:
             def do_GET(self):
                 if not self._is_allowed():
                     self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     return
                 if self.path == "/version":
@@ -1870,14 +1924,17 @@ class RemoteControlServer:
             def do_POST(self):
                 if not self._is_allowed():
                     self.send_response(403)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     return
                 if self.path == "/input":
                     length = int(self.headers.get("Content-Length", "0"))
                     try:
                         evt = json.loads(self.rfile.read(length).decode("utf-8"))
-                        self._exec_input(evt)
+                        sent = self._exec_input(evt)
                         self.send_response(200)
+                        self.send_header("X-SendInput", str(sent))
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                     except Exception:
@@ -1889,8 +1946,8 @@ class RemoteControlServer:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-            def _exec_input(self, evt: dict):
-                exec_input_event(evt)
+            def _exec_input(self, evt: dict) -> int:
+                return exec_input_event(evt)
 
         try:
             self._server = _ReuseThreadingHTTPServer(("0.0.0.0", self.port), Handler)
