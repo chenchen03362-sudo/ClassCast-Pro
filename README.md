@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.26-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
+[![Version](https://img.shields.io/badge/Version-v7.27-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
@@ -37,9 +37,9 @@
 - **强制全屏防切屏 & 自由小窗**：支持低级键盘钩子拦截 `Win` / `Alt+Tab` / `Alt+F4`（保留 `Ctrl+Alt+Shift+U` 教师紧急解锁），投屏中可随时一键切换全屏/小窗。
 
 ### 2. 零延迟远程控制 & 全班学生演示
-- 原生 Qt 零缓冲画布 + 直连 MJPEG 帧流与 `<1ms` 键鼠透传，完整支持组合键。
+- 原生 Qt 零缓冲画布 + 直连 MJPEG 帧流与 `<1ms` 64 位 `SendInput` 键鼠透传，支持修饰键原子状态同步、低级钩子自愈与 Qt 双路兜底，完整兼容 **剪映专业版 (JianyingPro)** 等 Qt6/视频剪辑软件单键及组合快捷键（`Ctrl+B`/`Ctrl+Z`/`B`/`V`/`Space`/`Delete`/`Esc`）。
 - **Wi-Fi 防火墙/AP 隔离自动穿透**：直连学生 `:12346` 超时时自动切换单连接流式反向穿透（视频、键鼠、音频全出站穿透）。
-- **学生声音实时监听**：学生端共享多路 48kHz 重采样 `StudentPcmHub`（支持插拔耳机自动切换当前活动声卡）+ 教师端原生 WASAPI 回调播放。
+- **学生声音实时监听**：学生端多路并发 WASAPI 音频回采混音 `StudentPcmHub`（同时覆盖耳机/HDMI/默认扬声器，插拔自动重采）+ 教师端原生 `winmm WAVE_MAPPER` 零冲突播放（自动跟随蓝牙音箱/耳机热切换与 44.1kHz/48kHz 硬件重采样）。
 - **投屏学生画面给全班看**：教师机 GPU 硬编转播被控学生画面与声音至全班（同时覆盖有线与 Wi-Fi 学生，被演示学生机 0% 视频编码负担）。
 
 ### 3. 独立硬件录屏（暂停/继续 + 随时启停 + 700MB 自动分段 + 时长补全）

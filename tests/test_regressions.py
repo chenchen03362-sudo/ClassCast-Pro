@@ -2615,6 +2615,171 @@ def test_34_desktop_boot_silent_start_and_prelogon_screen():
     print("[PASS 34] Desktop OS-boot SYSTEM pre-logon silent startup, live frame capture, DHCP multicast rebind & laptop exemption verified")
 
 
+def test_35_remote_keyboard_sendinput_and_student_audio():
+    """Verify v7.27 JianyingPro/Qt6 remote keyboard SendInput + Qt fallback & WinWaveOut/multi-loopback student audio."""
+    import ctypes
+    import http.server
+    import math
+    import threading
+    from unittest.mock import patch
+    import numpy as np
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+    from common.platform_utils import IS_WIN, WinWaveOutPlayer
+    import student.student_app as sa
+    import teacher.remote_viewer as rv
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) Teacher RemoteControlDialog: cached HWND, IME disabled, Qt fallback (Ctrl+B, Esc safe, mod repeat dedup)
+    dlg = rv.RemoteControlDialog("剪映学生机", "127.0.0.1", port=19997, initial_mode="shared")
+    dlg.audio_enabled = False
+    try:
+        assert dlg.testAttribute(Qt.WA_InputMethodEnabled) is False
+        assert dlg.video_box.testAttribute(Qt.WA_InputMethodEnabled) is False
+        if IS_WIN:
+            assert dlg._my_hwnd > 0, "Cached HWND must be populated without calling winId() inside WH_KEYBOARD_LL!"
+
+        sent: list[dict] = []
+        dlg._send_input = lambda payload, force=False: sent.append(dict(payload))
+
+        # ShortcutOverride must be accepted so QDialog never swallows Ctrl+B / Esc / Space / Tab locally
+        ov_ev = QKeyEvent(QEvent.Type.ShortcutOverride, Qt.Key_B, Qt.ControlModifier)
+        assert dlg.eventFilter(dlg.video_box, ov_ev) is True and ov_ev.isAccepted()
+
+        # Windows Qt fallback forwards Ctrl+B with exact VK=0x42, scan=0x30, mods.ctrl=True
+        with patch.object(rv, "_EXT_VKS", rv._EXT_VKS):
+            ev_ctrl_b = QKeyEvent(QEvent.Type.KeyPress, Qt.Key_B, Qt.ControlModifier)
+            assert dlg.eventFilter(dlg.video_box, ev_ctrl_b) is True
+        assert any(
+            e.get("type") == "key_down" and e.get("vk") == 0x42 and e.get("mods", {}).get("ctrl") is True
+            for e in sent
+        ), f"Expected Ctrl+B key_down with mods.ctrl=True, got: {sent}"
+
+        # Modifier auto-repeat must NOT flood queue
+        sent.clear()
+        ev_mod1 = QKeyEvent(QEvent.Type.KeyPress, Qt.Key_Control, Qt.ControlModifier, "", False)
+        ev_mod2 = QKeyEvent(QEvent.Type.KeyPress, Qt.Key_Control, Qt.ControlModifier, "", True)
+        dlg.eventFilter(dlg.video_box, ev_mod1)
+        dlg.eventFilter(dlg.video_box, ev_mod2)
+        assert len([e for e in sent if e.get("type") == "key_down"]) == 1, f"Duplicate mod auto-repeat leaked: {sent}"
+
+        # Pressing Esc in keyPressEvent while controlling MUST forward VK=0x1B and NOT close/reject dialog!
+        sent.clear()
+        rejected = []
+        dlg.reject = lambda: rejected.append(True)
+        ev_esc = QKeyEvent(QEvent.Type.KeyPress, Qt.Key_Escape, Qt.NoModifier)
+        dlg.keyPressEvent(ev_esc)
+        assert not rejected, "Esc must NOT close RemoteControlDialog while controlling JianyingPro!"
+        assert any(e.get("type") == "key_down" and e.get("vk") == 0x1B for e in sent), f"Expected Esc forwarded: {sent}"
+    finally:
+        dlg.close()
+
+    # 2) Student 64-bit SendInput struct size, atomic modifier sync, extended flags & safe release_all_mods
+    if IS_WIN:
+        expected_sz = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        assert ctypes.sizeof(sa._INPUT) == expected_sz, f"Unexpected INPUT struct size: {ctypes.sizeof(sa._INPUT)}"
+
+        batches: list[list] = []
+        down_vks: set[int] = set()
+        with patch.object(sa, "_send_win_inputs", side_effect=lambda items: batches.append(list(items)) or len(items)), \
+             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks):
+            # Case A: Ctrl+B arrives when Ctrl wasn't pressed yet -> must atomically press LCTRL(0xA2) + B(0x42)!
+            sa.exec_input_event({"type": "key_down", "vk": 0x42, "scan": 0x30, "ext": False, "mods": {"ctrl": True, "shift": False, "alt": False}})
+            assert len(batches) == 1 and len(batches[0]) == 2, f"Expected atomic [LCtrl, B] batch, got: {len(batches[0])}"
+            assert batches[0][0].ii.ki.wVk == 0xA2 and batches[0][0].ii.ki.wScan == 0x1D and (batches[0][0].ii.ki.dwFlags & 0x0002) == 0
+            assert batches[0][1].ii.ki.wVk == 0x42 and batches[0][1].ii.ki.wScan == 0x30 and (batches[0][1].ii.ki.dwFlags & 0x0002) == 0
+
+            # Case B: Single-key Space arrives while LCtrl is stuck down -> must atomically release LCtrl BEFORE Space!
+            batches.clear()
+            down_vks.add(0xA2)
+            sa.exec_input_event({"type": "key_down", "vk": 0x20, "scan": 0, "ext": False, "mods": {"ctrl": False, "shift": False, "alt": False}})
+            assert len(batches) == 1 and len(batches[0]) == 2
+            assert batches[0][0].ii.ki.wVk == 0xA2 and bool(batches[0][0].ii.ki.dwFlags & 0x0002), "Stuck LCtrl must be released!"
+            assert batches[0][1].ii.ki.wVk == 0x20 and batches[0][1].ii.ki.wScan == 0x39
+
+            # Case C: Delete key sets KEYEVENTF_EXTENDEDKEY (0x0001) & scan 0x53
+            batches.clear()
+            down_vks.clear()
+            sa.exec_input_event({"type": "key_down", "vk": 0x2E, "scan": 0, "ext": False})
+            assert batches[0][0].ii.ki.wVk == 0x2E and batches[0][0].ii.ki.wScan == 0x53 and bool(batches[0][0].ii.ki.dwFlags & 0x0001)
+
+            # Case D: release_all_mods sends ZERO keyups when no modifiers are pressed (no stray Alt menu activation!)
+            batches.clear()
+            sa.exec_input_event({"type": "release_all_mods"})
+            assert len(batches) == 0, "release_all_mods must not fire spurious keyups when nothing is pressed!"
+
+    # 3) Audio: DirectPcmAudioPlayer resampling + StudentPcmHub float32/multi-loopback mix + live WinWaveOutPlayer
+    t_arr = np.arange(4800, dtype=np.float32) / 48000.0
+    sine_48 = (np.sin(2.0 * math.pi * 440.0 * t_arr) * 12000.0).astype(np.int16)
+    stereo_48 = np.stack([sine_48, sine_48], axis=1).tobytes()
+    resamp_44 = rv.DirectPcmAudioPlayer.resample_pcm(stereo_48, 48000, 44100, 2)
+    assert len(resamp_44) == 4410 * 4, f"Expected 4410 stereo frames, got {len(resamp_44) // 4}"
+    assert int(np.max(np.abs(np.frombuffer(resamp_44, dtype=np.int16)))) > 10000
+
+    # StudentPcmHub: float32 44.1kHz -> 48kHz int16 + multi-loopback mixing (silent speaker + active headphone!)
+    f32_44 = (np.sin(2.0 * math.pi * 500.0 * (np.arange(441, dtype=np.float32) / 44100.0)) * 0.5).astype(np.float32)
+    f32_st = np.stack([f32_44, f32_44], axis=1).tobytes()
+    conv = sa.StudentPcmHub._to_stereo_48k(f32_st, 2, 44100, 48000, is_float32=True)
+    assert conv.shape == (480, 2) and conv.dtype == np.int16 and int(np.max(np.abs(conv))) > 14000
+
+    silent_dev = np.zeros((480, 2), dtype=np.int16)
+    mixed = sa.StudentPcmHub._mix_chunks([silent_dev, conv], 480)
+    assert len(mixed) == 480 * 4 and np.array_equal(np.frombuffer(mixed, dtype=np.int16).reshape(480, 2), conv)
+
+    # Clipping safety when two loud endpoints play simultaneously
+    loud = np.full((480, 2), 25000, dtype=np.int16)
+    clipped = np.frombuffer(sa.StudentPcmHub._mix_chunks([loud, loud], 480), dtype=np.int16)
+    assert int(clipped[0]) == 32767
+
+    # Live WinWaveOutPlayer + DirectPcmAudioPlayer silent HTTP round-trip on host Windows (SRS-XB22 Bluetooth safe!)
+    if IS_WIN:
+        wp = WinWaveOutPlayer(48000, 2, slot_ms=20, num_slots=8)
+        assert wp.open() is True, "WinWaveOutPlayer(WAVE_MAPPER) must open cleanly on host Windows!"
+        for _ in range(4):
+            assert wp.write(b"\x00" * 3840) is True
+        wp.close()
+
+        # Ephemeral local HTTP PCM server -> DirectPcmAudioPlayer connects, uses winmm_wave_mapper, stops cleanly
+        stop_srv = threading.Event()
+
+        class _SilentPcmHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/L16; rate=48000; channels=2")
+                self.send_header("X-Audio-Rate", "48000")
+                self.send_header("X-Audio-Channels", "2")
+                self.end_headers()
+                try:
+                    for _ in range(15):
+                        if stop_srv.is_set():
+                            break
+                        self.wfile.write(b"\x00" * 3840)
+                        self.wfile.flush()
+                        time.sleep(0.015)
+                except Exception:
+                    pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SilentPcmHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        pl = rv.DirectPcmAudioPlayer(f"http://127.0.0.1:{port}/audio.pcm")
+        pl.start()
+        deadline = time.perf_counter() + 2.0
+        while not pl.active_backend and time.perf_counter() < deadline:
+            time.sleep(0.02)
+        assert pl.active_backend == "winmm_wave_mapper", f"Expected winmm_wave_mapper, got {pl.active_backend!r} err={pl.last_error!r}"
+        stop_srv.set()
+        pl.stop()
+        srv.shutdown()
+        srv.server_close()
+
+    print("[PASS 35] JianyingPro/Qt6 64-bit SendInput + Qt fallback & WinWaveOut/multi-loopback student audio verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -2651,7 +2816,8 @@ def main():
     test_32_student_local_power_schedule_and_laptop_wifi_exemption()
     test_33_region_capture_cast_and_record()
     test_34_desktop_boot_silent_start_and_prelogon_screen()
-    print("\n=== ALL 34 REGRESSION TESTS PASSED (v7.26 FULLY VERIFIED) ===")
+    test_35_remote_keyboard_sendinput_and_student_audio()
+    print("\n=== ALL 35 REGRESSION TESTS PASSED (v7.27 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

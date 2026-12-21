@@ -72,6 +72,7 @@ from common.platform_utils import (
     IS_MAC,
     IS_WIN,
     SUBPROCESS_FLAGS,
+    WinWaveOutPlayer,
     acquire_single_instance,
     detect_is_laptop_os,
     detect_is_wifi_os,
@@ -153,6 +154,45 @@ if IS_WIN:
             ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
         ]
 
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [
+            ("dx", wt.LONG),
+            ("dy", wt.LONG),
+            ("mouseData", wt.DWORD),
+            ("dwFlags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [
+            ("wVk", wt.WORD),
+            ("wScan", wt.WORD),
+            ("dwFlags", wt.DWORD),
+            ("time", wt.DWORD),
+            ("dwExtraInfo", ctypes.c_size_t),
+        ]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [
+            ("uMsg", wt.DWORD),
+            ("wParamL", wt.WORD),
+            ("wParamH", wt.WORD),
+        ]
+
+    class _INPUT_UNION(ctypes.Union):
+        _fields_ = [
+            ("mi", _MOUSEINPUT),
+            ("ki", _KEYBDINPUT),
+            ("hi", _HARDWAREINPUT),
+        ]
+
+    class _INPUT(ctypes.Structure):
+        _fields_ = [
+            ("type", wt.DWORD),
+            ("ii", _INPUT_UNION),
+        ]
+
     _HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, ctypes.c_int, wt.WPARAM, wt.LPARAM)
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
 
@@ -164,6 +204,20 @@ if IS_WIN:
     user32.UnhookWindowsHookEx.restype = wt.BOOL
     user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
     user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.GetKeyState.argtypes = [ctypes.c_int]
+    user32.GetKeyState.restype = ctypes.c_short
+    user32.SendInput.argtypes = [wt.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    user32.SendInput.restype = wt.UINT
+    user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+    user32.MapVirtualKeyW.restype = wt.UINT
+    user32.MapVirtualKeyExW.argtypes = [wt.UINT, wt.UINT, wt.HKL]
+    user32.MapVirtualKeyExW.restype = wt.UINT
+    user32.GetKeyboardLayout.argtypes = [wt.DWORD]
+    user32.GetKeyboardLayout.restype = wt.HKL
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wt.BOOL
+    user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    user32.GetSystemMetrics.restype = ctypes.c_int
     user32.GetForegroundWindow.restype = wt.HWND
     user32.SetForegroundWindow.argtypes = [wt.HWND]
     user32.SetForegroundWindow.restype = wt.BOOL
@@ -937,6 +991,21 @@ def capture_jpeg(max_width: int = 0, quality: int = 60, sct=None) -> bytes:
 
 
 _REMOTE_CTRL_MODE_CB = None
+_INPUT_LOCK = threading.Lock()
+_INPUT_MOUSE = 0
+_INPUT_KEYBOARD = 1
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_MODIFIER_VKS = frozenset({0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C})
+_EXTENDED_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5, 0x6F, 0x90})
+_FALLBACK_SCAN_CODES = {
+    0x10: 0x2A, 0xA0: 0x2A, 0xA1: 0x36,
+    0x11: 0x1D, 0xA2: 0x1D, 0xA3: 0x1D,
+    0x12: 0x38, 0xA4: 0x38, 0xA5: 0x38,
+    0x1B: 0x01, 0x08: 0x0E, 0x09: 0x0F, 0x0D: 0x1C, 0x20: 0x39,
+    0x2E: 0x53, 0x2D: 0x52, 0x24: 0x47, 0x23: 0x4F, 0x21: 0x49, 0x22: 0x51,
+    0x25: 0x4B, 0x26: 0x48, 0x27: 0x4D, 0x28: 0x50,
+}
 
 
 def set_remote_control_mode_callback(cb) -> None:
@@ -944,8 +1013,81 @@ def set_remote_control_mode_callback(cb) -> None:
     _REMOTE_CTRL_MODE_CB = cb
 
 
+def _normalize_win_vk(vk: int) -> int:
+    if vk == 0x11:
+        return 0xA2  # VK_CONTROL -> VK_LCONTROL (updates both VK_LCONTROL & VK_CONTROL cleanly)
+    if vk == 0x10:
+        return 0xA0  # VK_SHIFT -> VK_LSHIFT
+    if vk == 0x12:
+        return 0xA4  # VK_MENU -> VK_LMENU
+    return vk
+
+
+def _resolve_win_scan_ext(vk: int, scan: int = 0, ext_hint: bool = False) -> tuple[int, bool]:
+    sc = int(scan) & 0xFF
+    is_ext = bool(ext_hint) or (vk in _EXTENDED_VKS)
+    if IS_WIN and user32 is not None:
+        hkl = None
+        try:
+            fg = user32.GetForegroundWindow()
+            tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+            hkl = user32.GetKeyboardLayout(tid)
+        except Exception:
+            hkl = None
+        try:
+            vsc_ex = int(user32.MapVirtualKeyExW(vk, 4, hkl)) if hkl else int(user32.MapVirtualKeyW(vk, 4))
+            if (vsc_ex & 0xFF00) == 0xE000:
+                is_ext = True
+            if sc == 0 and (vsc_ex & 0xFF):
+                sc = vsc_ex & 0xFF
+        except Exception:
+            pass
+        if sc == 0:
+            try:
+                sc = (int(user32.MapVirtualKeyExW(vk, 0, hkl)) if hkl else int(user32.MapVirtualKeyW(vk, 0))) & 0xFF
+            except Exception:
+                sc = 0
+    if sc == 0:
+        sc = _FALLBACK_SCAN_CODES.get(vk, 0)
+    return sc, is_ext
+
+
+def _build_win_kb_input(vk: int, scan: int = 0, ext: bool = False, keyup: bool = False):
+    nvk = _normalize_win_vk(vk)
+    sc, is_ext = _resolve_win_scan_ext(nvk, scan, ext)
+    flags = (_KEYEVENTF_EXTENDEDKEY if is_ext else 0) | (_KEYEVENTF_KEYUP if keyup else 0)
+    return _INPUT(
+        type=_INPUT_KEYBOARD,
+        ii=_INPUT_UNION(
+            ki=_KEYBDINPUT(
+                wVk=nvk & 0xFFFF,
+                wScan=sc & 0xFFFF,
+                dwFlags=flags,
+                time=0,
+                dwExtraInfo=0,
+            )
+        ),
+    )
+
+
+def _send_win_inputs(items: list) -> int:
+    if not items or not IS_WIN or user32 is None:
+        return 0
+    arr = (_INPUT * len(items))(*items)
+    return int(user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT)))
+
+
+def _win_is_vk_down(vk: int) -> bool:
+    if not IS_WIN or user32 is None:
+        return False
+    try:
+        return bool(user32.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return False
+
+
 def exec_input_event(evt: dict) -> None:
-    """Execute a normalized mouse/keyboard input event on the local desktop (Windows Win32 / macOS Quartz)."""
+    """Execute a normalized mouse/keyboard input event on the local desktop (Win32 64-bit SendInput / macOS Quartz)."""
     t = evt.get("type")
     if t in ("control_mode", "control_keepalive"):
         mode = str(evt.get("mode") or "shared").strip().lower()
@@ -961,40 +1103,75 @@ def exec_input_event(evt: dict) -> None:
         return
     if not IS_WIN or user32 is None:
         return
-    sw = max(1, int(user32.GetSystemMetrics(0)))
-    sh = max(1, int(user32.GetSystemMetrics(1)))
-    if t in ("move", "down", "up"):
-        x = max(0, min(sw - 1, int(round(float(evt.get("x", 0)) * (sw - 1)))))
-        y = max(0, min(sh - 1, int(round(float(evt.get("y", 0)) * (sh - 1)))))
-        user32.SetCursorPos(x, y)
-        btn = evt.get("btn", "left")
-        if t == "down":
-            flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
-            user32.mouse_event(flag, 0, 0, 0, 0)
-        elif t == "up":
-            flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
-            user32.mouse_event(flag, 0, 0, 0, 0)
-    elif t == "wheel":
-        delta = int(evt.get("delta", 0))
-        user32.mouse_event(0x0800, 0, 0, delta, 0)
-    elif t in ("key_down", "key_up", "key"):
-        vk = int(evt.get("vk", 0))
-        scan = int(evt.get("scan", 0)) & 0xFF
-        if 0 < vk < 255:
-            ext_vks = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5}
-            ext_flag = 0x0001 if (evt.get("ext") or vk in ext_vks) else 0
-            if scan == 0:
-                scan = user32.MapVirtualKeyW(vk, 0) & 0xFF
-            if t == "key_down":
-                user32.keybd_event(vk, scan, ext_flag, 0)
-            elif t == "key_up":
-                user32.keybd_event(vk, scan, ext_flag | 0x0002, 0)
-            else:
-                user32.keybd_event(vk, scan, ext_flag, 0)
-                user32.keybd_event(vk, scan, ext_flag | 0x0002, 0)
-    elif t == "release_all_mods":
-        for mv in (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
-            user32.keybd_event(mv, 0, 0x0002, 0)
+    with _INPUT_LOCK:
+        sw = max(1, int(user32.GetSystemMetrics(0)))
+        sh = max(1, int(user32.GetSystemMetrics(1)))
+        if t in ("move", "down", "up"):
+            x = max(0, min(sw - 1, int(round(float(evt.get("x", 0)) * (sw - 1)))))
+            y = max(0, min(sh - 1, int(round(float(evt.get("y", 0)) * (sh - 1)))))
+            user32.SetCursorPos(x, y)
+            btn = evt.get("btn", "left")
+            if t == "down":
+                flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
+                _send_win_inputs([_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0)))])
+            elif t == "up":
+                flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
+                _send_win_inputs([_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0)))])
+        elif t == "wheel":
+            delta = int(evt.get("delta", 0))
+            _send_win_inputs([
+                _INPUT(
+                    type=_INPUT_MOUSE,
+                    ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, 0x0800, 0, 0)),
+                )
+            ])
+        elif t in ("key_down", "key_up", "key"):
+            vk = int(evt.get("vk", 0))
+            scan = int(evt.get("scan", 0)) & 0xFF
+            ext = bool(evt.get("ext", False))
+            if 0 < vk < 255:
+                batch: list = []
+                # Atomic modifier synchronization before any non-modifier key_down so Qt6/JianyingPro shortcuts
+                # (Ctrl+B, Ctrl+Z, Ctrl+Shift+Z, B, V, Space, Delete) never fail due to missed or stuck modifiers!
+                mods = evt.get("mods")
+                if t in ("key_down", "key") and isinstance(mods, dict) and vk not in _MODIFIER_VKS:
+                    for mod_key, left_vk, right_vk, gen_vk in (
+                        ("ctrl", 0xA2, 0xA3, 0x11),
+                        ("shift", 0xA0, 0xA1, 0x10),
+                        ("alt", 0xA4, 0xA5, 0x12),
+                    ):
+                        if mod_key not in mods:
+                            continue
+                        want = bool(mods.get(mod_key))
+                        l_down = _win_is_vk_down(left_vk)
+                        r_down = _win_is_vk_down(right_vk)
+                        g_down = l_down or r_down or _win_is_vk_down(gen_vk)
+                        if want and not g_down:
+                            batch.append(_build_win_kb_input(left_vk, keyup=False))
+                        elif (not want) and g_down:
+                            if l_down:
+                                batch.append(_build_win_kb_input(left_vk, keyup=True))
+                            if r_down:
+                                batch.append(_build_win_kb_input(right_vk, keyup=True))
+                            if (not l_down) and (not r_down):
+                                batch.append(_build_win_kb_input(left_vk, keyup=True))
+
+                if t == "key_down":
+                    batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=False))
+                elif t == "key_up":
+                    batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=True))
+                else:
+                    batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=False))
+                    batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=True))
+                _send_win_inputs(batch)
+        elif t == "release_all_mods":
+            # Only send KEYUP for modifiers currently pressed (avoids stray Alt KEYUP focusing window menu bars!)
+            rel: list = []
+            for mv in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
+                if _win_is_vk_down(mv):
+                    rel.append(_build_win_kb_input(mv, keyup=True))
+            if rel:
+                _send_win_inputs(rel)
 
 
 class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
@@ -1004,9 +1181,10 @@ class _ReuseThreadingHTTPServer(ThreadingHTTPServer):
 
 class StudentPcmHub:
     """Shared multi-client 48kHz stereo s16le WASAPI loopback broadcaster on Student PC.
-    - Dynamically opens the CURRENT active default speaker on every session (headphone/device switch safe).
-    - Resamples any native speaker rate (44.1/48/96kHz, mono/stereo/5.1/7.1) cleanly to 48kHz stereo.
-    - Smooth continuous 10ms ring-buffer pacing via winmm 1ms timer (zero clicks/pops, zero CPU busy-spin).
+    - Opens ALL active wideband WASAPI loopback endpoints simultaneously (idle endpoints fire 0 callbacks = 0% CPU),
+      so audio from JianyingPro / browsers / apps outputting to headphones, HDMI monitor, OR default speaker is ALWAYS captured!
+    - Supports both paInt16 and paFloat32 fallback, resampling any native rate (44.1/48/96kHz, mono/stereo/5.1/7.1) to 48kHz stereo.
+    - Detects hot-plugged headphones/speakers via winmm.waveOutGetNumDevs() and self-heals dead streams automatically.
     """
 
     def __init__(self):
@@ -1017,15 +1195,30 @@ class StudentPcmHub:
         self._idle_timer: threading.Timer | None = None
 
     @staticmethod
-    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int = 48000):
-        arr = np.frombuffer(raw, dtype=np.int16)
-        if in_ch <= 1:
-            stereo = np.repeat(arr[:, None], 2, axis=1)
+    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int = 48000, is_float32: bool = False):
+        if is_float32:
+            arr_f = np.frombuffer(raw, dtype=np.float32)
+            if in_ch <= 1:
+                if len(arr_f) <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo_f = np.repeat(arr_f[:, None], 2, axis=1)
+            else:
+                frames = len(arr_f) // in_ch
+                if frames <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo_f = arr_f[: frames * in_ch].reshape(frames, in_ch)[:, :2]
+            stereo = np.clip(stereo_f * 32767.0, -32768.0, 32767.0).astype(np.int16)
         else:
-            frames = len(arr) // in_ch
-            if frames <= 0:
-                return np.empty((0, 2), dtype=np.int16)
-            stereo = arr[: frames * in_ch].reshape(frames, in_ch)[:, :2]
+            arr = np.frombuffer(raw, dtype=np.int16)
+            if in_ch <= 1:
+                if len(arr) <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo = np.repeat(arr[:, None], 2, axis=1)
+            else:
+                frames = len(arr) // in_ch
+                if frames <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo = arr[: frames * in_ch].reshape(frames, in_ch)[:, :2]
         if in_rate != target_rate and len(stereo) > 1:
             n_out = max(1, int(round(len(stereo) * target_rate / float(in_rate))))
             x_old = np.linspace(0.0, 1.0, len(stereo), endpoint=False)
@@ -1034,6 +1227,31 @@ class StudentPcmHub:
             right = np.interp(x_new, x_old, stereo[:, 1].astype(np.float32))
             stereo = np.stack([left, right], axis=1).clip(-32768, 32767).astype(np.int16)
         return stereo
+
+    @staticmethod
+    def _mix_chunks(chunks: list, n: int) -> bytes:
+        """Mix 0..K stereo int16 arrays into an exact (n, 2) s16le byte buffer without clipping."""
+        if not chunks:
+            return b"\x00" * (n * 4)
+        padded = []
+        for c in chunks:
+            if len(c) == 0:
+                continue
+            if len(c) < n:
+                pad = np.zeros((n - len(c), 2), dtype=np.int16)
+                padded.append(np.concatenate([c, pad], axis=0))
+            elif len(c) > n:
+                padded.append(c[:n])
+            else:
+                padded.append(c)
+        if not padded:
+            return b"\x00" * (n * 4)
+        if len(padded) == 1:
+            return padded[0].tobytes()
+        acc = np.zeros((n, 2), dtype=np.int32)
+        for c in padded:
+            acc += c.astype(np.int32)
+        return np.clip(acc, -32768, 32767).astype(np.int16).tobytes()
 
     def add_client(self, q) -> bool:
         with self._lock:
@@ -1090,99 +1308,161 @@ class StudentPcmHub:
 
     def _run(self) -> None:
         p = None
-        stream = None
+        streams: list = []
         _winmm = None
         try:
             target_rate = 48000
             tick_frames = 480  # 10ms @ 48kHz
-            max_buf_frames = target_rate // 12  # ~83ms cap
+            max_buf_frames = target_rate // 10  # ~100ms per-device cap
 
-            ring: collections.deque = collections.deque()
             ring_lock = threading.Lock()
-            ring_len = [0]
+            # List of (ring_deque, ring_len_list, stream_obj)
+            active_slots: list[tuple[collections.deque, list[int], object]] = []
             silence = b"\x00" * (tick_frames * 2 * 2)
 
             def _pull(n: int) -> bytes:
+                pulled = []
                 with ring_lock:
-                    if ring_len[0] == 0:
-                        return silence
-                    parts = []
-                    need = n
-                    while need > 0 and ring:
-                        head = ring[0]
-                        if len(head) <= need:
-                            parts.append(ring.popleft())
-                            ring_len[0] -= len(head)
-                            need -= len(head)
-                        else:
-                            parts.append(head[:need])
-                            ring[0] = head[need:]
-                            ring_len[0] -= need
-                            need = 0
-                out = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
-                if len(out) < n:
-                    pad = np.zeros((n - len(out), 2), dtype=np.int16)
-                    out = np.concatenate([out, pad], axis=0)
-                return out.tobytes()
+                    for ring, rlen, _st in active_slots:
+                        if rlen[0] <= 0:
+                            continue
+                        parts = []
+                        need = n
+                        while need > 0 and ring:
+                            head = ring[0]
+                            if len(head) <= need:
+                                parts.append(ring.popleft())
+                                rlen[0] -= len(head)
+                                need -= len(head)
+                            else:
+                                parts.append(head[:need])
+                                ring[0] = head[need:]
+                                rlen[0] -= need
+                                need = 0
+                        if parts:
+                            pulled.append(np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0])
+                if not pulled:
+                    return silence
+                return self._mix_chunks(pulled, n)
 
-            if IS_WIN:
+            def _close_win_pa():
+                nonlocal p, streams
+                with ring_lock:
+                    active_slots.clear()
+                for st in streams:
+                    try:
+                        if hasattr(st, "stop_stream"):
+                            st.stop_stream()
+                        else:
+                            st.stop()
+                        st.close()
+                    except Exception:
+                        pass
+                streams = []
+                if p is not None:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                    p = None
+
+            def _open_win_loopbacks():
+                nonlocal p, streams
                 import pyaudiowpatch as pyaudio
 
+                _close_win_pa()
                 p = pyaudio.PyAudio()
-                wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                def_lb = None
                 try:
-                    default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-                    def_name = str(default_spk.get("name", ""))
+                    def_lb = p.get_default_wasapi_loopback()
                 except Exception:
-                    def_name = ""
-
-                # Try default speaker loopback first; if that device throws WASAPI host error (-9999),
-                # automatically fall back to other available WASAPI loopbacks instead of hanging clients!
-                all_lbs = list(p.get_loopback_device_info_generator())
-                ordered_lbs = [d for d in all_lbs if def_name and def_name in str(d.get("name", ""))]
-                ordered_lbs += [d for d in all_lbs if d not in ordered_lbs]
-
-                for cand in ordered_lbs:
                     try:
-                        c_rate = int(cand["defaultSampleRate"])
-                        c_ch = int(cand["maxInputChannels"])
-
-                        def _make_cb(ch_v=c_ch, rate_v=c_rate):
-                            def _cb(in_data, frame_count, time_info, status):
-                                try:
-                                    st = self._to_stereo_48k(in_data, ch_v, rate_v, target_rate)
-                                    if len(st) > 0:
-                                        with ring_lock:
-                                            ring.append(st)
-                                            ring_len[0] += len(st)
-                                            while ring_len[0] > max_buf_frames and len(ring) > 1:
-                                                dropped = ring.popleft()
-                                                ring_len[0] -= len(dropped)
-                                except Exception:
-                                    pass
-                                return (None, pyaudio.paContinue)
-                            return _cb
-
-                        st_try = p.open(
-                            format=pyaudio.paInt16,
-                            channels=c_ch,
-                            rate=c_rate,
-                            input=True,
-                            input_device_index=int(cand["index"]),
-                            frames_per_buffer=max(128, int(c_rate * 0.01)),
-                            stream_callback=_make_cb(),
-                        )
-                        st_try.start_stream()
-                        stream = st_try
-                        break
+                        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+                        default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+                        def_name = str(default_spk.get("name", ""))
+                        for d in p.get_loopback_device_info_generator():
+                            if def_name and def_name in str(d.get("name", "")):
+                                def_lb = d
+                                break
                     except Exception:
-                        continue
+                        def_lb = None
 
+                all_lbs = list(p.get_loopback_device_info_generator())
+                # Prefer wideband (>=16kHz) stereo endpoints; skip 8kHz Bluetooth Hands-Free AG unless nothing else exists
+                wideband = [
+                    d for d in all_lbs
+                    if int(d.get("defaultSampleRate", 0)) >= 16000
+                    and "hands-free" not in str(d.get("name", "")).lower()
+                ]
+                pool = wideband if wideband else all_lbs
+
+                ordered_lbs = []
+                seen_idx: set[int] = set()
+                if def_lb is not None:
+                    di = int(def_lb.get("index", -1))
+                    if di >= 0 and (di in {int(x.get("index", -2)) for x in pool} or not pool):
+                        ordered_lbs.append(def_lb)
+                        seen_idx.add(di)
+                for d in pool:
+                    di = int(d.get("index", -1))
+                    if di >= 0 and di not in seen_idx:
+                        ordered_lbs.append(d)
+                        seen_idx.add(di)
+
+                # Open up to 6 simultaneous active WASAPI loopback endpoints (idle endpoints fire 0 callbacks)
+                for cand in ordered_lbs[:6]:
+                    c_rate = int(cand.get("defaultSampleRate") or 48000)
+                    c_ch = max(1, int(cand.get("maxInputChannels") or 2))
+                    dev_ring: collections.deque = collections.deque()
+                    dev_len = [0]
+
+                    opened_st = None
+                    for fmt, is_f32 in ((pyaudio.paInt16, False), (pyaudio.paFloat32, True)):
+                        try:
+                            def _make_cb(ch_v=c_ch, rate_v=c_rate, f32_v=is_f32, r_obj=dev_ring, l_obj=dev_len):
+                                def _cb(in_data, frame_count, time_info, status):
+                                    try:
+                                        st = self._to_stereo_48k(in_data, ch_v, rate_v, target_rate, is_float32=f32_v)
+                                        if len(st) > 0:
+                                            with ring_lock:
+                                                r_obj.append(st)
+                                                l_obj[0] += len(st)
+                                                while l_obj[0] > max_buf_frames and len(r_obj) > 1:
+                                                    dropped = r_obj.popleft()
+                                                    l_obj[0] -= len(dropped)
+                                    except Exception:
+                                        pass
+                                    return (None, pyaudio.paContinue)
+                                return _cb
+
+                            st_try = p.open(
+                                format=fmt,
+                                channels=c_ch,
+                                rate=c_rate,
+                                input=True,
+                                input_device_index=int(cand["index"]),
+                                frames_per_buffer=max(128, int(c_rate * 0.01)),
+                                stream_callback=_make_cb(),
+                            )
+                            st_try.start_stream()
+                            opened_st = st_try
+                            break
+                        except Exception:
+                            continue
+                    if opened_st is not None:
+                        streams.append(opened_st)
+                        with ring_lock:
+                            active_slots.append((dev_ring, dev_len, opened_st))
+
+            init_num_devs = -1
+            if IS_WIN:
                 try:
                     _winmm = ctypes.windll.winmm
                     _winmm.timeBeginPeriod(1)
+                    init_num_devs = int(_winmm.waveOutGetNumDevs())
                 except Exception:
                     _winmm = None
+                _open_win_loopbacks()
             else:
                 # macOS / POSIX CoreAudio input via sounddevice (prefers BlackHole/Loopback virtual device)
                 import sounddevice as sd
@@ -1210,21 +1490,23 @@ class StudentPcmHub:
 
                 in_rate = int(chosen.get("default_samplerate", 48000))
                 in_ch = min(2, max(1, int(chosen.get("max_input_channels", 2))))
+                dev_ring = collections.deque()
+                dev_len = [0]
 
                 def _sd_cb(indata, frames, time_info, status):
                     try:
                         st = self._to_stereo_48k(bytes(indata), in_ch, in_rate, target_rate)
                         if len(st) > 0:
                             with ring_lock:
-                                ring.append(st)
-                                ring_len[0] += len(st)
-                                while ring_len[0] > max_buf_frames and len(ring) > 1:
-                                    dropped = ring.popleft()
-                                    ring_len[0] -= len(dropped)
+                                dev_ring.append(st)
+                                dev_len[0] += len(st)
+                                while dev_len[0] > max_buf_frames and len(dev_ring) > 1:
+                                    dropped = dev_ring.popleft()
+                                    dev_len[0] -= len(dropped)
                     except Exception:
                         pass
 
-                stream = sd.RawInputStream(
+                st_sd = sd.RawInputStream(
                     samplerate=in_rate,
                     channels=in_ch,
                     dtype="int16",
@@ -1232,10 +1514,14 @@ class StudentPcmHub:
                     blocksize=max(128, int(in_rate * 0.01)),
                     callback=_sd_cb,
                 )
-                stream.start()
+                st_sd.start()
+                streams.append(st_sd)
+                with ring_lock:
+                    active_slots.append((dev_ring, dev_len, st_sd))
 
             tick_sec = tick_frames / float(target_rate)
             next_t = time.perf_counter()
+            tick_count = 0
             while not self._stop.is_set():
                 now = time.perf_counter()
                 if now < next_t:
@@ -1246,6 +1532,32 @@ class StudentPcmHub:
                 if now - next_t > 0.2:
                     next_t = now
                 self._broadcast(_pull(tick_frames))
+                tick_count += 1
+                # Periodically (~2.5s) detect headphone plug/unplug or dead WASAPI streams and self-heal
+                if IS_WIN and (tick_count % 250 == 0):
+                    need_reopen = False
+                    if _winmm is not None:
+                        try:
+                            cur_devs = int(_winmm.waveOutGetNumDevs())
+                            if cur_devs != init_num_devs:
+                                init_num_devs = cur_devs
+                                need_reopen = True
+                        except Exception:
+                            pass
+                    if not need_reopen:
+                        if not streams:
+                            need_reopen = True
+                        else:
+                            try:
+                                if not any(bool(s.is_active()) for s in streams):
+                                    need_reopen = True
+                            except Exception:
+                                need_reopen = True
+                    if need_reopen:
+                        try:
+                            _open_win_loopbacks()
+                        except Exception:
+                            pass
         except Exception:
             pass
         finally:
@@ -1254,13 +1566,13 @@ class StudentPcmHub:
                     _winmm.timeEndPeriod(1)
                 except Exception:
                     pass
-            if stream is not None:
+            for st in streams:
                 try:
-                    if hasattr(stream, "stop_stream"):
-                        stream.stop_stream()
+                    if hasattr(st, "stop_stream"):
+                        st.stop_stream()
                     else:
-                        stream.stop()
-                    stream.close()
+                        st.stop()
+                    st.close()
                 except Exception:
                     pass
             if p is not None:
@@ -6605,6 +6917,13 @@ class PcmAudioPlayer:
                 conn.close()
             except Exception:
                 pass
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=0.3)
+            except Exception:
+                pass
 
     def _run(self) -> None:
         parsed = urllib.parse.urlparse(self.url)
@@ -6614,12 +6933,12 @@ class PcmAudioPlayer:
         if parsed.query:
             path += f"?{parsed.query}"
 
-        p = None
+        win_player: WinWaveOutPlayer | None = None
         stream = None
         fb = self.frame_bytes
         sr = self.sample_rate
         ch = self.channels
-        chunk_frames = max(120, sr // 100)  # 10ms
+        chunk_frames = max(120, sr // 50)  # 20ms
         chunk_bytes = chunk_frames * fb
         max_bytes = (sr * fb * self.max_ms // 1000)
         trim_bytes = (sr * fb * self.trim_ms // 1000)
@@ -6639,22 +6958,11 @@ class PcmAudioPlayer:
 
         try:
             if IS_WIN:
-                import pyaudiowpatch as pyaudio
-
-                p = pyaudio.PyAudio()
-
-                def _cb(in_data, frame_count, time_info, status):
-                    return (_pop_bytes(frame_count * fb), pyaudio.paContinue)
-
-                stream = p.open(
-                    format=pyaudio.paInt16,
-                    channels=ch,
-                    rate=sr,
-                    output=True,
-                    frames_per_buffer=chunk_frames,
-                    stream_callback=_cb,
-                )
-                stream.start_stream()
+                # Use native winmm WAVE_MAPPER (zero PortAudio usage!) so stopping cast audio when Teacher
+                # starts remote control NEVER triggers global Pa_Terminate() that kills StudentPcmHub!
+                wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=8)
+                if wp.open():
+                    win_player = wp
             else:
                 import sounddevice as sd
 
@@ -6665,7 +6973,7 @@ class PcmAudioPlayer:
                     samplerate=sr,
                     channels=ch,
                     dtype="int16",
-                    blocksize=chunk_frames,
+                    blocksize=max(120, sr // 100),
                     latency="low",
                     callback=_sd_cb,
                 )
@@ -6674,6 +6982,13 @@ class PcmAudioPlayer:
             while not self._stop.is_set():
                 conn = None
                 try:
+                    if IS_WIN and (win_player is None or not win_player.is_open):
+                        wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=8)
+                        if wp.open():
+                            win_player = wp
+                        else:
+                            time.sleep(0.35)
+                            continue
                     conn = http.client.HTTPConnection(host, port, timeout=5.0)
                     self._conn = conn
                     conn.connect()
@@ -6688,16 +7003,30 @@ class PcmAudioPlayer:
                     if resp.status != 200:
                         time.sleep(0.25)
                         continue
+                    residual = b""
                     while not self._stop.is_set():
                         chunk = resp.read(chunk_bytes)
                         if not chunk:
                             break
-                        with self._lock:
-                            self._buf.extend(chunk)
-                            if len(self._buf) > max_bytes:
-                                drop = ((len(self._buf) - trim_bytes) // fb) * fb
-                                if drop > 0:
-                                    del self._buf[:drop]
+                        if win_player is not None:
+                            if residual:
+                                chunk = residual + chunk
+                                residual = b""
+                            rem = len(chunk) % fb
+                            if rem:
+                                residual = chunk[-rem:]
+                                chunk = chunk[:-rem]
+                            if chunk and not win_player.write(chunk, stop_ev=self._stop):
+                                win_player.close()
+                                win_player = None
+                                break
+                        else:
+                            with self._lock:
+                                self._buf.extend(chunk)
+                                if len(self._buf) > max_bytes:
+                                    drop = ((len(self._buf) - trim_bytes) // fb) * fb
+                                    if drop > 0:
+                                        del self._buf[:drop]
                 except Exception:
                     if not self._stop.is_set():
                         time.sleep(0.25)
@@ -6712,18 +7041,15 @@ class PcmAudioPlayer:
         except Exception:
             pass
         finally:
-            if stream is not None:
+            if win_player is not None:
                 try:
-                    if hasattr(stream, "stop_stream"):
-                        stream.stop_stream()
-                    else:
-                        stream.stop()
-                    stream.close()
+                    win_player.close()
                 except Exception:
                     pass
-            if p is not None:
+            if stream is not None:
                 try:
-                    p.terminate()
+                    stream.stop()
+                    stream.close()
                 except Exception:
                     pass
 
@@ -7988,6 +8314,13 @@ class StudentAgent:
         cmd = msg.get("cmd")
         if msg.get("teacher_ip"):
             self.remote_srv.allowed_teacher_ip = msg["teacher_ip"]
+        elif msg.get("http_url"):
+            try:
+                _hp = urllib.parse.urlparse(str(msg["http_url"]))
+                if _hp.hostname:
+                    self.remote_srv.allowed_teacher_ip = _hp.hostname
+            except Exception:
+                pass
 
         if cmd == "TEACHER_HELLO":
             new_url = str(msg.get("http_url") or "").strip()

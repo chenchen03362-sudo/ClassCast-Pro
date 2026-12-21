@@ -1,11 +1,13 @@
 """Cross-platform OS helpers enabling ClassCast Pro to run natively on Windows & macOS."""
 
+import ctypes
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -384,3 +386,245 @@ def exec_input_event_mac(evt: dict) -> None:
                 if ev is not None:
                     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         _MAC_ACTIVE_MODS.clear()
+
+
+class WinWaveOutPlayer:
+    """Zero-PortAudio Windows PCM player via winmm.waveOutOpen(WAVE_MAPPER).
+
+    Benefits on Windows 10/11:
+    - Never touches PortAudio (Pa_Initialize/Pa_Terminate), so it cannot interfere with
+      concurrent pyaudiowpatch WASAPI loopback/mic capture streams in the same process.
+    - Routes through WAVE_MAPPER (0xFFFFFFFF), which Windows Audio Engine (AudioSrv)
+      automatically follows across Bluetooth/headphone/speaker switches and hardware-resamples
+      (e.g. 48kHz stereo PCM -> 44.1kHz Bluetooth SRS-XB22) without invalid-sample-rate errors.
+    """
+
+    WAVE_MAPPER = 0xFFFFFFFF
+    WAVE_FORMAT_PCM = 1
+    WHDR_DONE = 0x00000001
+    CALLBACK_NULL = 0
+
+    def __init__(self, sample_rate: int = 48000, channels: int = 2, slot_ms: int = 20, num_slots: int = 8):
+        self.sample_rate = max(8000, int(sample_rate))
+        self.channels = 2 if int(channels) >= 2 else 1
+        self.frame_bytes = self.channels * 2
+        self.slot_ms = max(10, int(slot_ms))
+        self.num_slots = max(4, int(num_slots))
+        self._slot_bytes = max(
+            self.frame_bytes * 64,
+            ((self.sample_rate * self.slot_ms) // 1000) * self.frame_bytes,
+        )
+        self._max_pending = self._slot_bytes * max(4, self.num_slots - 2)
+        self._trim_pending = self._slot_bytes * 2
+        self._pending = bytearray()
+        self._winmm = None
+        self._hwo = None
+        self._bufs: list = []
+        self._hdrs: list = []
+        self._submitted: list[bool] = []
+        self._timer_set = False
+        self._stall_since = 0.0
+        self._hdr_size = 0
+
+    @property
+    def is_open(self) -> bool:
+        return self._hwo is not None
+
+    def open(self) -> bool:
+        if not IS_WIN:
+            return False
+        self.close()
+        try:
+            import ctypes.wintypes as wt
+
+            class _WAVEFORMATEX(ctypes.Structure):
+                _fields_ = [
+                    ("wFormatTag", wt.WORD),
+                    ("nChannels", wt.WORD),
+                    ("nSamplesPerSec", wt.DWORD),
+                    ("nAvgBytesPerSec", wt.DWORD),
+                    ("nBlockAlign", wt.WORD),
+                    ("wBitsPerSample", wt.WORD),
+                    ("cbSize", wt.WORD),
+                ]
+
+            class _WAVEHDR(ctypes.Structure):
+                _fields_ = [
+                    ("lpData", ctypes.c_char_p),
+                    ("dwBufferLength", wt.DWORD),
+                    ("dwBytesRecorded", wt.DWORD),
+                    ("dwUser", ctypes.c_size_t),
+                    ("dwFlags", wt.DWORD),
+                    ("dwLoops", wt.DWORD),
+                    ("lpNext", ctypes.c_void_p),
+                    ("reserved", ctypes.c_size_t),
+                ]
+
+            winmm = ctypes.windll.winmm
+            winmm.waveOutOpen.argtypes = [
+                ctypes.POINTER(ctypes.c_void_p),
+                wt.UINT,
+                ctypes.POINTER(_WAVEFORMATEX),
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+                wt.DWORD,
+            ]
+            winmm.waveOutOpen.restype = wt.UINT
+            winmm.waveOutPrepareHeader.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), wt.UINT]
+            winmm.waveOutPrepareHeader.restype = wt.UINT
+            winmm.waveOutUnprepareHeader.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), wt.UINT]
+            winmm.waveOutUnprepareHeader.restype = wt.UINT
+            winmm.waveOutWrite.argtypes = [ctypes.c_void_p, ctypes.POINTER(_WAVEHDR), wt.UINT]
+            winmm.waveOutWrite.restype = wt.UINT
+            winmm.waveOutReset.argtypes = [ctypes.c_void_p]
+            winmm.waveOutReset.restype = wt.UINT
+            winmm.waveOutClose.argtypes = [ctypes.c_void_p]
+            winmm.waveOutClose.restype = wt.UINT
+
+            wfx = _WAVEFORMATEX(
+                self.WAVE_FORMAT_PCM,
+                self.channels,
+                self.sample_rate,
+                self.sample_rate * self.frame_bytes,
+                self.frame_bytes,
+                16,
+                0,
+            )
+            hwo = ctypes.c_void_p()
+            rc = winmm.waveOutOpen(
+                ctypes.byref(hwo),
+                self.WAVE_MAPPER,
+                ctypes.byref(wfx),
+                0,
+                0,
+                self.CALLBACK_NULL,
+            )
+            if rc != 0 or not hwo.value:
+                return False
+
+            hdr_size = ctypes.sizeof(_WAVEHDR)
+            bufs = []
+            hdrs = []
+            for _ in range(self.num_slots):
+                b = ctypes.create_string_buffer(self._slot_bytes)
+                h = _WAVEHDR()
+                h.lpData = ctypes.cast(b, ctypes.c_char_p)
+                h.dwBufferLength = self._slot_bytes
+                if winmm.waveOutPrepareHeader(hwo, ctypes.byref(h), hdr_size) != 0:
+                    for ph in hdrs:
+                        try:
+                            winmm.waveOutUnprepareHeader(hwo, ctypes.byref(ph), hdr_size)
+                        except Exception:
+                            pass
+                    try:
+                        winmm.waveOutClose(hwo)
+                    except Exception:
+                        pass
+                    return False
+                bufs.append(b)
+                hdrs.append(h)
+
+            self._winmm = winmm
+            self._hwo = hwo
+            self._bufs = bufs
+            self._hdrs = hdrs
+            self._submitted = [False] * self.num_slots
+            self._hdr_size = hdr_size
+            self._pending.clear()
+            self._stall_since = 0.0
+            try:
+                winmm.timeBeginPeriod(1)
+                self._timer_set = True
+            except Exception:
+                self._timer_set = False
+            return True
+        except Exception:
+            self.close()
+            return False
+
+    def _find_free_slot(self) -> int:
+        for i in range(self.num_slots):
+            if (not self._submitted[i]) or bool(self._hdrs[i].dwFlags & self.WHDR_DONE):
+                return i
+        return -1
+
+    def write(self, pcm: bytes, stop_ev=None) -> bool:
+        if not self._hwo or self._winmm is None:
+            return False
+        if not pcm:
+            return True
+        self._pending.extend(pcm)
+        if len(self._pending) > self._max_pending:
+            excess = len(self._pending) - self._trim_pending
+            drop = (excess // self.frame_bytes) * self.frame_bytes
+            if drop > 0:
+                del self._pending[:drop]
+
+        while len(self._pending) >= self._slot_bytes:
+            if stop_ev is not None and stop_ev.is_set():
+                return True
+            idx = self._find_free_slot()
+            if idx < 0:
+                # Wait briefly for a queued hardware buffer to finish draining
+                for _ in range(2):
+                    if stop_ev is not None and stop_ev.is_set():
+                        return True
+                    time.sleep(0.005)
+                    idx = self._find_free_slot()
+                    if idx >= 0:
+                        break
+            if idx < 0:
+                now = time.perf_counter()
+                if self._stall_since <= 0.0:
+                    self._stall_since = now
+                elif now - self._stall_since > 0.75:
+                    # Audio output device stalled/disconnected -> signal caller to reopen WAVE_MAPPER
+                    return False
+                break
+
+            self._stall_since = 0.0
+            chunk = bytes(self._pending[: self._slot_bytes])
+            del self._pending[: self._slot_bytes]
+            ctypes.memmove(self._bufs[idx], chunk, self._slot_bytes)
+            hdr = self._hdrs[idx]
+            hdr.dwBufferLength = self._slot_bytes
+            rc = self._winmm.waveOutWrite(self._hwo, ctypes.byref(hdr), self._hdr_size)
+            if rc != 0:
+                return False
+            self._submitted[idx] = True
+        return True
+
+    def close(self) -> None:
+        winmm = self._winmm
+        hwo = self._hwo
+        self._hwo = None
+        if hwo is not None and winmm is not None:
+            try:
+                winmm.waveOutReset(hwo)
+            except Exception:
+                pass
+            deadline = time.perf_counter() + 0.06
+            while time.perf_counter() < deadline:
+                if all((not sub) or bool(h.dwFlags & self.WHDR_DONE) for sub, h in zip(self._submitted, self._hdrs)):
+                    break
+                time.sleep(0.004)
+            for h in self._hdrs:
+                try:
+                    winmm.waveOutUnprepareHeader(hwo, ctypes.byref(h), self._hdr_size)
+                except Exception:
+                    pass
+            try:
+                winmm.waveOutClose(hwo)
+            except Exception:
+                pass
+        if self._timer_set and winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+        self._timer_set = False
+        self._bufs = []
+        self._hdrs = []
+        self._submitted = []
+        self._pending.clear()
+        self._stall_since = 0.0

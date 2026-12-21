@@ -13,10 +13,12 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+
 # Never route local LAN/Wi-Fi connections through system HTTP proxies (e.g. Clash Verge)
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
 
-from PySide6.QtCore import QRect, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal, QObject
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -30,7 +32,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from common.platform_utils import IS_WIN, find_mpv_bin
+from common.platform_utils import IS_WIN, WinWaveOutPlayer, find_mpv_bin
 from common.protocol import get_app_root
 
 WH_KEYBOARD_LL = 13
@@ -40,12 +42,21 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 LLKHF_EXTENDED = 0x0001
 LLKHF_INJECTED = 0x0010
+GA_ROOT = 2
+
+_MOD_VKS = frozenset({0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C})
+_CTRL_VKS = frozenset({0x11, 0xA2, 0xA3})
+_SHIFT_VKS = frozenset({0x10, 0xA0, 0xA1})
+_ALT_VKS = frozenset({0x12, 0xA4, 0xA5})
+_EXT_VKS = frozenset({0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0xA3, 0xA5, 0x6F, 0x90})
 
 user32 = None
+kernel32 = None
 if IS_WIN:
     import ctypes.wintypes as wt
 
     user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
 
     class KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
@@ -65,6 +76,16 @@ if IS_WIN:
     user32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
     user32.UnhookWindowsHookEx.restype = wt.BOOL
     user32.GetForegroundWindow.restype = wt.HWND
+    user32.IsChild.argtypes = [wt.HWND, wt.HWND]
+    user32.IsChild.restype = wt.BOOL
+    user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+    user32.GetAncestor.restype = wt.HWND
+    user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    user32.GetAsyncKeyState.restype = ctypes.c_short
+    user32.MapVirtualKeyW.argtypes = [wt.UINT, wt.UINT]
+    user32.MapVirtualKeyW.restype = wt.UINT
+    kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wt.HMODULE
 
 
 def _qt_key_to_vk(key: int) -> int:
@@ -94,7 +115,13 @@ def find_teacher_mpv() -> Path:
 
 
 class DirectPcmAudioPlayer:
-    """Zero-latency (~25ms), proxy-immune WASAPI callback player for Student /audio.pcm & /api/rev_audio."""
+    """Low-latency, proxy-immune PCM player for Student /audio.pcm & /api/rev_audio.
+
+    On Windows: uses WinWaveOutPlayer (winmm WAVE_MAPPER) to avoid PortAudio conflicts with
+    Teacher's MediaEngine WASAPI capture, automatically follow Bluetooth/headphone switches,
+    and let Windows Audio Engine resample 48kHz -> native speaker rate (e.g. 44.1kHz Bluetooth).
+    Falls back to native-rate WASAPI pyaudiowpatch with np.interp resampling if waveOut fails.
+    """
 
     def __init__(self, url: str):
         self.url = url
@@ -103,6 +130,26 @@ class DirectPcmAudioPlayer:
         self._buf = bytearray()
         self._conn: http.client.HTTPConnection | None = None
         self._thread: threading.Thread | None = None
+        self.active_backend: str = ""
+        self.last_error: str = ""
+
+    @staticmethod
+    def resample_pcm(raw: bytes, in_rate: int, out_rate: int, ch: int) -> bytes:
+        """Resample s16le PCM cleanly from in_rate to out_rate (preserving channel count)."""
+        if not raw or in_rate == out_rate or in_rate <= 0 or out_rate <= 0:
+            return raw
+        ch_n = max(1, int(ch))
+        arr = np.frombuffer(raw, dtype=np.int16)
+        frames = len(arr) // ch_n
+        if frames <= 1:
+            return raw
+        mat = arr[: frames * ch_n].reshape(frames, ch_n)
+        n_out = max(1, int(round(frames * out_rate / float(in_rate))))
+        x_old = np.linspace(0.0, 1.0, frames, endpoint=False)
+        x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
+        cols = [np.interp(x_new, x_old, mat[:, c].astype(np.float32)) for c in range(ch_n)]
+        out = np.stack(cols, axis=1).clip(-32768, 32767).astype(np.int16)
+        return out.tobytes()
 
     def start(self) -> None:
         self._stop.clear()
@@ -118,22 +165,15 @@ class DirectPcmAudioPlayer:
                 conn.close()
             except Exception:
                 pass
-
-    def _run(self) -> None:
-        use_pa = False
-        pyaudio = None
-        sd = None
-        if IS_WIN:
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
             try:
-                import pyaudiowpatch as pyaudio
-                use_pa = True
+                t.join(timeout=0.35)
             except Exception:
                 pass
-        if not use_pa:
-            try:
-                import sounddevice as sd
-            except Exception:
-                return
+
+    def _run(self) -> None:
         parsed = urllib.parse.urlparse(self.url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 12346
@@ -141,18 +181,27 @@ class DirectPcmAudioPlayer:
         if parsed.query:
             path += f"?{parsed.query}"
 
-        p = None
+        win_player: WinWaveOutPlayer | None = None
+        pa_mod = None
+        pa_inst = None
+        sd_mod = None
         stream = None
         opened_spec: tuple[int, int] | None = None
+        out_rate = 48000
+        out_ch = 2
         fb = 4
 
-        def _ensure_stream(sr: int, ch: int):
-            nonlocal p, stream, opened_spec, fb
-            if opened_spec == (sr, ch) and stream is not None:
-                return
+        def _close_output():
+            nonlocal win_player, stream, opened_spec
+            if win_player is not None:
+                try:
+                    win_player.close()
+                except Exception:
+                    pass
+                win_player = None
             if stream is not None:
                 try:
-                    if use_pa:
+                    if hasattr(stream, "stop_stream"):
                         stream.stop_stream()
                     else:
                         stream.stop()
@@ -160,60 +209,115 @@ class DirectPcmAudioPlayer:
                 except Exception:
                     pass
                 stream = None
+            opened_spec = None
+
+        def _ensure_output(sr: int, ch: int) -> bool:
+            nonlocal win_player, pa_mod, pa_inst, sd_mod, stream, opened_spec, out_rate, out_ch, fb
+            if opened_spec == (sr, ch) and (win_player is not None or stream is not None):
+                return True
+            _close_output()
             fb = max(2, ch * 2)
-            chunk_frames = max(120, sr // 100)  # 10ms
+            out_rate = sr
+            out_ch = ch
 
-            if use_pa and pyaudio is not None:
-                if p is None:
-                    p = pyaudio.PyAudio()
+            if IS_WIN:
+                # Primary Windows backend: native winmm WAVE_MAPPER (zero PortAudio conflict, auto Bluetooth/rate routing)
+                wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=8)
+                if wp.open():
+                    win_player = wp
+                    opened_spec = (sr, ch)
+                    self.active_backend = "winmm_wave_mapper"
+                    self.last_error = ""
+                    return True
 
-                def _cb(in_data, frame_count, time_info, status):
-                    need = frame_count * fb
-                    with self._lock:
-                        avail = len(self._buf)
-                        if avail >= need:
-                            out = bytes(self._buf[:need])
-                            del self._buf[:need]
-                        elif avail > 0:
-                            out = bytes(self._buf) + (b"\x00" * (need - avail))
-                            self._buf.clear()
-                        else:
-                            out = b"\x00" * need
-                    return (out, pyaudio.paContinue)
+                # Secondary Windows fallback: WASAPI native-rate pyaudiowpatch with np.interp resampling
+                try:
+                    if pa_mod is None:
+                        import pyaudiowpatch as _pa
+                        pa_mod = _pa
+                    if pa_inst is None:
+                        pa_inst = pa_mod.PyAudio()
+                    wasapi = pa_inst.get_host_api_info_by_type(pa_mod.paWASAPI)
+                    def_idx = int(wasapi["defaultOutputDevice"])
+                    dev_info = pa_inst.get_device_info_by_index(def_idx)
+                    nat_rate = int(dev_info.get("defaultSampleRate") or sr)
+                    nat_ch = 2 if int(dev_info.get("maxOutputChannels", ch)) >= 2 else 1
+                    out_rate = nat_rate
+                    out_ch = nat_ch
+                    out_fb = nat_ch * 2
+                    fb = out_fb
+                    chunk_frames = max(128, nat_rate // 50)
 
-                stream = p.open(
-                    format=pyaudio.paInt16,
-                    channels=ch,
-                    rate=sr,
-                    output=True,
-                    frames_per_buffer=chunk_frames,
-                    stream_callback=_cb,
-                )
-                stream.start_stream()
-            elif sd is not None:
-                def _sd_cb(outdata, frames, time_info, status):
-                    need = frames * fb
-                    with self._lock:
-                        avail = len(self._buf)
-                        if avail >= need:
-                            out = bytes(self._buf[:need])
-                            del self._buf[:need]
-                        elif avail > 0:
-                            out = bytes(self._buf) + (b"\x00" * (need - avail))
-                            self._buf.clear()
-                        else:
-                            out = b"\x00" * need
-                    outdata[:] = out
+                    def _cb(in_data, frame_count, time_info, status):
+                        need = frame_count * out_fb
+                        with self._lock:
+                            avail = len(self._buf)
+                            if avail >= need:
+                                out = bytes(self._buf[:need])
+                                del self._buf[:need]
+                            elif avail > 0:
+                                out = bytes(self._buf) + (b"\x00" * (need - avail))
+                                self._buf.clear()
+                            else:
+                                out = b"\x00" * need
+                        return (out, pa_mod.paContinue)
 
-                stream = sd.RawOutputStream(
-                    samplerate=sr,
-                    channels=ch,
-                    dtype="int16",
-                    blocksize=chunk_frames,
-                    callback=_sd_cb,
-                )
-                stream.start()
-            opened_spec = (sr, ch)
+                    st = pa_inst.open(
+                        format=pa_mod.paInt16,
+                        channels=nat_ch,
+                        rate=nat_rate,
+                        output=True,
+                        output_device_index=def_idx,
+                        frames_per_buffer=chunk_frames,
+                        stream_callback=_cb,
+                    )
+                    st.start_stream()
+                    stream = st
+                    opened_spec = (sr, ch)
+                    self.active_backend = f"wasapi_{nat_rate}"
+                    self.last_error = ""
+                    return True
+                except Exception as e:
+                    self.last_error = str(e)
+                    return False
+            else:
+                try:
+                    if sd_mod is None:
+                        import sounddevice as _sd
+                        sd_mod = _sd
+                    chunk_frames = max(120, sr // 100)
+                    out_fb = fb
+
+                    def _sd_cb(outdata, frames, time_info, status):
+                        need = frames * out_fb
+                        with self._lock:
+                            avail = len(self._buf)
+                            if avail >= need:
+                                out = bytes(self._buf[:need])
+                                del self._buf[:need]
+                            elif avail > 0:
+                                out = bytes(self._buf) + (b"\x00" * (need - avail))
+                                self._buf.clear()
+                            else:
+                                out = b"\x00" * need
+                        outdata[:] = out
+
+                    st = sd_mod.RawOutputStream(
+                        samplerate=sr,
+                        channels=ch,
+                        dtype="int16",
+                        blocksize=chunk_frames,
+                        callback=_sd_cb,
+                    )
+                    st.start()
+                    stream = st
+                    opened_spec = (sr, ch)
+                    self.active_backend = "sounddevice"
+                    self.last_error = ""
+                    return True
+                except Exception as e:
+                    self.last_error = str(e)
+                    return False
 
         try:
             while not self._stop.is_set():
@@ -231,7 +335,7 @@ class DirectPcmAudioPlayer:
                     conn.request("GET", path, headers={"Connection": "close"})
                     resp = conn.getresponse()
                     if resp.status != 200:
-                        time.sleep(0.4)
+                        time.sleep(0.35)
                         continue
                     try:
                         sr = int(resp.getheader("X-Audio-Rate") or "48000")
@@ -240,21 +344,54 @@ class DirectPcmAudioPlayer:
                         sr, ch = 48000, 2
                     sr = sr if 8000 <= sr <= 192000 else 48000
                     ch = 2 if ch >= 2 else 1
-                    _ensure_stream(sr, ch)
-                    chunk_bytes = max(480, (sr // 100) * (ch * 2))
-                    max_bytes = (sr * (ch * 2) * 80) // 1000
-                    trim_bytes = (sr * (ch * 2) * 25) // 1000
+                    if not _ensure_output(sr, ch):
+                        time.sleep(0.4)
+                        continue
+
+                    in_fb = ch * 2
+                    chunk_bytes = max(960, (sr // 50) * in_fb)  # 20ms read chunks
+                    max_bytes = (out_rate * fb * 150) // 1000
+                    trim_bytes = (out_rate * fb * 50) // 1000
+                    residual = b""
                     while not self._stop.is_set():
                         chunk = resp.read(chunk_bytes)
                         if not chunk:
                             break
-                        with self._lock:
-                            self._buf.extend(chunk)
-                            if len(self._buf) > max_bytes:
-                                drop = ((len(self._buf) - trim_bytes) // fb) * fb
-                                if drop > 0:
-                                    del self._buf[:drop]
-                except Exception:
+                        if residual:
+                            chunk = residual + chunk
+                            residual = b""
+                        rem = len(chunk) % in_fb
+                        if rem:
+                            residual = chunk[-rem:]
+                            chunk = chunk[:-rem]
+                        if not chunk:
+                            continue
+
+                        if win_player is not None:
+                            if not win_player.write(chunk, stop_ev=self._stop):
+                                # Device changed or Bluetooth disconnected -> reopen WAVE_MAPPER immediately
+                                _close_output()
+                                if not _ensure_output(sr, ch):
+                                    break
+                        else:
+                            play_chunk = chunk
+                            if out_ch != ch:
+                                arr = np.frombuffer(play_chunk, dtype=np.int16)
+                                if ch == 1 and out_ch == 2:
+                                    play_chunk = np.repeat(arr[:, None], 2, axis=1).tobytes()
+                                elif ch == 2 and out_ch == 1:
+                                    frames = len(arr) // 2
+                                    play_chunk = arr[: frames * 2].reshape(frames, 2).mean(axis=1).astype(np.int16).tobytes()
+                            if out_rate != sr:
+                                play_chunk = self.resample_pcm(play_chunk, sr, out_rate, out_ch)
+                            with self._lock:
+                                self._buf.extend(play_chunk)
+                                if len(self._buf) > max_bytes:
+                                    drop = ((len(self._buf) - trim_bytes) // fb) * fb
+                                    if drop > 0:
+                                        del self._buf[:drop]
+                except Exception as e:
+                    self.last_error = str(e)
                     if not self._stop.is_set():
                         time.sleep(0.3)
                 finally:
@@ -268,20 +405,8 @@ class DirectPcmAudioPlayer:
         except Exception:
             pass
         finally:
-            if stream is not None:
-                try:
-                    if use_pa:
-                        stream.stop_stream()
-                    else:
-                        stream.stop()
-                    stream.close()
-                except Exception:
-                    pass
-            if p is not None:
-                try:
-                    p.terminate()
-                except Exception:
-                    pass
+            _close_output()
+            # Intentionally avoid calling pa_inst.terminate() if fallback was used so we never disrupt MediaEngine's shared PortAudio!
 
 
 class _ViewerSignals(QObject):
@@ -299,6 +424,7 @@ class LiveScreenCanvas(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+        self.setAttribute(Qt.WA_InputMethodEnabled, False)
         self._img_lock = threading.Lock()
         self._img: QImage | None = None
         self.draw_rect = QRect(0, 0, 1, 1)
@@ -394,6 +520,7 @@ class RemoteControlDialog(QDialog):
             | Qt.WindowCloseButtonHint
         )
         self.setWindowTitle(f"远程控制 - {student_name} ({student_ip}) [零延迟直连]")
+        self.setAttribute(Qt.WA_InputMethodEnabled, False)
         self.resize(1280, 760)
         self.setMinimumSize(640, 400)
         self.setStyleSheet("background-color: #1C1C1E; color: #F5F5F7; font-family: 'Microsoft YaHei UI', sans-serif;")
@@ -493,6 +620,7 @@ class RemoteControlDialog(QDialog):
 
         self.video_box = LiveScreenCanvas(self)
         self.video_box.installEventFilter(self)
+        self.installEventFilter(self)
         self._vsig.frame_ready.connect(self.video_box.update)
         layout.addWidget(self.video_box, 1)
         self.video_box.setFocus()
@@ -504,8 +632,13 @@ class RemoteControlDialog(QDialog):
         self._exclusive_keepalive_timer.setInterval(1500)
         self._exclusive_keepalive_timer.timeout.connect(self._send_exclusive_keepalive)
 
+        self._my_hwnd: int = 0
+        self._win_visible: bool = False
+        self._held_mods: set[int] = set()
+        self._last_hook_reinstall_ts: float = 0.0
         self._hook_handle = None
         self._hook_proc = None
+        self._sync_window_handle()
         self._install_kb_hook()
 
         threading.Thread(target=self._fetch_screen_info, daemon=True).start()
@@ -676,35 +809,91 @@ class RemoteControlDialog(QDialog):
             except Exception:
                 pass
 
+    def _sync_window_handle(self):
+        if IS_WIN:
+            try:
+                self._my_hwnd = int(self.winId())
+            except Exception:
+                pass
+            try:
+                self._win_visible = bool(self.isVisible())
+            except Exception:
+                pass
+
+    def _current_mods_state(self, qt_mods=None) -> dict:
+        ctrl = bool(self._held_mods & _CTRL_VKS)
+        shift = bool(self._held_mods & _SHIFT_VKS)
+        alt = bool(self._held_mods & _ALT_VKS)
+        if qt_mods is not None:
+            ctrl = ctrl or bool(qt_mods & Qt.ControlModifier)
+            shift = shift or bool(qt_mods & Qt.ShiftModifier)
+            alt = alt or bool(qt_mods & Qt.AltModifier)
+        if IS_WIN and user32 is not None:
+            try:
+                ctrl = ctrl or bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+                shift = shift or bool(user32.GetAsyncKeyState(0x10) & 0x8000)
+                alt = alt or bool(user32.GetAsyncKeyState(0x12) & 0x8000)
+            except Exception:
+                pass
+        return {"ctrl": ctrl, "shift": shift, "alt": alt}
+
     def _install_kb_hook(self):
-        if not IS_WIN or user32 is None:
+        if not IS_WIN or user32 is None or self._hook_handle:
             return
         try:
             def _ll_cb(nCode, wParam, lParam):
-                if nCode == 0 and self.control_enabled and not self._stop.is_set():
-                    try:
-                        fg = user32.GetForegroundWindow()
-                        my_hwnd = int(self.winId())
-                        if fg == my_hwnd and self.isVisible():
-                            kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                            if not (kb.flags & LLKHF_INJECTED):
-                                vk = int(kb.vkCode)
-                                scan = int(kb.scanCode)
-                                ext = bool(kb.flags & LLKHF_EXTENDED)
-                                if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                                    self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
-                                    return 1
-                                elif wParam in (WM_KEYUP, WM_SYSKEYUP):
-                                    self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
-                                    return 1
-                    except Exception:
-                        pass
+                # CRITICAL: Zero PySide6 calls inside WH_KEYBOARD_LL (<5us pure ctypes) so Windows never drops the hook!
+                if nCode == 0 and self.control_enabled and not self._stop.is_set() and self._win_visible:
+                    hwnd = self._my_hwnd
+                    if hwnd:
+                        try:
+                            fg = user32.GetForegroundWindow()
+                            if fg and (fg == hwnd or user32.IsChild(hwnd, fg) or user32.GetAncestor(fg, GA_ROOT) == hwnd):
+                                kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                                if not (kb.flags & LLKHF_INJECTED):
+                                    vk = int(kb.vkCode)
+                                    scan = int(kb.scanCode) & 0xFF
+                                    ext = bool(kb.flags & LLKHF_EXTENDED) or (vk in _EXT_VKS)
+                                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                                        if vk in _MOD_VKS:
+                                            # Deduplicate modifier auto-repeat while held so Ctrl+B/Z never floods queue
+                                            if vk in self._held_mods:
+                                                return 1
+                                            self._held_mods.add(vk)
+                                            self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
+                                            return 1
+                                        mods = self._current_mods_state()
+                                        self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
+                                        return 1
+                                    elif wParam in (WM_KEYUP, WM_SYSKEYUP):
+                                        was_held = vk in self._held_mods
+                                        if vk in _MOD_VKS:
+                                            self._held_mods.discard(vk)
+                                        self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+                                        # If a modifier was pressed before entering this window, let local OS see its keyup too
+                                        if vk in _MOD_VKS and (not was_held) and bool(user32.GetAsyncKeyState(vk) & 0x8000):
+                                            return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+                                        return 1
+                        except Exception:
+                            pass
                 return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
 
+            hmod = kernel32.GetModuleHandleW(None) if kernel32 is not None else None
             self._hook_proc = HOOKPROC(_ll_cb)
-            self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, None, 0)
+            self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, hmod, 0)
         except Exception:
             self._hook_handle = None
+
+    def _reinstall_kb_hook(self):
+        if not IS_WIN or self._stop.is_set():
+            return
+        now = time.perf_counter()
+        if now - self._last_hook_reinstall_ts < 2.0:
+            return
+        self._last_hook_reinstall_ts = now
+        self._uninstall_kb_hook()
+        self._sync_window_handle()
+        self._install_kb_hook()
 
     def _uninstall_kb_hook(self):
         if self._hook_handle and user32 is not None:
@@ -713,6 +902,51 @@ class RemoteControlDialog(QDialog):
             except Exception:
                 pass
             self._hook_handle = None
+        self._held_mods.clear()
+
+    def _forward_qt_key(self, event, is_down: bool) -> bool:
+        """Cross-platform Qt keyboard forwarder (macOS primary + Windows resilient fallback if WH_KEYBOARD_LL drops)."""
+        if not self.control_enabled or self._stop.is_set():
+            return False
+        vk = 0
+        scan = 0
+        if IS_WIN:
+            try:
+                nvk = int(event.nativeVirtualKey())
+                if 0 < nvk < 255:
+                    vk = nvk
+                scan = int(event.nativeScanCode()) & 0xFF
+            except Exception:
+                pass
+        if not vk:
+            vk = _qt_key_to_vk(event.key())
+        if not (0 < vk < 255):
+            return False
+        if IS_WIN and scan == 0 and user32 is not None:
+            try:
+                scan = int(user32.MapVirtualKeyW(vk, 0)) & 0xFF
+            except Exception:
+                scan = 0
+        ext = vk in _EXT_VKS
+        if vk in _MOD_VKS:
+            if is_down:
+                if event.isAutoRepeat() or vk in self._held_mods:
+                    return True
+                self._held_mods.add(vk)
+                self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
+            else:
+                self._held_mods.discard(vk)
+                self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+        else:
+            if is_down:
+                mods = self._current_mods_state(qt_mods=event.modifiers())
+                self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
+            else:
+                self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+        # If a Windows key reached Qt while window is active, WH_KEYBOARD_LL was detached -> self-heal it!
+        if IS_WIN and is_down and self.isActiveWindow():
+            QTimer.singleShot(0, self._reinstall_kb_hook)
+        return True
 
     def _on_quality_changed(self, idx: int):
         q_key = ["fast", "hd", "ultra"][idx] if 0 <= idx < 3 else "hd"
@@ -887,44 +1121,86 @@ class RemoteControlDialog(QDialog):
                 pass
 
     def eventFilter(self, obj, event):
-        if obj is self.video_box and self.control_enabled:
+        if self.control_enabled:
             etype = event.type()
-            if etype == event.Type.MouseMove:
-                now = time.perf_counter()
-                if now - self._last_move_ts > 0.008:
+            if obj is self.video_box:
+                if etype == QEvent.Type.MouseMove:
+                    now = time.perf_counter()
+                    if now - self._last_move_ts > 0.008:
+                        p = self._map_pos(event.position())
+                        if p:
+                            self._last_move_ts = now
+                            self._send_input({"type": "move", "x": p[0], "y": p[1]})
+                elif etype in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonDblClick):
+                    if not self.video_box.hasFocus():
+                        self.video_box.setFocus()
                     p = self._map_pos(event.position())
                     if p:
-                        self._last_move_ts = now
-                        self._send_input({"type": "move", "x": p[0], "y": p[1]})
-            elif etype in (event.Type.MouseButtonPress, event.Type.MouseButtonDblClick):
-                p = self._map_pos(event.position())
-                if p:
-                    btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
-                    self._send_input({"type": "down", "btn": btn, "x": p[0], "y": p[1]})
-            elif etype == event.Type.MouseButtonRelease:
-                p = self._map_pos(event.position())
-                if p:
-                    btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
-                    self._send_input({"type": "up", "btn": btn, "x": p[0], "y": p[1]})
-            elif etype == event.Type.Wheel:
-                delta = event.angleDelta().y()
-                self._send_input({"type": "wheel", "delta": delta})
-            elif not IS_WIN and etype == event.Type.KeyPress:
-                vk = _qt_key_to_vk(event.key())
-                if vk:
-                    self._send_input({"type": "key_down", "vk": vk, "scan": 0, "ext": False})
+                        btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
+                        self._send_input({"type": "down", "btn": btn, "x": p[0], "y": p[1]})
+                elif etype == QEvent.Type.MouseButtonRelease:
+                    p = self._map_pos(event.position())
+                    if p:
+                        btn = "right" if event.button() == Qt.RightButton else ("middle" if event.button() == Qt.MiddleButton else "left")
+                        self._send_input({"type": "up", "btn": btn, "x": p[0], "y": p[1]})
+                elif etype == QEvent.Type.Wheel:
+                    delta = event.angleDelta().y()
+                    self._send_input({"type": "wheel", "delta": delta})
+            if obj in (self, self.video_box):
+                if etype == QEvent.Type.ShortcutOverride:
+                    # Prevent QDialog/Qt from consuming Esc, Tab, Space, Enter, Ctrl+B/Z/C/V locally
+                    event.accept()
                     return True
-            elif not IS_WIN and etype == event.Type.KeyRelease:
-                vk = _qt_key_to_vk(event.key())
-                if vk:
-                    self._send_input({"type": "key_up", "vk": vk, "scan": 0, "ext": False})
-                    return True
+                elif etype == QEvent.Type.KeyPress:
+                    if self._forward_qt_key(event, True):
+                        event.accept()
+                        return True
+                elif etype == QEvent.Type.KeyRelease:
+                    if self._forward_qt_key(event, False):
+                        event.accept()
+                        return True
         return super().eventFilter(obj, event)
 
+    def keyPressEvent(self, event):
+        if self.control_enabled:
+            if self._forward_qt_key(event, True):
+                event.accept()
+                return
+            if event.key() == Qt.Key_Escape:
+                # Never accidentally close remote control dialog when pressing Esc for JianyingPro/editors!
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if self.control_enabled:
+            if self._forward_qt_key(event, False):
+                event.accept()
+                return
+        super().keyReleaseEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._win_visible = True
+        self._sync_window_handle()
+        self._install_kb_hook()
+        self.video_box.setFocus()
+
+    def hideEvent(self, event):
+        self._win_visible = False
+        self._held_mods.clear()
+        super().hideEvent(event)
+
     def changeEvent(self, event):
-        if event.type() == event.Type.ActivationChange and not self.isActiveWindow():
-            if self.control_enabled:
-                self._send_input({"type": "release_all_mods"}, force=True)
+        if event.type() == QEvent.Type.ActivationChange:
+            if self.isActiveWindow():
+                self._sync_window_handle()
+                self._install_kb_hook()
+                self.video_box.setFocus()
+            else:
+                self._held_mods.clear()
+                if self.control_enabled:
+                    self._send_input({"type": "release_all_mods"}, force=True)
         super().changeEvent(event)
 
     def closeEvent(self, event):
