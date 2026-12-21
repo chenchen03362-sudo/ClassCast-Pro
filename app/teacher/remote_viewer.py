@@ -513,6 +513,7 @@ class RemoteControlDialog(QDialog):
         self._fps_t0 = time.perf_counter()
         self._live_fps = 0.0
         self._temp_status_until = 0.0
+        self._last_postmsg_hint_ts = 0.0
 
         self.setWindowFlags(
             Qt.Window
@@ -1239,7 +1240,18 @@ class RemoteControlDialog(QDialog):
                             pass
                         conn = None
                         continue
-                    if r.getheader("X-SendInput") == "0" and payload.get("type") in ("down", "key_down"):
+                    stage_hdr = (r.getheader("X-SendInput-Stage") or "").strip().lower()
+                    if stage_hdr == "postmsg" and payload.get("type") in ("down", "key_down"):
+                        now_p = time.perf_counter()
+                        if now_p - self._last_postmsg_hint_ts > 30.0:
+                            self._last_postmsg_hint_ts = now_p
+                            self._temp_status_until = now_p + 5.0
+                            fg_exe = urllib.parse.unquote((r.getheader("X-Fg-Exe") or "").strip())
+                            self._vsig.status_msg.emit(
+                                f"兼容操控：{fg_exe or '系统窗口'} 底层模拟受安全软件限制，已自动切换窗口消息模式（将学生端加入360白名单可恢复原生操控）",
+                                "#38bdf8",
+                            )
+                    elif r.getheader("X-SendInput") == "0" and payload.get("type") in ("down", "key_down"):
                         # Recycle keep-alive socket so next input gets a fresh student worker thread
                         try:
                             conn.close()

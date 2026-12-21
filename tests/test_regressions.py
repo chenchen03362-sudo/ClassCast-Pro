@@ -2913,24 +2913,26 @@ def test_36_anti_mirror_cast_and_remote_control_stability():
     finally:
         dlg.close()
 
-    # 5) Student 64-bit SendInput absolute mouse coords (0..65535) + wheel vertical/horizontal + mod sync
+    # 5) Student 64-bit single-item (cInputs==1) SendInput + SetCursorPos mouse click & wheel + mod sync
     if IS_WIN:
         batches = []
         down_vks: set[int] = set()
         with patch.object(sa, "_send_win_inputs", side_effect=lambda items: batches.append(list(items)) or len(items)), \
-             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks):
+             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1) as mock_scp:
             sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.5, "mods": {"ctrl": True, "shift": False, "alt": False}})
-            assert len(batches) == 1 and len(batches[0]) == 3  # LCtrl down + pure MOVE|ABSOLUTE + pure LEFTDOWN
-            assert batches[0][0].type == sa._INPUT_KEYBOARD and batches[0][0].ii.ki.wVk == 0xA2
-            mi_mv = batches[0][1].ii.mi
-            mi_dn = batches[0][2].ii.mi
-            assert batches[0][1].type == sa._INPUT_MOUSE and mi_mv.dx == 32768 and mi_mv.dy == 32768 and mi_mv.dwFlags == 0x8001
-            assert batches[0][2].type == sa._INPUT_MOUSE and mi_dn.dwFlags == 0x0002
+            assert all(len(b) == 1 for b in batches), f"Mouse down must emit cInputs==1 calls, got: {[len(b) for b in batches]}"
+            flat = [it for b in batches for it in b]
+            assert len(flat) == 2 and mock_scp.called
+            assert flat[0].type == sa._INPUT_KEYBOARD and flat[0].ii.ki.wVk == 0xA2
+            assert flat[1].type == sa._INPUT_MOUSE and flat[1].ii.mi.dwFlags == 0x0002
 
             batches.clear()
             sa.exec_input_event({"type": "wheel", "delta": 120, "hdelta": -120, "mods": {"ctrl": True}})
-            assert len(batches) == 1 and len(batches[0]) == 3  # LCtrl down + vertical wheel + horizontal wheel
-            assert batches[0][1].ii.mi.dwFlags == 0x0800 and batches[0][2].ii.mi.dwFlags == 0x1000
+            assert all(len(b) == 1 for b in batches), f"Wheel must emit cInputs==1 calls, got: {[len(b) for b in batches]}"
+            flat_w = [it for b in batches for it in b]
+            assert len(flat_w) == 3  # LCtrl down + vertical wheel + horizontal wheel
+            assert flat_w[1].ii.mi.dwFlags == 0x0800 and flat_w[2].ii.mi.dwFlags == 0x1000
 
     print("[PASS 36] 4-layer anti-mirror cast exclusion & remote control mouse/wheel/queue stability verified")
 
@@ -2951,16 +2953,19 @@ def test_37_remote_click_self_heal_and_reset_input():
         batches = []
         down_vks = {0x01, 0x02, 0x5B, 0xA4}  # LBTN + RBTN + LWIN + LALT all stuck down!
         with patch.object(sa, "_send_win_inputs", side_effect=lambda items: batches.append(list(items)) or len(items)), \
-             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks):
+             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk in down_vks), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1) as mock_scp:
             sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.99, "mods": {"ctrl": False, "shift": False, "alt": False, "win": False}})
-            assert sent == len(batches[0])
-            flags_kb = [(it.ii.ki.wVk, it.ii.ki.dwFlags) for it in batches[0] if it.type == sa._INPUT_KEYBOARD]
-            flags_ms = [it.ii.mi.dwFlags for it in batches[0] if it.type == sa._INPUT_MOUSE]
+            assert sent == 1 and mock_scp.called
+            assert all(len(b) == 1 for b in batches), f"Expected cInputs==1 per call, got: {[len(b) for b in batches]}"
+            flat = [it for b in batches for it in b]
+            flags_kb = [(it.ii.ki.wVk, it.ii.ki.dwFlags) for it in flat if it.type == sa._INPUT_KEYBOARD]
+            flags_ms = [it.ii.mi.dwFlags for it in flat if it.type == sa._INPUT_MOUSE]
             # Must release stuck LALT (0xA4) & LWIN (0x5B) via KEYUP (0x0002)!
             assert any(vk == 0xA4 and (fl & 0x0002) for vk, fl in flags_kb), f"Stuck Alt not released: {flags_kb}"
             assert any(vk == 0x5B and (fl & 0x0002) for vk, fl in flags_kb), f"Stuck LWin not released: {flags_kb}"
-            # Must release stuck LEFTUP (0x0004) & RIGHTUP (0x0010), then pure MOVE (0x8001), then pure LEFTDOWN (0x0002)!
-            assert flags_ms == [0x0004, 0x0010, 0x8001, 0x0002], f"Unexpected mouse recovery sequence: {flags_ms}"
+            # Must release stuck LEFTUP (0x0004) & RIGHTUP (0x0010), then pure LEFTDOWN (0x0002) after SetCursorPos!
+            assert flags_ms == [0x0004, 0x0010, 0x0002], f"Unexpected mouse recovery sequence: {flags_ms}"
 
             # reset_all_input clears ALL stuck mouse buttons & modifiers in one atomic SendInput
             batches.clear()
@@ -3012,25 +3017,27 @@ def test_38_sendinput_5stage_recovery_and_input_diag():
     _app = QApplication.instance() or QApplication([])
 
     if IS_WIN:
-        # 1) Stage 1 recovery: SendInput returns 0 on stale desktop, then succeeds after _ensure_input_desktop() rebind
+        # 1) Stage 2 desktop rebind recovery: SendInput returns 0 on stale desktop, succeeds after _ensure_input_desktop()
         calls = [0]
         rebind_calls = [0]
 
-        def _fake_send_stage1(items):
+        def _fake_send_stage2(items):
             calls[0] += 1
             return 0 if calls[0] == 1 else len(items)
 
-        with patch.object(sa, "_send_win_inputs", side_effect=_fake_send_stage1), \
+        with patch.object(sa, "_send_win_inputs", side_effect=_fake_send_stage2), \
+             patch.object(sa, "_deepest_window_at", return_value=(0, 0)), \
              patch.object(sa, "_ensure_input_desktop", side_effect=lambda: (rebind_calls.__setitem__(0, rebind_calls[0] + 1) or True, "Default", "Default")), \
              patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1), \
              patch.object(sa.user32, "BlockInput", return_value=1):
             sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
             sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.5, "mods": {"win": False}})
-            assert sent == 2, f"Expected Stage 1 recovery sent=2, got {sent}"
+            assert sent == 1, f"Expected Stage 2 recovery sent=1, got {sent}"
             assert rebind_calls[0] >= 1 and sa._LAST_INPUT_DIAG["last_stage"] == "rebind"
 
-        # 2) Stage 3 unbundle recovery: multi-item [KEYBDINPUT, MOVE, LEFTDOWN] fails (e.g. ChsIME UIPI on KEYBDINPUT),
-        #    unbundled 1-item pure [LEFTDOWN] after SetCursorPos succeeds!
+        # 2) Stage 3 unbundle recovery: multi-item keyboard batch [LCtrl, B] fails (cInputs>=2 rejected),
+        #    unbundled single-item SendInput(1) calls succeed!
         seen_lens = []
 
         def _fake_send_stage3(items):
@@ -3039,22 +3046,22 @@ def test_38_sendinput_5stage_recovery_and_input_diag():
 
         with patch.object(sa, "_send_win_inputs", side_effect=_fake_send_stage3), \
              patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
-             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk == 0x5B), \
-             patch.object(sa.user32, "BlockInput", return_value=1), \
-             patch.object(sa.user32, "SetCursorPos", return_value=1) as mock_scp:
+             patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa.user32, "BlockInput", return_value=1):
             sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
-            sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.99, "mods": {"win": False}})
-            assert sent == 1, f"Expected Stage 3 unbundle sent=1, got {sent}"
-            assert 1 in seen_lens and mock_scp.called
-            assert sa._LAST_INPUT_DIAG["last_stage"] == "unbundle_mouse"
+            sent = sa.exec_input_event({"type": "key_down", "vk": 0x42, "scan": 0x30, "ext": False, "mods": {"ctrl": True}})
+            assert sent == 2, f"Expected Stage 3 unbundle sent=2 (LCtrl+B individually), got {sent}"
+            assert 2 in seen_lens and 1 in seen_lens
+            assert sa._LAST_INPUT_DIAG["last_stage"] == "unbundle_single"
 
-        # 3) Stage 5 blocked fallback: all SendInput attempts return 0 -> invokes legacy mouse_event ONCE & populates diagnostics
+        # 3) Stage 5 blocked fallback: all SendInput & PostMessage attempts fail -> invokes legacy mouse_event ONCE & populates diagnostics
         with patch.object(sa, "_send_win_inputs", return_value=0), \
+             patch.object(sa, "_deepest_window_at", return_value=(0, 0)), \
+             patch.object(sa, "_post_win_mouse_fallback", return_value=False), \
              patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
              patch.object(sa, "_win_is_vk_down", return_value=False), \
              patch.object(sa.user32, "BlockInput", return_value=1), \
              patch.object(sa.user32, "SetCursorPos", return_value=1), \
-             patch.object(sa.user32, "WindowFromPoint", return_value=0), \
              patch.object(sa.user32, "mouse_event", return_value=None) as mock_me:
             sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
             sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.4, "y": 0.4, "mods": {"win": False}})
@@ -3079,7 +3086,7 @@ def test_38_sendinput_5stage_recovery_and_input_diag():
         assert diag["excl_active"] is False
 
         with patch.object(sa, "exec_input_event", return_value=0):
-            sa._LAST_INPUT_DIAG.update({"last_err": 5, "fg_exe": "ChsIME.exe", "fg_il": 0x3000, "fg_uia": 1, "self_il": 0x3000, "self_uia": 0, "cur_desk": "Default", "in_desk": "Default"})
+            sa._LAST_INPUT_DIAG.update({"last_stage": "blocked", "last_err": 5, "fg_exe": "ChsIME.exe", "fg_il": 0x3000, "fg_uia": 1, "self_il": 0x3000, "self_uia": 0, "cur_desk": "Default", "in_desk": "Default"})
             conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2.0)
             conn.request("POST", "/input", body=b'{"type":"down","btn":"left","x":0.5,"y":0.5}', headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
@@ -3111,6 +3118,172 @@ def test_38_sendinput_5stage_recovery_and_input_diag():
         srv.stop()
 
     print("[PASS 38] 5-stage SendInput recovery (desktop rebind, fresh thread, unbundle, focus switch, legacy fallback) & /input_diag verified")
+
+
+def test_39_single_item_click_postmsg_fallback_and_independent_remote_window():
+    """Verify v7.31 explorer.exe PostMessageW rescue (click/dblclick/close/wheel/key), X-SendInput-Stage: postmsg,
+    and independent top-level RemoteControlDialog that does NOT minimize when TeacherMainWindow minimizes.
+    """
+    import http.client
+    import socket
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QMainWindow
+    from common.platform_utils import IS_WIN
+    import student.student_app as sa
+    import teacher.remote_viewer as rv
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+
+    if IS_WIN:
+        # 1) Stage 4 PostMessageW rescue when SendInput returns 0 on explorer.exe (Taskbar / File Explorer):
+        #    verifies WM_MOUSEMOVE + WM_LBUTTONDOWN, rapid double-click WM_LBUTTONDBLCLK, WM_LBUTTONUP, and HTCLOSE WM_SYSCOMMAND!
+        posted = []
+
+        def _fake_post(hwnd, msg, wp, lp):
+            posted.append((int(hwnd), int(msg), int(wp), int(lp)))
+            return 1
+
+        def _fake_smt(hwnd, msg, wp, lp, fl, timeout, res_ptr):
+            # Return HTCLIENT (1) for hwnd 1001, HTCLOSE (20) for hwnd 2002
+            import ctypes
+            val = 20 if int(hwnd) == 2002 else 1
+            ctypes.memmove(res_ptr, ctypes.byref(ctypes.c_size_t(val)), ctypes.sizeof(ctypes.c_size_t))
+            return 1
+
+        sa._LAST_POST_CLICK["ts"] = 0.0
+        with patch.object(sa, "_send_win_inputs", return_value=0), \
+             patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
+             patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa, "_deepest_window_at", return_value=(1001, 1001)), \
+             patch.object(sa, "_collect_foreground_context", return_value={"fg_exe": "explorer.exe", "fg_title": "教师分发文件", "fg_il": 0x3000, "fg_uia": 0, "self_il": 0x3000, "self_uia": 0, "cur_desk": "Default", "in_desk": "Default"}), \
+             patch.object(sa.user32, "GetForegroundWindow", return_value=1001), \
+             patch.object(sa.user32, "BlockInput", return_value=1), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1), \
+             patch.object(sa.user32, "ScreenToClient", return_value=1), \
+             patch.object(sa.user32, "GetDoubleClickTime", return_value=500), \
+             patch.object(sa.user32, "SendMessageTimeoutW", side_effect=_fake_smt), \
+             patch.object(sa.user32, "PostMessageW", side_effect=_fake_post):
+            sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
+            # 1st click down + up -> WM_MOUSEMOVE(0x0200), WM_LBUTTONDOWN(0x0201), WM_LBUTTONUP(0x0202)
+            assert sa.exec_input_event({"type": "down", "btn": "left", "x": 0.3, "y": 0.3}) == 1
+            assert sa._LAST_INPUT_DIAG["last_stage"] == "postmsg"
+            assert sa.exec_input_event({"type": "up", "btn": "left", "x": 0.3, "y": 0.3}) == 1
+            # 2nd rapid click at same position -> WM_LBUTTONDBLCLK(0x0203)!
+            assert sa.exec_input_event({"type": "down", "btn": "left", "x": 0.3, "y": 0.3}) == 1
+            msgs = [m for _, m, _, _ in posted]
+            assert 0x0200 in msgs and 0x0201 in msgs and 0x0202 in msgs and 0x0203 in msgs, f"Missing PostMessage mouse events: {[hex(x) for x in msgs]}"
+
+        # HTCLOSE non-client click -> WM_SYSCOMMAND (0x0112) SC_CLOSE (0xF060)!
+        posted.clear()
+        with patch.object(sa, "_send_win_inputs", return_value=0), \
+             patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
+             patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa, "_deepest_window_at", return_value=(2002, 2002)), \
+             patch.object(sa, "_collect_foreground_context", return_value={"fg_exe": "explorer.exe", "fg_title": "教师分发文件", "fg_il": 0x3000, "fg_uia": 0, "self_il": 0x3000, "self_uia": 0, "cur_desk": "Default", "in_desk": "Default"}), \
+             patch.object(sa.user32, "GetForegroundWindow", return_value=2002), \
+             patch.object(sa.user32, "BlockInput", return_value=1), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1), \
+             patch.object(sa.user32, "SendMessageTimeoutW", side_effect=_fake_smt), \
+             patch.object(sa.user32, "PostMessageW", side_effect=_fake_post):
+            sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
+            assert sa.exec_input_event({"type": "up", "btn": "left", "x": 0.99, "y": 0.01}) == 1
+            assert any(h == 2002 and m == 0x0112 and wp == 0xF060 for h, m, wp, _ in posted), f"Expected SC_CLOSE, got: {posted}"
+
+        # Keyboard fallback -> WM_KEYDOWN (0x0100) to focused HWND
+        posted.clear()
+        with patch.object(sa, "_send_win_inputs", return_value=0), \
+             patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
+             patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa, "_collect_foreground_context", return_value={"fg_exe": "explorer.exe", "fg_title": "教师分发文件", "fg_il": 0x3000, "fg_uia": 0, "self_il": 0x3000, "self_uia": 0, "cur_desk": "Default", "in_desk": "Default"}), \
+             patch.object(sa.user32, "GetForegroundWindow", return_value=3003), \
+             patch.object(sa.user32, "GetWindowThreadProcessId", return_value=0), \
+             patch.object(sa.user32, "BlockInput", return_value=1), \
+             patch.object(sa.user32, "PostMessageW", side_effect=_fake_post):
+            sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
+            assert sa.exec_input_event({"type": "key_down", "vk": 0x0D, "scan": 0x1C, "ext": False}) == 1
+            assert any(h == 3003 and m == 0x0100 and wp == 0x0D for h, m, wp, _ in posted), f"Expected WM_KEYDOWN Enter, got: {posted}"
+
+    # 2) HTTP X-SendInput-Stage: postmsg header + Teacher compat hint
+    sock_p = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock_p.bind(("127.0.0.1", 0))
+    free_port = sock_p.getsockname()[1]
+    sock_p.close()
+
+    srv = sa.RemoteControlServer(free_port, "127.0.0.1")
+    srv.start()
+    try:
+        time.sleep(0.12)
+        with patch.object(sa, "exec_input_event", return_value=1):
+            sa._LAST_INPUT_DIAG.update({"last_stage": "postmsg", "fg_exe": "explorer.exe"})
+            conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2.0)
+            conn.request("POST", "/input", body=b'{"type":"down","btn":"left","x":0.5,"y":0.5}', headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 200 and r.getheader("X-SendInput") == "1"
+            assert r.getheader("X-SendInput-Stage") == "postmsg" and r.getheader("X-Fg-Exe") == "explorer.exe"
+            conn.close()
+
+            dlg = rv.RemoteControlDialog("兼容模式测试", "127.0.0.1", port=free_port, initial_mode="shared")
+            dlg.audio_enabled = False
+            emitted = []
+            dlg._vsig.status_msg.connect(lambda txt, col: emitted.append((txt, col)))
+            try:
+                dlg._input_q.put_nowait({"type": "down", "btn": "left", "x": 0.5, "y": 0.5})
+                t_end = time.monotonic() + 2.0
+                while not emitted and time.monotonic() < t_end:
+                    _app.processEvents()
+                    time.sleep(0.03)
+                assert any("窗口消息模式" in txt and "explorer.exe" in txt and col == "#38bdf8" for txt, col in emitted), f"Expected postmsg hint, got: {emitted}"
+            finally:
+                dlg.close()
+    finally:
+        srv.stop()
+
+    # 3) Independent top-level RemoteControlDialog: parent is None -> minimizing TeacherMainWindow does NOT minimize it!
+    host_win = QMainWindow()
+    dummy = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    dummy._open_remote_dialogs = {}
+    dummy._raised_hands = {}
+    dummy._demo_student_ip = None
+    dummy.cards = {"192.168.0.231": MagicMock(online=True, student_name="测试学生")}
+    dummy.cfg = {"remote_ctrl_port": 19994, "http_port": 12345}
+    dummy.homework_dir = Path(".")
+    dummy.media = MagicMock(is_casting=False)
+    dummy.ctrl_sender = MagicMock()
+    dummy.windowIcon = host_win.windowIcon
+    dummy._log = lambda s: None
+    dummy._handle_student_demo_toggle = lambda *a, **kw: None
+    dummy._handle_reverse_rc_toggle = lambda *a, **kw: None
+    dummy._on_remote_closed = lambda *a, **kw: None
+
+    created_dlgs = []
+    orig_init = rv.RemoteControlDialog.__init__
+
+    def _silent_rc_init(self_dlg, *args, **kwargs):
+        orig_init(self_dlg, *args, **kwargs)
+        self_dlg.audio_enabled = False
+        created_dlgs.append(self_dlg)
+
+    with patch.object(rv.RemoteControlDialog, "__init__", _silent_rc_init), \
+         patch.object(rv.RemoteControlDialog, "show", lambda s: None):
+        ta.TeacherMainWindow._open_remote_control(dummy, "192.168.0.231", initial_mode="shared")
+
+    assert len(created_dlgs) == 1
+    rc_dlg = created_dlgs[0]
+    try:
+        assert rc_dlg.parent() is None, "RemoteControlDialog MUST have parent=None so minimizing TeacherMainWindow never minimizes it!"
+        assert bool(rc_dlg.windowFlags() & Qt.Window)
+        assert rc_dlg.testAttribute(Qt.WA_DeleteOnClose)
+        host_win.showMinimized()
+        _app.processEvents()
+        assert not rc_dlg.isMinimized(), "Minimizing TeacherMainWindow must NOT minimize RemoteControlDialog!"
+    finally:
+        rc_dlg.close()
+        host_win.close()
+
+    print("[PASS 39] cInputs==1 mouse injection, explorer.exe PostMessageW rescue & independent RemoteControlDialog minimize verified")
 
 
 def main():
@@ -3153,7 +3326,8 @@ def main():
     test_36_anti_mirror_cast_and_remote_control_stability()
     test_37_remote_click_self_heal_and_reset_input()
     test_38_sendinput_5stage_recovery_and_input_diag()
-    print("\n=== ALL 38 REGRESSION TESTS PASSED (v7.30 FULLY VERIFIED) ===")
+    test_39_single_item_click_postmsg_fallback_and_independent_remote_window()
+    print("\n=== ALL 39 REGRESSION TESTS PASSED (v7.31 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -3705,6 +3705,8 @@ class TeacherMainWindow(QMainWindow):
         if existing is not None and existing.isVisible():
             if initial_mode in ("view", "shared", "exclusive") and existing.control_mode != initial_mode:
                 existing.set_control_mode(initial_mode)
+            if existing.isMinimized():
+                existing.showNormal()
             existing.raise_()
             existing.activateWindow()
             return
@@ -3729,13 +3731,15 @@ class TeacherMainWindow(QMainWindow):
             self._clear_student_hand(ip)
 
         # Direct 1-hop ultra-low-latency /video.ts connection from Student -> Teacher mpv (zero relay hop!)
+        # Use parent=None so RemoteControlDialog is a truly independent top-level window:
+        # minimizing or hiding TeacherMainWindow will NEVER minimize or hide the student control window!
         card = self.cards.get(ip)
         name = card.student_name if card else ip
         dlg = RemoteControlDialog(
             name,
             ip,
             int(self.cfg.get("remote_ctrl_port", 12346)),
-            self,
+            None,
             on_demo_toggle=self._handle_student_demo_toggle,
             on_quality_change=None,
             stream_url=None,
@@ -3744,6 +3748,8 @@ class TeacherMainWindow(QMainWindow):
             on_reverse_toggle=self._handle_reverse_rc_toggle,
             initial_mode=initial_mode,
         )
+        dlg.setWindowIcon(self.windowIcon())
+        dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         self._open_remote_dialogs[ip] = dlg
         dlg.finished.connect(lambda _res, _ip=ip, _paused=paused_cast_for_student: self._on_remote_closed(_ip, _paused))
         dlg.show()
@@ -5416,6 +5422,11 @@ class TeacherMainWindow(QMainWindow):
         for pop in list(self._floating_msgs.values()):
             try:
                 pop.close()
+            except Exception:
+                pass
+        for dlg in list(self._open_remote_dialogs.values()):
+            try:
+                dlg.close()
             except Exception:
                 pass
         for dlg in list(self._chat_dlgs.values()):

@@ -146,6 +146,19 @@ if IS_WIN:
     class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
         _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
 
+    class _GUITHREADINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wt.DWORD),
+            ("flags", wt.DWORD),
+            ("hwndActive", wt.HWND),
+            ("hwndFocus", wt.HWND),
+            ("hwndCapture", wt.HWND),
+            ("hwndMenuOwner", wt.HWND),
+            ("hwndMoveSize", wt.HWND),
+            ("hwndCaret", wt.HWND),
+            ("rcCaret", wt.RECT),
+        ]
+
     class _KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
             ("vkCode", wt.DWORD),
@@ -273,6 +286,24 @@ if IS_WIN:
         user32.keybd_event.restype = None
         user32.BlockInput.argtypes = [wt.BOOL]
         user32.BlockInput.restype = wt.BOOL
+        user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        user32.PostMessageW.restype = wt.BOOL
+        user32.SendMessageTimeoutW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t)]
+        user32.SendMessageTimeoutW.restype = ctypes.c_size_t
+        user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+        user32.ScreenToClient.restype = wt.BOOL
+        user32.ChildWindowFromPointEx.argtypes = [wt.HWND, wt.POINT, wt.UINT]
+        user32.ChildWindowFromPointEx.restype = wt.HWND
+        user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+        user32.IsZoomed.argtypes = [wt.HWND]
+        user32.IsZoomed.restype = wt.BOOL
+        user32.GetDoubleClickTime.argtypes = []
+        user32.GetDoubleClickTime.restype = wt.UINT
+        user32.GetCursorPos.argtypes = [ctypes.POINTER(wt.POINT)]
+        user32.GetCursorPos.restype = wt.BOOL
+        user32.GetGUIThreadInfo.argtypes = [wt.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+        user32.GetGUIThreadInfo.restype = wt.BOOL
         kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
         kernel32.OpenProcess.restype = wt.HANDLE
         kernel32.CloseHandle.argtypes = [wt.HANDLE]
@@ -1154,8 +1185,10 @@ _LAST_INPUT_DIAG: dict = {
     "fresh_thread_recoveries": 0,
     "unbundle_recoveries": 0,
     "focus_recoveries": 0,
+    "postmsg_recoveries": 0,
     "legacy_fallbacks": 0,
 }
+_LAST_POST_CLICK = {"ts": 0.0, "hwnd": 0, "btn": "", "x": 0, "y": 0}
 
 
 def _get_desktop_name(hdesk) -> str:
@@ -1349,23 +1382,213 @@ def _send_win_inputs_on_fresh_thread(items: list) -> tuple[int, int]:
     return res[0], res[1]
 
 
+def _make_lparam_xy(x: int, y: int) -> int:
+    return ((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)
+
+
+def _deepest_window_at(px: int, py: int) -> tuple[int, int]:
+    """Return (deepest_child_hwnd, top_level_root_hwnd) at screen coordinates (px, py)."""
+    if not IS_WIN or user32 is None:
+        return 0, 0
+    try:
+        hwnd = int(user32.WindowFromPoint(wt.POINT(int(px), int(py))) or 0)
+        if not hwnd:
+            return 0, 0
+        cur = hwnd
+        for _ in range(10):
+            pt = wt.POINT(int(px), int(py))
+            if not user32.ScreenToClient(cur, ctypes.byref(pt)):
+                break
+            nxt = int(user32.ChildWindowFromPointEx(cur, pt, 0x0001 | 0x0004) or 0)  # SKIPINVISIBLE | SKIPTRANSPARENT
+            if not nxt or nxt == cur:
+                break
+            cur = nxt
+        root = int(user32.GetAncestor(cur, 2) or cur)  # GA_ROOT = 2
+        return cur, root
+    except Exception:
+        return 0, 0
+
+
+def _post_win_mouse_fallback(evt_type: str, btn: str, px: int, py: int) -> bool:
+    """Standard documented Win32 PostMessageW fallback when SendInput is blocked on same-IL windows
+    (e.g. explorer.exe Taskbar / File Explorer / Desktop under 360AntiHijack kernel filter).
+    Supports client clicks, rapid double-clicks (WM_LBUTTONDBLCLK), right-clicks, and Close/Min/Max (WM_SYSCOMMAND).
+    """
+    if not IS_WIN or user32 is None or evt_type not in ("down", "up"):
+        return False
+    try:
+        user32.SetCursorPos(int(px), int(py))
+        hwnd, root = _deepest_window_at(px, py)
+        if not hwnd:
+            return False
+
+        lparam_scr = _make_lparam_xy(px, py)
+        ht_val = ctypes.c_size_t(1)  # default HTCLIENT
+        try:
+            if user32.SendMessageTimeoutW(hwnd, 0x0084, 0, lparam_scr, 0x0002, 50, ctypes.byref(ht_val)):
+                ht = int(ht_val.value)
+            else:
+                ht = 1
+        except Exception:
+            ht = 1
+
+        # Handle non-client window frame buttons cleanly via WM_SYSCOMMAND (avoids modal NC loops!)
+        if ht in (20, 8, 9):  # HTCLOSE, HTMINBUTTON, HTMAXBUTTON
+            if btn == "left" and evt_type == "up":
+                if ht == 20:
+                    sc_cmd = 0xF060  # SC_CLOSE
+                elif ht == 8:
+                    sc_cmd = 0xF020  # SC_MINIMIZE
+                else:
+                    sc_cmd = 0xF120 if user32.IsZoomed(root) else 0xF030  # SC_RESTORE / SC_MAXIMIZE
+                return bool(user32.PostMessageW(root, 0x0112, sc_cmd, 0))
+            return True
+
+        if ht == 2:  # HTCAPTION (title bar)
+            if btn == "left" and evt_type == "down":
+                try:
+                    user32.SetForegroundWindow(root)
+                except Exception:
+                    pass
+                now_m = time.monotonic()
+                dbl_sec = max(0.25, min(0.8, int(user32.GetDoubleClickTime() or 500) / 1000.0))
+                if (
+                    _LAST_POST_CLICK["hwnd"] == root
+                    and _LAST_POST_CLICK["btn"] == "caption"
+                    and (now_m - _LAST_POST_CLICK["ts"]) <= dbl_sec
+                    and abs(px - _LAST_POST_CLICK["x"]) <= 6
+                    and abs(py - _LAST_POST_CLICK["y"]) <= 6
+                ):
+                    _LAST_POST_CLICK["ts"] = 0.0
+                    sc_cmd = 0xF120 if user32.IsZoomed(root) else 0xF030
+                    return bool(user32.PostMessageW(root, 0x0112, sc_cmd, 0))
+                _LAST_POST_CLICK.update({"ts": now_m, "hwnd": root, "btn": "caption", "x": px, "y": py})
+                return True
+            return True
+
+        # Client area click (Taskbar MSTaskListWClass, Start, File Explorer DirectUIHWND/SysTreeView32, Desktop SysListView32)
+        pt_cli = wt.POINT(int(px), int(py))
+        if not user32.ScreenToClient(hwnd, ctypes.byref(pt_cli)):
+            return False
+        lparam_cli = _make_lparam_xy(pt_cli.x, pt_cli.y)
+        mods_mk = (0x0008 if _win_is_vk_down(0x11) else 0) | (0x0004 if _win_is_vk_down(0x10) else 0)
+
+        if evt_type == "down":
+            try:
+                cls_buf = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(root, cls_buf, 64)
+                if cls_buf.value not in ("Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+                    if int(user32.GetForegroundWindow() or 0) != root:
+                        user32.SetForegroundWindow(root)
+            except Exception:
+                pass
+            # Send WM_MOUSEMOVE first so Taskbar / DirectUI updates hover target at (cx, cy)
+            user32.PostMessageW(hwnd, 0x0200, mods_mk, lparam_cli)
+            now_m = time.monotonic()
+            try:
+                dbl_sec = max(0.25, min(0.8, int(user32.GetDoubleClickTime() or 500) / 1000.0))
+            except Exception:
+                dbl_sec = 0.5
+            is_dbl = (
+                _LAST_POST_CLICK["hwnd"] == hwnd
+                and _LAST_POST_CLICK["btn"] == btn
+                and (now_m - _LAST_POST_CLICK["ts"]) <= dbl_sec
+                and abs(px - _LAST_POST_CLICK["x"]) <= 6
+                and abs(py - _LAST_POST_CLICK["y"]) <= 6
+            )
+            if btn == "right":
+                msg_id = 0x0206 if is_dbl else 0x0204
+                wparam = 0x0002 | mods_mk
+            elif btn == "middle":
+                msg_id = 0x0209 if is_dbl else 0x0207
+                wparam = 0x0010 | mods_mk
+            else:
+                msg_id = 0x0203 if is_dbl else 0x0201
+                wparam = 0x0001 | mods_mk
+            if is_dbl:
+                _LAST_POST_CLICK["ts"] = 0.0
+            else:
+                _LAST_POST_CLICK.update({"ts": now_m, "hwnd": hwnd, "btn": btn, "x": px, "y": py})
+            return bool(user32.PostMessageW(hwnd, msg_id, wparam, lparam_cli))
+        else:  # up
+            if btn == "right":
+                msg_id = 0x0205
+            elif btn == "middle":
+                msg_id = 0x0208
+            else:
+                msg_id = 0x0202
+            return bool(user32.PostMessageW(hwnd, msg_id, mods_mk, lparam_cli))
+    except Exception:
+        return False
+
+
+def _post_win_wheel_fallback(delta: int, hdelta: int) -> bool:
+    if not IS_WIN or user32 is None:
+        return False
+    try:
+        pt = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return False
+        hwnd, _ = _deepest_window_at(pt.x, pt.y)
+        if not hwnd:
+            return False
+        lparam = _make_lparam_xy(pt.x, pt.y)
+        mods_mk = (0x0008 if _win_is_vk_down(0x11) else 0) | (0x0004 if _win_is_vk_down(0x10) else 0)
+        ok = False
+        if delta != 0:
+            wparam = ((int(delta) & 0xFFFF) << 16) | mods_mk
+            ok = bool(user32.PostMessageW(hwnd, 0x020A, wparam, lparam)) or ok
+        if hdelta != 0:
+            wparam = ((int(hdelta) & 0xFFFF) << 16) | mods_mk
+            ok = bool(user32.PostMessageW(hwnd, 0x020E, wparam, lparam)) or ok
+        return ok
+    except Exception:
+        return False
+
+
+def _post_win_key_fallback(nvk: int, sc: int, is_ext: bool, is_up: bool) -> bool:
+    if not IS_WIN or user32 is None or not nvk:
+        return False
+    try:
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return False
+        target = fg
+        try:
+            tid = int(user32.GetWindowThreadProcessId(fg, None) or 0)
+            if tid:
+                gti = _GUITHREADINFO()
+                gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+                if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)) and gti.hwndFocus:
+                    target = int(gti.hwndFocus)
+        except Exception:
+            pass
+        lparam = 1 | ((int(sc) & 0xFF) << 16) | ((1 << 24) if is_ext else 0) | (0xC0000000 if is_up else 0)
+        msg_id = 0x0101 if is_up else 0x0100
+        return bool(user32.PostMessageW(target, msg_id, int(nvk) & 0xFFFF, lparam))
+    except Exception:
+        return False
+
+
 def _send_win_inputs_resilient(
     items: list,
     *,
     evt_type: str = "",
+    btn: str = "left",
     px: int | None = None,
     py: int | None = None,
     mouse_flag: int = 0,
     mouse_data: int = 0,
+    wheel_deltas: tuple[int, int] | None = None,
     kb_fallback: tuple[int, int, int] | None = None,
     allow_heavy: bool = True,
 ) -> int:
-    """5-stage resilient Win32 input injector:
-    0) Direct SendInput (zero overhead on healthy threads)
-    1) Rebind thread to active input desktop (OpenInputDesktop + SetThreadDesktop) + BlockInput(False) clear
-    2) Fresh clean Win32 thread retry (replicates close+reopen recovery in <1ms)
-    3) Unbundle multi-item batch (SetCursorPos + pure single button/key SendInput so ChsIME/mod-sync never aborts click)
-    4) Drop elevated/uiAccess=1 foreground focus onto accessible WindowFromPoint target when clicking Taskbar/normal apps
+    """Multi-stage resilient Win32 input injector:
+    0) Direct SendInput (cInputs==1 for mouse clicks/wheels avoids 360AntiHijack batch rejections!)
+    1) Drop blocked foreground focus (e.g. explorer.exe -> Chrome/JianyingPro) when clicking a different window
+    2) Rebind thread to active input desktop (OpenInputDesktop + SetThreadDesktop) + BlockInput(False) clear
+    3) Fresh clean Win32 thread retry + multi-item unbundle (splits keyboard/mouse batches into cInputs==1)
+    4) Direct Win32 PostMessageW window-message fallback (rescues Taskbar / File Explorer / Desktop when NtUserSendInput is filtered!)
     5) One-shot legacy mouse_event/keybd_event fallback + full forensic diagnostics
     """
     global _LAST_MOVE_REBIND_TS
@@ -1412,7 +1635,38 @@ def _send_win_inputs_resilient(
                 pass
         return 0
 
-    # Stage 1: Rebind active input desktop + clear any stray BlockInput(TRUE)
+    # Stage 1: If clicking a different window while current foreground window blocks SendInput (e.g. explorer.exe / ChsIME),
+    # switch foreground to target_hwnd first so native SendInput immediately succeeds on target app!
+    if evt_type == "down" and px is not None and py is not None:
+        try:
+            _, target_root = _deepest_window_at(px, py)
+            fg_hwnd = int(user32.GetForegroundWindow() or 0)
+            if target_root and target_root != fg_hwnd:
+                try:
+                    user32.AllowSetForegroundWindow(0xFFFFFFFF)
+                except Exception:
+                    pass
+                if not user32.SetForegroundWindow(target_root):
+                    try:
+                        user32.SwitchToThisWindow(target_root, True)
+                        user32.BringWindowToTop(target_root)
+                    except Exception:
+                        pass
+                user32.SetCursorPos(px, py)
+                tail = [items[-1]]
+                sent = _send_win_inputs(tail)
+                if sent > 0:
+                    _LAST_INPUT_DIAG["focus_recoveries"] += 1
+                    _LAST_INPUT_DIAG["last_ret"] = sent
+                    _LAST_INPUT_DIAG["last_err"] = 0
+                    _LAST_INPUT_DIAG["last_evt"] = evt_type
+                    _LAST_INPUT_DIAG["last_ts"] = time.time()
+                    _LAST_INPUT_DIAG["last_stage"] = "focus_switch"
+                    return sent
+        except Exception:
+            pass
+
+    # Stage 2: Rebind active input desktop + clear any stray BlockInput(TRUE)
     _ensure_input_desktop()
     try:
         user32.BlockInput(False)
@@ -1428,18 +1682,7 @@ def _send_win_inputs_resilient(
         _LAST_INPUT_DIAG["last_stage"] = "rebind"
         return sent
 
-    # Stage 2: Brand-new clean Win32 thread (zero stale THREADINFO / desktop / queue history)
-    sent_ft, err_ft = _send_win_inputs_on_fresh_thread(items)
-    if sent_ft > 0:
-        _LAST_INPUT_DIAG["fresh_thread_recoveries"] += 1
-        _LAST_INPUT_DIAG["last_ret"] = sent_ft
-        _LAST_INPUT_DIAG["last_err"] = 0
-        _LAST_INPUT_DIAG["last_evt"] = evt_type
-        _LAST_INPUT_DIAG["last_ts"] = time.time()
-        _LAST_INPUT_DIAG["last_stage"] = "fresh_thread"
-        return sent_ft
-
-    # Stage 3: Unbundle multi-item batch (separate modifier sync / move from the actual click or key)
+    # Stage 3: Unbundle multi-item batch (cInputs==1 per item) + brand-new clean Win32 thread retry
     if len(items) > 1:
         if px is not None and py is not None:
             try:
@@ -1458,53 +1701,61 @@ def _send_win_inputs_resilient(
                 _LAST_INPUT_DIAG["last_ts"] = time.time()
                 _LAST_INPUT_DIAG["last_stage"] = "unbundle_mouse"
                 return sent
-        elif evt_type in ("key_down", "key_up", "key"):
-            tail = items[-2:] if (evt_type == "key" and len(items) >= 2) else [items[-1]]
-            sent = _send_win_inputs(tail)
-            if sent == 0:
-                sent, _ = _send_win_inputs_on_fresh_thread(tail)
-            if sent > 0:
+        elif evt_type in ("key_down", "key_up", "key", "wheel", "release_all_mods", "reset_all_input"):
+            ok_cnt = 0
+            for single in items:
+                s1 = _send_win_inputs([single])
+                if s1 > 0:
+                    ok_cnt += s1
+            if ok_cnt > 0:
                 _LAST_INPUT_DIAG["unbundle_recoveries"] += 1
-                _LAST_INPUT_DIAG["last_ret"] = sent
+                _LAST_INPUT_DIAG["last_ret"] = ok_cnt
                 _LAST_INPUT_DIAG["last_err"] = 0
                 _LAST_INPUT_DIAG["last_evt"] = evt_type
                 _LAST_INPUT_DIAG["last_ts"] = time.time()
-                _LAST_INPUT_DIAG["last_stage"] = "unbundle_key"
-                return sent
+                _LAST_INPUT_DIAG["last_stage"] = "unbundle_single"
+                return ok_cnt
 
-    # Stage 4: Drop elevated/uiAccess=1 focus (e.g. ChsIME/ctfmon) when clicking an accessible window (Taskbar/JianyingPro)
-    if evt_type == "down" and px is not None and py is not None:
-        try:
-            hwnd_pt = user32.WindowFromPoint(wt.POINT(int(px), int(py)))
-            root_hwnd = user32.GetAncestor(hwnd_pt, 2) if hwnd_pt else 0  # GA_ROOT = 2
-            target_hwnd = root_hwnd or hwnd_pt
-            fg_hwnd = user32.GetForegroundWindow()
-            if target_hwnd and target_hwnd != fg_hwnd:
-                try:
-                    user32.AllowSetForegroundWindow(0xFFFFFFFF)
-                except Exception:
-                    pass
-                if not user32.SetForegroundWindow(target_hwnd):
-                    try:
-                        user32.SwitchToThisWindow(target_hwnd, True)
-                        user32.BringWindowToTop(target_hwnd)
-                    except Exception:
-                        pass
-                user32.SetCursorPos(px, py)
-                tail = [items[-1]]
-                sent = _send_win_inputs(tail)
-                if sent == 0:
-                    sent, _ = _send_win_inputs_on_fresh_thread(tail)
-                if sent > 0:
-                    _LAST_INPUT_DIAG["focus_recoveries"] += 1
-                    _LAST_INPUT_DIAG["last_ret"] = sent
-                    _LAST_INPUT_DIAG["last_err"] = 0
-                    _LAST_INPUT_DIAG["last_evt"] = evt_type
-                    _LAST_INPUT_DIAG["last_ts"] = time.time()
-                    _LAST_INPUT_DIAG["last_stage"] = "focus_switch"
-                    return sent
-        except Exception:
-            pass
+    sent_ft, err_ft = _send_win_inputs_on_fresh_thread(items)
+    if sent_ft > 0:
+        _LAST_INPUT_DIAG["fresh_thread_recoveries"] += 1
+        _LAST_INPUT_DIAG["last_ret"] = sent_ft
+        _LAST_INPUT_DIAG["last_err"] = 0
+        _LAST_INPUT_DIAG["last_evt"] = evt_type
+        _LAST_INPUT_DIAG["last_ts"] = time.time()
+        _LAST_INPUT_DIAG["last_stage"] = "fresh_thread"
+        return sent_ft
+
+    # Stage 4: Direct Win32 PostMessageW window-message fallback (rescues explorer.exe Taskbar/File Explorer/Desktop!)
+    pm_ok = False
+    if evt_type in ("down", "up") and px is not None and py is not None:
+        pm_ok = _post_win_mouse_fallback(evt_type, btn, px, py)
+    elif evt_type == "wheel" and wheel_deltas is not None:
+        pm_ok = _post_win_wheel_fallback(wheel_deltas[0], wheel_deltas[1])
+    elif evt_type in ("key_down", "key_up") and kb_fallback is not None:
+        nvk, sc, fl = kb_fallback
+        pm_ok = _post_win_key_fallback(nvk, sc, bool(fl & _KEYEVENTF_EXTENDEDKEY), bool(fl & _KEYEVENTF_KEYUP))
+    if pm_ok:
+        ctx_pm = _collect_foreground_context()
+        _LAST_INPUT_DIAG.update(
+            {
+                "last_ret": 1,
+                "last_err": 0,
+                "last_evt": evt_type,
+                "last_ts": time.time(),
+                "last_stage": "postmsg",
+                "fg_exe": ctx_pm["fg_exe"],
+                "fg_title": ctx_pm["fg_title"],
+                "fg_il": ctx_pm["fg_il"],
+                "fg_uia": ctx_pm["fg_uia"],
+                "self_il": ctx_pm["self_il"],
+                "self_uia": ctx_pm["self_uia"],
+                "cur_desk": ctx_pm["cur_desk"],
+                "in_desk": ctx_pm["in_desk"],
+                "postmsg_recoveries": int(_LAST_INPUT_DIAG.get("postmsg_recoveries", 0)) + 1,
+            }
+        )
+        return 1
 
     # Stage 5: Record exact forensic diagnostics + one-shot legacy mouse_event/keybd_event fallback
     ctx = _collect_foreground_context()
@@ -1625,60 +1876,72 @@ def exec_input_event(evt: dict) -> int:
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
                 return _send_win_inputs_resilient(batch, evt_type="move", px=px, py=py, allow_heavy=False)
             elif t == "down":
-                # Sync modifiers (and ALWAYS release stuck Win key if not explicitly held!)
+                # Sync modifiers & release stuck mouse buttons as individual cInputs==1 SendInput calls
+                # (avoids 360AntiHijack kernel driver dropping cInputs>=2 mouse batches!)
                 mods_in = evt.get("mods")
                 if isinstance(mods_in, dict):
                     m_sync = dict(mods_in)
                     m_sync.setdefault("win", False)
                 else:
                     m_sync = {"win": False}
-                _append_win_mod_sync(m_sync, batch)
-                # Self-heal stuck mouse buttons before pressing down (prevents Windows ignoring LEFTDOWN on taskbar/apps!)
+                pre_items: list = []
+                _append_win_mod_sync(m_sync, pre_items)
                 if btn == "left":
                     if _win_is_vk_down(0x01):
-                        batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0))))
+                        pre_items.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0004, 0, 0))))
                     if _win_is_vk_down(0x02):
-                        batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
+                        pre_items.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
                     if _win_is_vk_down(0x04):
-                        batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
+                        pre_items.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
                 elif btn == "right" and _win_is_vk_down(0x02):
-                    batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
+                    pre_items.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0010, 0, 0))))
                 elif btn == "middle" and _win_is_vk_down(0x04):
-                    batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
-                # Use TWO separate INPUT items ([MOVE|ABSOLUTE, BUTTON_DOWN]) for 100% Taskbar/Shell/Qt6 compatibility!
+                    pre_items.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, 0x0040, 0, 0))))
+                for pi in pre_items:
+                    _send_win_inputs([pi])
+                # Position pixel-accurately via SetCursorPos then inject pure single-item cInputs==1 BUTTON_DOWN!
+                try:
+                    user32.SetCursorPos(px, py)
+                except Exception:
+                    pass
                 flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
-                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0))))
-                return _send_win_inputs_resilient(batch, evt_type="down", px=px, py=py, mouse_flag=flag)
+                return _send_win_inputs_resilient(batch, evt_type="down", btn=btn, px=px, py=py, mouse_flag=flag)
             else:  # up
+                try:
+                    user32.SetCursorPos(px, py)
+                except Exception:
+                    pass
                 flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
-                batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0))))
-                return _send_win_inputs_resilient(batch, evt_type="up", px=px, py=py, mouse_flag=flag)
+                return _send_win_inputs_resilient(batch, evt_type="up", btn=btn, px=px, py=py, mouse_flag=flag)
         elif t == "wheel":
             delta = int(evt.get("delta", 0))
             hdelta = int(evt.get("hdelta", 0))
-            batch = []
-            _append_win_mod_sync(evt.get("mods"), batch)
+            pre_mods: list = []
+            _append_win_mod_sync(evt.get("mods"), pre_mods)
+            for pm in pre_mods:
+                _send_win_inputs([pm])
+            sent_total = 0
             if delta != 0:
-                batch.append(
-                    _INPUT(
-                        type=_INPUT_MOUSE,
-                        ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, 0x0800, 0, 0)),
-                    )
+                s_v = _send_win_inputs_resilient(
+                    [_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, 0x0800, 0, 0)))],
+                    evt_type="wheel",
+                    mouse_flag=0x0800,
+                    mouse_data=delta,
+                    wheel_deltas=(delta, 0),
                 )
+                sent_total += s_v
             if hdelta != 0:
-                batch.append(
-                    _INPUT(
-                        type=_INPUT_MOUSE,
-                        ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, hdelta & 0xFFFFFFFF, 0x1000, 0, 0)),
-                    )
+                s_h = _send_win_inputs_resilient(
+                    [_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, hdelta & 0xFFFFFFFF, 0x1000, 0, 0)))],
+                    evt_type="wheel",
+                    mouse_flag=0x1000,
+                    mouse_data=hdelta,
+                    wheel_deltas=(0, hdelta),
                 )
-            if not batch:
-                return -1
-            w_flag = 0x0800 if delta != 0 else 0x1000
-            w_data = delta if delta != 0 else hdelta
-            return _send_win_inputs_resilient(batch, evt_type="wheel", mouse_flag=w_flag, mouse_data=w_data)
+                sent_total += s_h
+            return sent_total if (delta != 0 or hdelta != 0) else -1
         elif t in ("key_down", "key_up", "key"):
             vk = int(evt.get("vk", 0))
             scan = int(evt.get("scan", 0)) & 0xFF
@@ -2434,16 +2697,22 @@ class RemoteControlServer:
                         sent = self._exec_input(evt)
                         self.send_response(200)
                         self.send_header("X-SendInput", str(sent))
-                        if sent == 0 and evt.get("type") not in ("control_mode", "control_keepalive"):
+                        if evt.get("type") not in ("control_mode", "control_keepalive"):
                             with _INPUT_LOCK:
                                 d = dict(_LAST_INPUT_DIAG)
-                            self.send_header("X-SendInput-Err", str(d.get("last_err", 0)))
-                            fg_exe_q = urllib.parse.quote(str(d.get("fg_exe", "")), safe=".-_")
-                            self.send_header("X-Fg-Exe", fg_exe_q)
-                            self.send_header("X-Fg-IL", _format_il_pair(int(d.get("fg_il", -1)), int(d.get("fg_uia", -1))))
-                            self.send_header("X-Self-IL", _format_il_pair(int(d.get("self_il", -1)), int(d.get("self_uia", -1))))
-                            desk_q = urllib.parse.quote(f"{d.get('cur_desk', '')}/{d.get('in_desk', '')}", safe="/.-_")
-                            self.send_header("X-Desk", desk_q)
+                            stage_s = str(d.get("last_stage", ""))
+                            if stage_s == "postmsg":
+                                self.send_header("X-SendInput-Stage", "postmsg")
+                                self.send_header("X-Fg-Exe", urllib.parse.quote(str(d.get("fg_exe", "")), safe=".-_"))
+                            elif sent == 0:
+                                self.send_header("X-SendInput-Stage", stage_s or "blocked")
+                                self.send_header("X-SendInput-Err", str(d.get("last_err", 0)))
+                                fg_exe_q = urllib.parse.quote(str(d.get("fg_exe", "")), safe=".-_")
+                                self.send_header("X-Fg-Exe", fg_exe_q)
+                                self.send_header("X-Fg-IL", _format_il_pair(int(d.get("fg_il", -1)), int(d.get("fg_uia", -1))))
+                                self.send_header("X-Self-IL", _format_il_pair(int(d.get("self_il", -1)), int(d.get("self_uia", -1))))
+                                desk_q = urllib.parse.quote(f"{d.get('cur_desk', '')}/{d.get('in_desk', '')}", safe="/.-_")
+                                self.send_header("X-Desk", desk_q)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                     except Exception:
