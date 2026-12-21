@@ -1240,11 +1240,33 @@ class RemoteControlDialog(QDialog):
                         conn = None
                         continue
                     if r.getheader("X-SendInput") == "0" and payload.get("type") in ("down", "key_down"):
+                        # Recycle keep-alive socket so next input gets a fresh student worker thread
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
                         now_u = time.perf_counter()
-                        if now_u - self._last_uipi_warn_ts > 6.0:
+                        if now_u - self._last_uipi_warn_ts > 5.0:
                             self._last_uipi_warn_ts = now_u
-                            self._temp_status_until = now_u + 4.0
-                            self._vsig.status_msg.emit("提示：学生端当前前台窗口权限较高（UIPI拦截），请确认学生端以管理员运行", "#fbbf24")
+                            self._temp_status_until = now_u + 5.0
+                            err_s = (r.getheader("X-SendInput-Err") or "").strip()
+                            fg_exe = urllib.parse.unquote((r.getheader("X-Fg-Exe") or "").strip())
+                            fg_il = (r.getheader("X-Fg-IL") or "").strip()
+                            self_il = (r.getheader("X-Self-IL") or "").strip()
+                            desk = urllib.parse.unquote((r.getheader("X-Desk") or "").strip())
+                            if fg_exe or err_s or fg_il:
+                                msg = f"提示：学生端输入受限（前台:{fg_exe or '?'} [{fg_il or '?'}]，学生端[{self_il or '?'}]，err={err_s or '0'}）"
+                            else:
+                                msg = "提示：学生端当前前台窗口权限较高（UIPI拦截），请确认学生端以管理员运行"
+                            try:
+                                sys.stderr.write(
+                                    f"[RemoteControl] SendInput=0 ip={self.student_ip} evt={payload.get('type')} "
+                                    f"fg={fg_exe} fg_il={fg_il} self_il={self_il} err={err_s} desk={desk}\n"
+                                )
+                            except Exception:
+                                pass
+                            self._vsig.status_msg.emit(msg, "#fbbf24")
                     break
                 except Exception:
                     if conn:

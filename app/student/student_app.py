@@ -131,10 +131,20 @@ SWP_SHOWWINDOW = 0x0040
 SWP_NOACTIVATE = 0x0010
 
 user32 = None
+kernel32 = None
+advapi32 = None
 if IS_WIN:
     import ctypes.wintypes as wt
 
-    user32 = ctypes.windll.user32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    class _SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wt.DWORD)]
+
+    class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
+        _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
 
     class _KBDLLHOOKSTRUCT(ctypes.Structure):
         _fields_ = [
@@ -235,8 +245,52 @@ if IS_WIN:
     user32.AttachThreadInput.restype = wt.BOOL
     user32.BringWindowToTop.argtypes = [wt.HWND]
     user32.BringWindowToTop.restype = wt.BOOL
-    kernel32 = ctypes.windll.kernel32
     kernel32.GetCurrentThreadId.restype = wt.DWORD
+    try:
+        user32.OpenInputDesktop.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        user32.OpenInputDesktop.restype = wt.HANDLE
+        user32.GetThreadDesktop.argtypes = [wt.DWORD]
+        user32.GetThreadDesktop.restype = wt.HANDLE
+        user32.SetThreadDesktop.argtypes = [wt.HANDLE]
+        user32.SetThreadDesktop.restype = wt.BOOL
+        user32.CloseDesktop.argtypes = [wt.HANDLE]
+        user32.CloseDesktop.restype = wt.BOOL
+        user32.GetUserObjectInformationW.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+        user32.GetUserObjectInformationW.restype = wt.BOOL
+        user32.WindowFromPoint.argtypes = [wt.POINT]
+        user32.WindowFromPoint.restype = wt.HWND
+        user32.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+        user32.GetAncestor.restype = wt.HWND
+        user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.AllowSetForegroundWindow.argtypes = [wt.DWORD]
+        user32.AllowSetForegroundWindow.restype = wt.BOOL
+        user32.SwitchToThisWindow.argtypes = [wt.HWND, wt.BOOL]
+        user32.SwitchToThisWindow.restype = None
+        user32.mouse_event.argtypes = [wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_size_t]
+        user32.mouse_event.restype = None
+        user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, wt.DWORD, ctypes.c_size_t]
+        user32.keybd_event.restype = None
+        user32.BlockInput.argtypes = [wt.BOOL]
+        user32.BlockInput.restype = wt.BOOL
+        kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        kernel32.OpenProcess.restype = wt.HANDLE
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+        kernel32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        kernel32.QueryFullProcessImageNameW.restype = wt.BOOL
+        kernel32.ProcessIdToSessionId.argtypes = [wt.DWORD, ctypes.POINTER(wt.DWORD)]
+        kernel32.ProcessIdToSessionId.restype = wt.BOOL
+        advapi32.OpenProcessToken.argtypes = [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)]
+        advapi32.OpenProcessToken.restype = wt.BOOL
+        advapi32.GetTokenInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)]
+        advapi32.GetTokenInformation.restype = wt.BOOL
+        advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+        advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+        advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wt.DWORD]
+        advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wt.DWORD)
+    except Exception:
+        pass
 
 
 def _bring_dialog_to_front(widget: QWidget) -> None:
@@ -1074,7 +1128,430 @@ def _send_win_inputs(items: list) -> int:
     if not items or not IS_WIN or user32 is None:
         return 0
     arr = (_INPUT * len(items))(*items)
+    ctypes.set_last_error(0)
     return int(user32.SendInput(len(items), arr, ctypes.sizeof(_INPUT)))
+
+
+_INPUT_THREAD_TLS = threading.local()
+_LAST_MOVE_REBIND_TS = 0.0
+_RECENT_ZERO_LOG: collections.deque = collections.deque(maxlen=12)
+_LAST_INPUT_DIAG: dict = {
+    "last_ret": -1,
+    "last_err": 0,
+    "last_evt": "",
+    "last_ts": 0.0,
+    "last_stage": "init",
+    "fg_exe": "",
+    "fg_title": "",
+    "fg_il": -1,
+    "fg_uia": -1,
+    "self_il": -1,
+    "self_uia": -1,
+    "cur_desk": "",
+    "in_desk": "",
+    "zero_count": 0,
+    "rebind_recoveries": 0,
+    "fresh_thread_recoveries": 0,
+    "unbundle_recoveries": 0,
+    "focus_recoveries": 0,
+    "legacy_fallbacks": 0,
+}
+
+
+def _get_desktop_name(hdesk) -> str:
+    if not hdesk or not IS_WIN or user32 is None:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wt.DWORD(0)
+        if user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return str(buf.value or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _ensure_input_desktop() -> tuple[bool, str, str]:
+    """Attach current background worker thread to the active interactive input desktop.
+    Prevents stale HDESK handles after UAC/lock/screensaver from causing SendInput() == 0 forever.
+    Never touches the Qt main GUI thread (which owns windows/hooks).
+    """
+    if not IS_WIN or user32 is None or kernel32 is None:
+        return False, "", ""
+    if threading.current_thread() is threading.main_thread():
+        return False, "", ""
+    cur_name = ""
+    in_name = ""
+    try:
+        tid = int(kernel32.GetCurrentThreadId())
+        cur_h = user32.GetThreadDesktop(tid)
+        cur_name = _get_desktop_name(cur_h)
+        in_h = user32.OpenInputDesktop(0, False, 0x01FF)
+        if not in_h:
+            in_h = user32.OpenInputDesktop(0, False, 0x0103)
+        if not in_h:
+            return False, cur_name, ""
+        try:
+            in_name = _get_desktop_name(in_h)
+            ok = bool(user32.SetThreadDesktop(in_h))
+            return ok, cur_name, in_name
+        finally:
+            try:
+                user32.CloseDesktop(in_h)
+            except Exception:
+                pass
+    except Exception:
+        return False, cur_name, in_name
+
+
+def _inspect_pid_security(pid: int) -> tuple[int, int, str]:
+    """Return (integrity_level, ui_access, exe_basename) for a Windows PID; (-1, -1, '') on failure."""
+    if not IS_WIN or not pid or kernel32 is None or advapi32 is None:
+        return -1, -1, ""
+    hp = None
+    try:
+        hp = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not hp:
+            return -1, -1, ""
+        exe_name = ""
+        try:
+            nbuf = ctypes.create_unicode_buffer(512)
+            nlen = wt.DWORD(512)
+            if kernel32.QueryFullProcessImageNameW(hp, 0, nbuf, ctypes.byref(nlen)):
+                exe_name = os.path.basename(nbuf.value)
+        except Exception:
+            pass
+        il = -1
+        uia = -1
+        ht = wt.HANDLE()
+        if advapi32.OpenProcessToken(hp, 0x0008, ctypes.byref(ht)):  # TOKEN_QUERY
+            try:
+                buf = (ctypes.c_ubyte * 256)()
+                ret = wt.DWORD(0)
+                if advapi32.GetTokenInformation(ht, 25, buf, 256, ctypes.byref(ret)):  # TokenIntegrityLevel
+                    tml = ctypes.cast(buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
+                    cnt = advapi32.GetSidSubAuthorityCount(tml.Label.Sid).contents.value
+                    if cnt > 0:
+                        il = int(advapi32.GetSidSubAuthority(tml.Label.Sid, cnt - 1).contents.value)
+                u_val = wt.DWORD(0)
+                ret2 = wt.DWORD(0)
+                if advapi32.GetTokenInformation(ht, 26, ctypes.byref(u_val), 4, ctypes.byref(ret2)):  # TokenUIAccess
+                    uia = int(u_val.value)
+            finally:
+                kernel32.CloseHandle(ht)
+        return il, uia, exe_name
+    except Exception:
+        return -1, -1, ""
+    finally:
+        if hp:
+            try:
+                kernel32.CloseHandle(hp)
+            except Exception:
+                pass
+
+
+def _format_il_pair(il: int, uia: int) -> str:
+    il_s = hex(il) if il >= 0 else "?"
+    uia_s = str(uia) if uia >= 0 else "?"
+    return f"{il_s}/{uia_s}"
+
+
+def _collect_foreground_context() -> dict:
+    ctx = {
+        "fg_hwnd": 0,
+        "fg_pid": 0,
+        "fg_exe": "",
+        "fg_title": "",
+        "fg_il": -1,
+        "fg_uia": -1,
+        "self_pid": os.getpid(),
+        "self_il": -1,
+        "self_uia": -1,
+        "cur_desk": "",
+        "in_desk": "",
+        "session_id": -1,
+    }
+    if not IS_WIN or user32 is None or kernel32 is None:
+        return ctx
+    try:
+        self_il, self_uia, _ = _inspect_pid_security(os.getpid())
+        ctx["self_il"] = self_il
+        ctx["self_uia"] = self_uia
+        sess = wt.DWORD(0)
+        if kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sess)):
+            ctx["session_id"] = int(sess.value)
+    except Exception:
+        pass
+    try:
+        tid = int(kernel32.GetCurrentThreadId())
+        ctx["cur_desk"] = _get_desktop_name(user32.GetThreadDesktop(tid))
+        in_h = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+        if in_h:
+            try:
+                ctx["in_desk"] = _get_desktop_name(in_h)
+            finally:
+                user32.CloseDesktop(in_h)
+    except Exception:
+        pass
+    try:
+        fg = user32.GetForegroundWindow()
+        ctx["fg_hwnd"] = int(fg or 0)
+        if fg:
+            pid = wt.DWORD(0)
+            user32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+            ctx["fg_pid"] = int(pid.value)
+            tbuf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(fg, tbuf, 256)
+            ctx["fg_title"] = str(tbuf.value or "")[:80]
+            fg_il, fg_uia, fg_exe = _inspect_pid_security(int(pid.value))
+            ctx["fg_il"] = fg_il
+            ctx["fg_uia"] = fg_uia
+            ctx["fg_exe"] = fg_exe
+    except Exception:
+        pass
+    return ctx
+
+
+def _collect_input_diag(extra: dict | None = None) -> dict:
+    ctx = _collect_foreground_context()
+    with _INPUT_LOCK:
+        stats = dict(_LAST_INPUT_DIAG)
+        zeros = list(_RECENT_ZERO_LOG)
+    out = {
+        "ver": APP_VERSION,
+        "self_admin": bool(is_admin()),
+        **ctx,
+        "self_il_fmt": _format_il_pair(ctx["self_il"], ctx["self_uia"]),
+        "fg_il_fmt": _format_il_pair(ctx["fg_il"], ctx["fg_uia"]),
+        "stats": stats,
+        "recent_zeros": zeros,
+    }
+    if isinstance(extra, dict):
+        out.update(extra)
+    return out
+
+
+def _send_win_inputs_on_fresh_thread(items: list) -> tuple[int, int]:
+    """Run SendInput on a brand-new Win32 thread attached to the active input desktop (<1ms).
+    Eliminates stale per-thread THREADINFO / desktop / message-queue state on long-lived HTTP keep-alive threads!
+    """
+    res = [0, 0]
+
+    def _run():
+        _ensure_input_desktop()
+        sent = _send_win_inputs(items)
+        res[0] = int(sent)
+        res[1] = int(ctypes.get_last_error()) if sent == 0 else 0
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(timeout=0.18)
+    return res[0], res[1]
+
+
+def _send_win_inputs_resilient(
+    items: list,
+    *,
+    evt_type: str = "",
+    px: int | None = None,
+    py: int | None = None,
+    mouse_flag: int = 0,
+    mouse_data: int = 0,
+    kb_fallback: tuple[int, int, int] | None = None,
+    allow_heavy: bool = True,
+) -> int:
+    """5-stage resilient Win32 input injector:
+    0) Direct SendInput (zero overhead on healthy threads)
+    1) Rebind thread to active input desktop (OpenInputDesktop + SetThreadDesktop) + BlockInput(False) clear
+    2) Fresh clean Win32 thread retry (replicates close+reopen recovery in <1ms)
+    3) Unbundle multi-item batch (SetCursorPos + pure single button/key SendInput so ChsIME/mod-sync never aborts click)
+    4) Drop elevated/uiAccess=1 foreground focus onto accessible WindowFromPoint target when clicking Taskbar/normal apps
+    5) One-shot legacy mouse_event/keybd_event fallback + full forensic diagnostics
+    """
+    global _LAST_MOVE_REBIND_TS
+    if not items or not IS_WIN or user32 is None:
+        return 0
+
+    # Ensure each long-lived worker thread attaches to the active input desktop lazily (once on start, refresh every 5s)
+    now_m = time.monotonic()
+    last_sync = getattr(_INPUT_THREAD_TLS, "desk_sync_ts", 0.0)
+    if now_m - last_sync >= 5.0:
+        _INPUT_THREAD_TLS.desk_sync_ts = now_m
+        _ensure_input_desktop()
+
+    # Stage 0: fast path
+    sent = _send_win_inputs(items)
+    if sent > 0:
+        _LAST_INPUT_DIAG["last_ret"] = sent
+        _LAST_INPUT_DIAG["last_err"] = 0
+        _LAST_INPUT_DIAG["last_evt"] = evt_type
+        _LAST_INPUT_DIAG["last_ts"] = time.time()
+        _LAST_INPUT_DIAG["last_stage"] = "direct"
+        return sent
+
+    err0 = int(ctypes.get_last_error())
+
+    # Lightweight path for high-frequency mouse moves
+    if not allow_heavy:
+        if now_m - _LAST_MOVE_REBIND_TS >= 1.0:
+            _LAST_MOVE_REBIND_TS = now_m
+            _ensure_input_desktop()
+            sent = _send_win_inputs(items)
+            if sent > 0:
+                _LAST_INPUT_DIAG["rebind_recoveries"] += 1
+                _LAST_INPUT_DIAG["last_ret"] = sent
+                _LAST_INPUT_DIAG["last_err"] = 0
+                _LAST_INPUT_DIAG["last_evt"] = evt_type
+                _LAST_INPUT_DIAG["last_ts"] = time.time()
+                _LAST_INPUT_DIAG["last_stage"] = "move_rebind"
+                return sent
+        if px is not None and py is not None:
+            try:
+                user32.SetCursorPos(px, py)
+            except Exception:
+                pass
+        return 0
+
+    # Stage 1: Rebind active input desktop + clear any stray BlockInput(TRUE)
+    _ensure_input_desktop()
+    try:
+        user32.BlockInput(False)
+    except Exception:
+        pass
+    sent = _send_win_inputs(items)
+    if sent > 0:
+        _LAST_INPUT_DIAG["rebind_recoveries"] += 1
+        _LAST_INPUT_DIAG["last_ret"] = sent
+        _LAST_INPUT_DIAG["last_err"] = 0
+        _LAST_INPUT_DIAG["last_evt"] = evt_type
+        _LAST_INPUT_DIAG["last_ts"] = time.time()
+        _LAST_INPUT_DIAG["last_stage"] = "rebind"
+        return sent
+
+    # Stage 2: Brand-new clean Win32 thread (zero stale THREADINFO / desktop / queue history)
+    sent_ft, err_ft = _send_win_inputs_on_fresh_thread(items)
+    if sent_ft > 0:
+        _LAST_INPUT_DIAG["fresh_thread_recoveries"] += 1
+        _LAST_INPUT_DIAG["last_ret"] = sent_ft
+        _LAST_INPUT_DIAG["last_err"] = 0
+        _LAST_INPUT_DIAG["last_evt"] = evt_type
+        _LAST_INPUT_DIAG["last_ts"] = time.time()
+        _LAST_INPUT_DIAG["last_stage"] = "fresh_thread"
+        return sent_ft
+
+    # Stage 3: Unbundle multi-item batch (separate modifier sync / move from the actual click or key)
+    if len(items) > 1:
+        if px is not None and py is not None:
+            try:
+                user32.SetCursorPos(px, py)
+            except Exception:
+                pass
+            tail = [items[-1]]
+            sent = _send_win_inputs(tail)
+            if sent == 0:
+                sent, _ = _send_win_inputs_on_fresh_thread(tail)
+            if sent > 0:
+                _LAST_INPUT_DIAG["unbundle_recoveries"] += 1
+                _LAST_INPUT_DIAG["last_ret"] = sent
+                _LAST_INPUT_DIAG["last_err"] = 0
+                _LAST_INPUT_DIAG["last_evt"] = evt_type
+                _LAST_INPUT_DIAG["last_ts"] = time.time()
+                _LAST_INPUT_DIAG["last_stage"] = "unbundle_mouse"
+                return sent
+        elif evt_type in ("key_down", "key_up", "key"):
+            tail = items[-2:] if (evt_type == "key" and len(items) >= 2) else [items[-1]]
+            sent = _send_win_inputs(tail)
+            if sent == 0:
+                sent, _ = _send_win_inputs_on_fresh_thread(tail)
+            if sent > 0:
+                _LAST_INPUT_DIAG["unbundle_recoveries"] += 1
+                _LAST_INPUT_DIAG["last_ret"] = sent
+                _LAST_INPUT_DIAG["last_err"] = 0
+                _LAST_INPUT_DIAG["last_evt"] = evt_type
+                _LAST_INPUT_DIAG["last_ts"] = time.time()
+                _LAST_INPUT_DIAG["last_stage"] = "unbundle_key"
+                return sent
+
+    # Stage 4: Drop elevated/uiAccess=1 focus (e.g. ChsIME/ctfmon) when clicking an accessible window (Taskbar/JianyingPro)
+    if evt_type == "down" and px is not None and py is not None:
+        try:
+            hwnd_pt = user32.WindowFromPoint(wt.POINT(int(px), int(py)))
+            root_hwnd = user32.GetAncestor(hwnd_pt, 2) if hwnd_pt else 0  # GA_ROOT = 2
+            target_hwnd = root_hwnd or hwnd_pt
+            fg_hwnd = user32.GetForegroundWindow()
+            if target_hwnd and target_hwnd != fg_hwnd:
+                try:
+                    user32.AllowSetForegroundWindow(0xFFFFFFFF)
+                except Exception:
+                    pass
+                if not user32.SetForegroundWindow(target_hwnd):
+                    try:
+                        user32.SwitchToThisWindow(target_hwnd, True)
+                        user32.BringWindowToTop(target_hwnd)
+                    except Exception:
+                        pass
+                user32.SetCursorPos(px, py)
+                tail = [items[-1]]
+                sent = _send_win_inputs(tail)
+                if sent == 0:
+                    sent, _ = _send_win_inputs_on_fresh_thread(tail)
+                if sent > 0:
+                    _LAST_INPUT_DIAG["focus_recoveries"] += 1
+                    _LAST_INPUT_DIAG["last_ret"] = sent
+                    _LAST_INPUT_DIAG["last_err"] = 0
+                    _LAST_INPUT_DIAG["last_evt"] = evt_type
+                    _LAST_INPUT_DIAG["last_ts"] = time.time()
+                    _LAST_INPUT_DIAG["last_stage"] = "focus_switch"
+                    return sent
+        except Exception:
+            pass
+
+    # Stage 5: Record exact forensic diagnostics + one-shot legacy mouse_event/keybd_event fallback
+    ctx = _collect_foreground_context()
+    final_err = err_ft or err0
+    _LAST_INPUT_DIAG.update(
+        {
+            "last_ret": 0,
+            "last_err": final_err,
+            "last_evt": evt_type,
+            "last_ts": time.time(),
+            "last_stage": "blocked",
+            "fg_exe": ctx["fg_exe"],
+            "fg_title": ctx["fg_title"],
+            "fg_il": ctx["fg_il"],
+            "fg_uia": ctx["fg_uia"],
+            "self_il": ctx["self_il"],
+            "self_uia": ctx["self_uia"],
+            "cur_desk": ctx["cur_desk"],
+            "in_desk": ctx["in_desk"],
+            "zero_count": int(_LAST_INPUT_DIAG.get("zero_count", 0)) + 1,
+        }
+    )
+    _RECENT_ZERO_LOG.append(
+        {
+            "ts": round(time.time(), 2),
+            "evt": evt_type,
+            "err": final_err,
+            "fg_exe": ctx["fg_exe"],
+            "fg_title": ctx["fg_title"],
+            "fg_il": _format_il_pair(ctx["fg_il"], ctx["fg_uia"]),
+            "self_il": _format_il_pair(ctx["self_il"], ctx["self_uia"]),
+            "desk": f"{ctx['cur_desk']}/{ctx['in_desk']}",
+        }
+    )
+    try:
+        if mouse_flag:
+            if px is not None and py is not None:
+                user32.SetCursorPos(px, py)
+            user32.mouse_event(int(mouse_flag), 0, 0, int(mouse_data) & 0xFFFFFFFF, 0)
+            _LAST_INPUT_DIAG["legacy_fallbacks"] += 1
+        elif kb_fallback is not None:
+            nvk, sc, fl = kb_fallback
+            user32.keybd_event(int(nvk) & 0xFF, int(sc) & 0xFF, int(fl), 0)
+            _LAST_INPUT_DIAG["legacy_fallbacks"] += 1
+    except Exception:
+        pass
+    return 0
 
 
 def _win_is_vk_down(vk: int) -> bool:
@@ -1146,10 +1623,7 @@ def exec_input_event(evt: dict) -> int:
             batch: list = []
             if t == "move":
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
-                sent = _send_win_inputs(batch)
-                if sent == 0:
-                    user32.SetCursorPos(px, py)
-                return sent
+                return _send_win_inputs_resilient(batch, evt_type="move", px=px, py=py, allow_heavy=False)
             elif t == "down":
                 # Sync modifiers (and ALWAYS release stuck Win key if not explicitly held!)
                 mods_in = evt.get("mods")
@@ -1175,12 +1649,12 @@ def exec_input_event(evt: dict) -> int:
                 flag = 0x0008 if btn == "right" else (0x0020 if btn == "middle" else 0x0002)
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0))))
-                return _send_win_inputs(batch)
+                return _send_win_inputs_resilient(batch, evt_type="down", px=px, py=py, mouse_flag=flag)
             else:  # up
                 flag = 0x0010 if btn == "right" else (0x0040 if btn == "middle" else 0x0004)
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(ax, ay, 0, 0x8001, 0, 0))))
                 batch.append(_INPUT(type=_INPUT_MOUSE, ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, 0, flag, 0, 0))))
-                return _send_win_inputs(batch)
+                return _send_win_inputs_resilient(batch, evt_type="up", px=px, py=py, mouse_flag=flag)
         elif t == "wheel":
             delta = int(evt.get("delta", 0))
             hdelta = int(evt.get("hdelta", 0))
@@ -1200,7 +1674,11 @@ def exec_input_event(evt: dict) -> int:
                         ii=_INPUT_UNION(mi=_MOUSEINPUT(0, 0, hdelta & 0xFFFFFFFF, 0x1000, 0, 0)),
                     )
                 )
-            return _send_win_inputs(batch) if batch else -1
+            if not batch:
+                return -1
+            w_flag = 0x0800 if delta != 0 else 0x1000
+            w_data = delta if delta != 0 else hdelta
+            return _send_win_inputs_resilient(batch, evt_type="wheel", mouse_flag=w_flag, mouse_data=w_data)
         elif t in ("key_down", "key_up", "key"):
             vk = int(evt.get("vk", 0))
             scan = int(evt.get("scan", 0)) & 0xFF
@@ -1212,14 +1690,19 @@ def exec_input_event(evt: dict) -> int:
                 if t in ("key_down", "key") and vk not in _MODIFIER_VKS:
                     _append_win_mod_sync(evt.get("mods"), batch)
 
+                nvk = _normalize_win_vk(vk)
+                sc, is_ext = _resolve_win_scan_ext(nvk, scan, ext)
                 if t == "key_down":
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=False))
+                    kb_fb = (nvk, sc, _KEYEVENTF_EXTENDEDKEY if is_ext else 0)
                 elif t == "key_up":
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=True))
+                    kb_fb = (nvk, sc, (_KEYEVENTF_EXTENDEDKEY if is_ext else 0) | _KEYEVENTF_KEYUP)
                 else:
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=False))
                     batch.append(_build_win_kb_input(vk, scan=scan, ext=ext, keyup=True))
-                return _send_win_inputs(batch)
+                    kb_fb = None
+                return _send_win_inputs_resilient(batch, evt_type=t, kb_fallback=kb_fb)
             return -1
         elif t == "release_all_mods":
             # Only send KEYUP for modifiers currently pressed (avoids stray Alt KEYUP focusing window menu bars!)
@@ -1227,7 +1710,7 @@ def exec_input_event(evt: dict) -> int:
             for mv in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
                 if _win_is_vk_down(mv):
                     rel.append(_build_win_kb_input(mv, keyup=True))
-            return _send_win_inputs(rel) if rel else -1
+            return _send_win_inputs_resilient(rel, evt_type="release_all_mods") if rel else -1
         elif t == "reset_all_input":
             # Full emergency release of ALL pressed mouse buttons + ALL modifier keys in one atomic SendInput!
             rel = []
@@ -1240,7 +1723,7 @@ def exec_input_event(evt: dict) -> int:
             for mv in (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C):
                 if _win_is_vk_down(mv):
                     rel.append(_build_win_kb_input(mv, keyup=True))
-            return _send_win_inputs(rel) if rel else -1
+            return _send_win_inputs_resilient(rel, evt_type="reset_all_input") if rel else -1
         return -1
 
 
@@ -1656,9 +2139,10 @@ class StudentPcmHub:
 class RemoteControlServer:
     """Lightweight HTTP server on Student PC allowing Teacher to view screen & send mouse/keyboard input."""
 
-    def __init__(self, port: int, allowed_teacher_ip: str):
+    def __init__(self, port: int, allowed_teacher_ip: str, diag_provider=None):
         self.port = port
         self.allowed_teacher_ip = allowed_teacher_ip
+        self.diag_provider = diag_provider
         self.nvenc_streamer = StudentNvencStreamer(include_audio=True)
         self.video_streamer = StudentNvencStreamer(include_audio=False)
         self.audio_streamer = StudentAudioStreamer(self.nvenc_streamer)
@@ -1697,6 +2181,21 @@ class RemoteControlServer:
                     priv = "admin" if is_admin() else "user"
                     body = f"{APP_VERSION} ({prof}, {priv})".encode("utf-8")
                     self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/input_diag":
+                    extra = None
+                    if callable(parent.diag_provider):
+                        try:
+                            extra = parent.diag_provider()
+                        except Exception:
+                            extra = None
+                    body = json.dumps(_collect_input_diag(extra=extra), ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -1935,6 +2434,16 @@ class RemoteControlServer:
                         sent = self._exec_input(evt)
                         self.send_response(200)
                         self.send_header("X-SendInput", str(sent))
+                        if sent == 0 and evt.get("type") not in ("control_mode", "control_keepalive"):
+                            with _INPUT_LOCK:
+                                d = dict(_LAST_INPUT_DIAG)
+                            self.send_header("X-SendInput-Err", str(d.get("last_err", 0)))
+                            fg_exe_q = urllib.parse.quote(str(d.get("fg_exe", "")), safe=".-_")
+                            self.send_header("X-Fg-Exe", fg_exe_q)
+                            self.send_header("X-Fg-IL", _format_il_pair(int(d.get("fg_il", -1)), int(d.get("fg_uia", -1))))
+                            self.send_header("X-Self-IL", _format_il_pair(int(d.get("self_il", -1)), int(d.get("self_uia", -1))))
+                            desk_q = urllib.parse.quote(f"{d.get('cur_desk', '')}/{d.get('in_desk', '')}", safe="/.-_")
+                            self.send_header("X-Desk", desk_q)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                     except Exception:
@@ -7237,6 +7746,12 @@ class StudentAgent:
         self.remote_srv = RemoteControlServer(
             int(self.cfg.get("remote_ctrl_port", 12346)),
             self.cfg.get("teacher_ip", "192.168.1.0"),
+            diag_provider=lambda: {
+                "excl_active": bool(self._exclusive_ctrl_active),
+                "excl_kb_hook": bool(self._excl_kb_hook_handle),
+                "excl_mouse_hook": bool(self._excl_mouse_hook_handle),
+                "lock_kb_hook": bool(self._lock_hook_handle),
+            },
         )
         self.remote_srv.start()
 

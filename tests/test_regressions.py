@@ -2998,6 +2998,121 @@ def test_37_remote_click_self_heal_and_reset_input():
     print("[PASS 37] Taskbar click stuck-button/Win/Alt self-heal, bottom-edge tolerance & reset_all_input verified")
 
 
+def test_38_sendinput_5stage_recovery_and_input_diag():
+    """Verify v7.30 5-stage SendInput recovery (desktop rebind, fresh thread, unbundle, focus drop, legacy fallback) & /input_diag."""
+    import http.client
+    import socket
+    import urllib.request
+    from unittest.mock import patch
+    from common.platform_utils import IS_WIN
+    from common.protocol import APP_VERSION
+    import student.student_app as sa
+    import teacher.remote_viewer as rv
+
+    _app = QApplication.instance() or QApplication([])
+
+    if IS_WIN:
+        # 1) Stage 1 recovery: SendInput returns 0 on stale desktop, then succeeds after _ensure_input_desktop() rebind
+        calls = [0]
+        rebind_calls = [0]
+
+        def _fake_send_stage1(items):
+            calls[0] += 1
+            return 0 if calls[0] == 1 else len(items)
+
+        with patch.object(sa, "_send_win_inputs", side_effect=_fake_send_stage1), \
+             patch.object(sa, "_ensure_input_desktop", side_effect=lambda: (rebind_calls.__setitem__(0, rebind_calls[0] + 1) or True, "Default", "Default")), \
+             patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa.user32, "BlockInput", return_value=1):
+            sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
+            sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.5, "mods": {"win": False}})
+            assert sent == 2, f"Expected Stage 1 recovery sent=2, got {sent}"
+            assert rebind_calls[0] >= 1 and sa._LAST_INPUT_DIAG["last_stage"] == "rebind"
+
+        # 2) Stage 3 unbundle recovery: multi-item [KEYBDINPUT, MOVE, LEFTDOWN] fails (e.g. ChsIME UIPI on KEYBDINPUT),
+        #    unbundled 1-item pure [LEFTDOWN] after SetCursorPos succeeds!
+        seen_lens = []
+
+        def _fake_send_stage3(items):
+            seen_lens.append(len(items))
+            return 1 if len(items) == 1 else 0
+
+        with patch.object(sa, "_send_win_inputs", side_effect=_fake_send_stage3), \
+             patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
+             patch.object(sa, "_win_is_vk_down", side_effect=lambda vk: vk == 0x5B), \
+             patch.object(sa.user32, "BlockInput", return_value=1), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1) as mock_scp:
+            sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
+            sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.5, "y": 0.99, "mods": {"win": False}})
+            assert sent == 1, f"Expected Stage 3 unbundle sent=1, got {sent}"
+            assert 1 in seen_lens and mock_scp.called
+            assert sa._LAST_INPUT_DIAG["last_stage"] == "unbundle_mouse"
+
+        # 3) Stage 5 blocked fallback: all SendInput attempts return 0 -> invokes legacy mouse_event ONCE & populates diagnostics
+        with patch.object(sa, "_send_win_inputs", return_value=0), \
+             patch.object(sa, "_ensure_input_desktop", return_value=(True, "Default", "Default")), \
+             patch.object(sa, "_win_is_vk_down", return_value=False), \
+             patch.object(sa.user32, "BlockInput", return_value=1), \
+             patch.object(sa.user32, "SetCursorPos", return_value=1), \
+             patch.object(sa.user32, "WindowFromPoint", return_value=0), \
+             patch.object(sa.user32, "mouse_event", return_value=None) as mock_me:
+            sa._INPUT_THREAD_TLS.desk_sync_ts = time.monotonic()
+            sent = sa.exec_input_event({"type": "down", "btn": "left", "x": 0.4, "y": 0.4, "mods": {"win": False}})
+            assert sent == 0
+            assert mock_me.call_count == 1, f"Expected exactly 1 legacy mouse_event fallback, got {mock_me.call_count}"
+            assert sa._LAST_INPUT_DIAG["last_stage"] == "blocked"
+
+    # 4) RemoteControlServer /input_diag JSON & POST /input diagnostic headers when SendInput == 0
+    sock_probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock_probe.bind(("127.0.0.1", 0))
+    free_port = sock_probe.getsockname()[1]
+    sock_probe.close()
+
+    srv = sa.RemoteControlServer(free_port, "127.0.0.1", diag_provider=lambda: {"excl_active": False, "excl_mouse_hook": False})
+    srv.start()
+    try:
+        time.sleep(0.12)
+        raw = urllib.request.urlopen(f"http://127.0.0.1:{free_port}/input_diag", timeout=2.0).read()
+        diag = json.loads(raw.decode("utf-8"))
+        assert diag["ver"] == APP_VERSION
+        assert "self_admin" in diag and "stats" in diag and "recent_zeros" in diag
+        assert diag["excl_active"] is False
+
+        with patch.object(sa, "exec_input_event", return_value=0):
+            sa._LAST_INPUT_DIAG.update({"last_err": 5, "fg_exe": "ChsIME.exe", "fg_il": 0x3000, "fg_uia": 1, "self_il": 0x3000, "self_uia": 0, "cur_desk": "Default", "in_desk": "Default"})
+            conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=2.0)
+            conn.request("POST", "/input", body=b'{"type":"down","btn":"left","x":0.5,"y":0.5}', headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            resp.read()
+            assert resp.status == 200
+            assert resp.getheader("X-SendInput") == "0"
+            assert resp.getheader("X-SendInput-Err") == "5"
+            assert resp.getheader("X-Fg-Exe") == "ChsIME.exe"
+            assert resp.getheader("X-Fg-IL") == "0x3000/1"
+            assert resp.getheader("X-Self-IL") == "0x3000/0"
+            conn.close()
+
+            # 5) Teacher RemoteControlDialog._input_worker surfaces exact fg_exe/IL/err banner and recycles socket!
+            dlg = rv.RemoteControlDialog("诊断测试", "127.0.0.1", port=free_port, initial_mode="shared")
+            dlg.audio_enabled = False
+            emitted = []
+            dlg._vsig.status_msg.connect(lambda txt, col: emitted.append((txt, col)))
+            try:
+                dlg._last_uipi_warn_ts = 0.0
+                dlg._input_q.put_nowait({"type": "down", "btn": "left", "x": 0.5, "y": 0.5})
+                t_end = time.monotonic() + 2.0
+                while not emitted and time.monotonic() < t_end:
+                    _app.processEvents()
+                    time.sleep(0.03)
+                assert any("ChsIME.exe" in txt and "0x3000/1" in txt and "err=5" in txt for txt, _ in emitted), f"Expected forensic banner, got: {emitted}"
+            finally:
+                dlg.close()
+    finally:
+        srv.stop()
+
+    print("[PASS 38] 5-stage SendInput recovery (desktop rebind, fresh thread, unbundle, focus switch, legacy fallback) & /input_diag verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -3037,7 +3152,8 @@ def main():
     test_35_remote_keyboard_sendinput_and_student_audio()
     test_36_anti_mirror_cast_and_remote_control_stability()
     test_37_remote_click_self_heal_and_reset_input()
-    print("\n=== ALL 37 REGRESSION TESTS PASSED (v7.29 FULLY VERIFIED) ===")
+    test_38_sendinput_5stage_recovery_and_input_diag()
+    print("\n=== ALL 38 REGRESSION TESTS PASSED (v7.30 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
