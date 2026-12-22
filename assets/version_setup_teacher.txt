@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(7, 33, 0, 0),
-    prodvers=(7, 33, 0, 0),
+    filevers=(7, 34, 0, 0),
+    prodvers=(7, 34, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'ClassCast Classroom Systems'),
         StringStruct('FileDescription', 'ClassCast Pro 电子教室教师端安装向导'),
-        StringStruct('FileVersion', '7.33.0.0'),
+        StringStruct('FileVersion', '7.34.0.0'),
         StringStruct('InternalName', 'ClassCastTeacherSetup'),
         StringStruct('LegalCopyright', 'Copyright (C) 2026 ClassCast Classroom Systems'),
-        StringStruct('OriginalFilename', 'ClassCastPro_教师端安装程序_v7.33.exe'),
+        StringStruct('OriginalFilename', 'ClassCastPro_教师端安装程序_v7.34.exe'),
         StringStruct('ProductName', 'ClassCast Pro 高清多媒体电子教室系统'),
-        StringStruct('ProductVersion', '7.33.0.0')])
+        StringStruct('ProductVersion', '7.34.0.0')])
       ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

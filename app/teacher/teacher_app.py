@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from common.chat_store import ChatHistoryStore
+from common.daily_archive import DailyClassroomArchive
 from common.platform_utils import IS_MAC, IS_WIN, SUBPROCESS_FLAGS, acquire_single_instance, open_path_in_os
 from common.protocol import (
     APP_VERSION,
@@ -718,6 +719,7 @@ class TeacherMainWindow(QMainWindow):
         hw_dir_str = self.cfg.get("homework_dir", "").strip()
         self.homework_dir = Path(hw_dir_str) if hw_dir_str else (Path.home() / "Desktop" / "学生提交作业")
         self.homework_dir.mkdir(parents=True, exist_ok=True)
+        self.daily_archive = DailyClassroomArchive()
 
         self.http_srv = TeacherHttpServer(
             port=int(self.cfg["http_port"]),
@@ -735,6 +737,7 @@ class TeacherMainWindow(QMainWindow):
             upload_dir=self.homework_dir,
             channel=self.channel,
             teacher_ip=self.cfg["teacher_ip"],
+            mcp_enabled=bool(self.cfg.get("mcp_enabled", True)),
         )
         self.http_srv.start()
 
@@ -1704,9 +1707,13 @@ class TeacherMainWindow(QMainWindow):
             final_out = all_parts[0]
             threading.Thread(target=concat_mp4_segments, args=(all_parts, final_out), daemon=True).start()
             self._log(f"{saved_prefix}（总时长 {dur_str}，已自动无损合并 {len(all_parts)} 个暂停分段）：{final_out}")
+            if hasattr(self, "daily_archive"):
+                self.daily_archive.record("recording", {"path": str(final_out), "filename": final_out.name, "duration_sec": round(elapsed_sec, 1)})
         else:
             self.recorder.stop(discard=False, finalize=True)
             self._log(f"{saved_prefix}（总时长 {dur_str}）：{cur_part}")
+            if cur_part is not None and hasattr(self, "daily_archive"):
+                self.daily_archive.record("recording", {"path": str(cur_part), "filename": cur_part.name, "duration_sec": round(elapsed_sec, 1)})
 
     def _toggle_cast(self):
         if self.media.is_casting:
@@ -1833,10 +1840,11 @@ class TeacherMainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
 
-        # Apply homework directory
+        # Apply homework directory & MCP toggle
         if dlg.new_homework_dir != self.homework_dir:
             self.homework_dir = dlg.new_homework_dir
             self.http_srv.upload_dir = self.homework_dir
+        self.http_srv.mcp_enabled = bool(self.cfg.get("mcp_enabled", True))
 
         # Apply default monitor selection
         mon_idx = int(self.cfg.get("monitor_index", 0))
@@ -2012,10 +2020,32 @@ class TeacherMainWindow(QMainWindow):
             )
             scope = "全班" if targets == ["ALL"] else f"{len(targets)} 台学生"
             self._log(f"已向{scope}发起投票：{question}")
+            if hasattr(self, "daily_archive"):
+                self.daily_archive.record("poll", {"poll_id": poll_id, "scope": scope, "question": question, "options": list(options), "multi": bool(multi)})
 
         def _close(poll_id: str):
             self.ctrl_sender.send("CLOSE_POLL", ["ALL"], repeat=2, poll_id=poll_id)
             self._log("已结束当前课堂投票。")
+            if hasattr(self, "daily_archive") and self._poll_dlg is not None:
+                try:
+                    counts: dict[str, int] = {opt: 0 for opt in (self._poll_dlg.options_list or [])}
+                    for _, (_, choices) in (self._poll_dlg.votes or {}).items():
+                        for ci in choices:
+                            if 0 <= ci < len(self._poll_dlg.options_list):
+                                opt = self._poll_dlg.options_list[ci]
+                                counts[opt] = counts.get(opt, 0) + 1
+                    self.daily_archive.record(
+                        "poll",
+                        {
+                            "poll_id": poll_id,
+                            "question": self._poll_dlg.ed_q.text().strip() if hasattr(self._poll_dlg, "ed_q") else "",
+                            "options": list(self._poll_dlg.options_list or []),
+                            "results": counts,
+                            "total_votes": len(self._poll_dlg.votes or {}),
+                        },
+                    )
+                except Exception:
+                    pass
 
         self._poll_dlg = PollDialog(
             _launch,
@@ -2990,6 +3020,26 @@ class TeacherMainWindow(QMainWindow):
                     msg_id=msg_id,
                     attachment=attachment,
                 )
+                if hasattr(self, "daily_archive"):
+                    att_path = ""
+                    if attachment and attachment.get("file_id") and hasattr(self, "http_srv"):
+                        cp = self.http_srv.get_chat_file_path(str(attachment["file_id"]))
+                        if cp is not None:
+                            att_path = str(cp)
+                    self.daily_archive.record(
+                        "class_chat",
+                        {
+                            "role": "student",
+                            "sender": teacher_disp or my_name,
+                            "text": text,
+                            "filename": attachment["filename"] if attachment else "",
+                            "size": int(attachment.get("size") or 0) if attachment else 0,
+                            "file_id": attachment["file_id"] if attachment else "",
+                            "path": att_path,
+                        },
+                        ts=ts_val,
+                        event_id=msg_id,
+                    )
                 quota_after = self._class_chat_quota_locked(my_oid, now=now_t)
 
             teacher_entry = dict(entry)
@@ -3234,6 +3284,8 @@ class TeacherMainWindow(QMainWindow):
             sender_name="老师",
             msg_id=msg_id,
         )
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record("class_chat", {"role": "teacher", "sender": "老师", "text": txt}, ts=ts_val, event_id=msg_id)
         self._append_teacher_class_chat_bubble(entry, auto_scroll=True)
         self.ctrl_sender.send(
             "GROUP_CHAT_MSG",
@@ -3281,6 +3333,22 @@ class TeacherMainWindow(QMainWindow):
                         msg_id=msg_id,
                         attachment=att,
                     )
+                    if hasattr(self, "daily_archive"):
+                        self.daily_archive.record(
+                            "class_chat",
+                            {
+                                "role": "teacher",
+                                "sender": "老师",
+                                "text": "",
+                                "filename": meta["filename"],
+                                "size": int(meta["size"]),
+                                "file_id": meta["file_id"],
+                                "src_path": str(fpath.resolve()),
+                                "cached_path": str(meta.get("local_path") or ""),
+                            },
+                            ts=ts_val,
+                            event_id=msg_id,
+                        )
                     self.ctrl_sender.send(
                         "GROUP_CHAT_MSG",
                         ["ALL"],
@@ -3536,6 +3604,8 @@ class TeacherMainWindow(QMainWindow):
             self.ctrl_sender.send("SHOW_MSG", targets, repeat=2, text=dlg.message_text)
             short = (dlg.message_text[:30] + "…") if len(dlg.message_text) > 30 else dlg.message_text
             self._log(f"已发消息给【{scope}】：{short}")
+            if hasattr(self, "daily_archive"):
+                self.daily_archive.record("broadcast_msg", {"scope": scope, "text": dlg.message_text})
 
     def _open_target_dialog(self, targets_override: list[str] | None = None):
         targets = targets_override if isinstance(targets_override, list) else self._get_targets()
@@ -3557,6 +3627,8 @@ class TeacherMainWindow(QMainWindow):
         else:
             self.ctrl_sender.send("RUN_CMD", targets, repeat=2, cmdline=dlg.value)
             self._log(f"已向【{scope}】下发命令：{dlg.value}")
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record("open_target", {"mode": dlg.mode, "scope": scope, "value": dlg.value})
 
     def _update_media_buttons(self):
         self.cast_btn.setProperty("active", "true" if self.media.is_casting else "false")
@@ -3632,6 +3704,25 @@ class TeacherMainWindow(QMainWindow):
         self._log(
             f"开始分发：{meta['title']}（{meta['total_files']} 个文件，{format_bytes(meta['total_bytes'])}）-> {scope}"
         )
+        if hasattr(self, "daily_archive"):
+            arch_files = []
+            for rel_posix, fpath in sel_dlg.file_entries[:200]:
+                try:
+                    sz = int(Path(fpath).stat().st_size)
+                except Exception:
+                    sz = 0
+                arch_files.append({"rel": str(rel_posix), "path": str(Path(fpath).resolve()), "size": sz})
+            self.daily_archive.record(
+                "distribute_files",
+                {
+                    "tid": tid,
+                    "title": meta["title"],
+                    "scope": scope,
+                    "total_files": meta["total_files"],
+                    "total_bytes": meta["total_bytes"],
+                    "files": arch_files,
+                },
+            )
 
         prog_dlg = FileTransferProgressDialog(
             tid,
@@ -3867,9 +3958,13 @@ class TeacherMainWindow(QMainWindow):
         if val.startswith(("http://", "https://")):
             self.ctrl_sender.send("OPEN_URL", targets, repeat=2, url=val)
             self._log(f"已推送网址：{val}")
+            if hasattr(self, "daily_archive"):
+                self.daily_archive.record("open_target", {"mode": "url", "scope": "全班" if targets == ["ALL"] else f"{len(targets)} 台学生", "value": val})
         else:
             self.ctrl_sender.send("RUN_CMD", targets, repeat=2, cmdline=val)
             self._log(f"已下发远程命令：{val}")
+            if hasattr(self, "daily_archive"):
+                self.daily_archive.record("open_target", {"mode": "cmd", "scope": "全班" if targets == ["ALL"] else f"{len(targets)} 台学生", "value": val})
 
     def _find_student_installer(self) -> Path | None:
         from common.protocol import get_app_root
@@ -4791,6 +4886,8 @@ class TeacherMainWindow(QMainWindow):
         disp_name = self._resolve_student_name(ip, raw_name)
         entry = self.chat_store.append(peer_key, "student", text, ts=ts, sender_name=disp_name)
         self._log(f"[学生消息] {disp_name} ({ip})：{text}")
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record("student_dm", {"role": "student", "sender": disp_name, "peer": peer_key, "text": text}, ts=ts, event_id=entry["id"])
 
         # If full chat dialog is already open for this student, append live & clear unread
         dlg = self._chat_dlgs.get(peer_key)
@@ -4889,6 +4986,8 @@ class TeacherMainWindow(QMainWindow):
         if dlg is not None and dlg.isVisible():
             dlg.append_message(entry)
         self._log(f"[回复学生] -> {disp_name} ({target_ip})：{clean}")
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record("student_dm", {"role": "teacher", "sender": "老师", "peer": disp_name, "text": clean}, ts=now_ts, event_id=entry["id"])
 
     def _on_student_updated(self, info: dict):
         ip = info["ip"]
@@ -5252,6 +5351,13 @@ class TeacherMainWindow(QMainWindow):
 
     def _on_file_uploaded(self, student: str, path_str: str):
         self._log(f"收到作业 [{student}]：{Path(path_str).name}（目录：{self.homework_dir}）")
+        if hasattr(self, "daily_archive"):
+            p = Path(path_str)
+            try:
+                sz = int(p.stat().st_size) if p.exists() else 0
+            except Exception:
+                sz = 0
+            self.daily_archive.record("homework_upload", {"student": student, "filename": p.name, "path": str(p), "size": sz})
 
     def _refresh_status_bar(self):
         parts = []
@@ -5313,6 +5419,8 @@ class TeacherMainWindow(QMainWindow):
             self._log(f"录屏已达 {lim} MB 自动分段上限，已保存：{old_name} ({mb:.1f} MB)，自动开启第 {self._rec_seg_index} 段：{new_name}")
         else:
             self._log(f"录屏分段已安全保存：{old_name} ({mb:.1f} MB)，已无缝续接第 {self._rec_seg_index} 段：{new_name}")
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record("recording", {"path": str(old_p), "filename": old_name, "size_bytes": int(total_b)})
 
     def _on_media_recovered(self, msg: str):
         self._update_keep_awake()

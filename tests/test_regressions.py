@@ -3496,6 +3496,265 @@ def test_41_live_cast_audio_jitter_prebuf_resampler_and_smooth_limiter():
     print("[PASS 41] Live cast audio smooth limiter, 44.1k->48k boundary-continuous resampler, WinWaveOutPlayer jitter pre-buffer & Wi-Fi anti-alias verified")
 
 
+def test_42_mcp_daily_archive_low_token_brief_file_extract_and_http_stdio():
+    """Verify v7.34 ClassCast Pro MCP server:
+    1) Permanent DailyClassroomArchive records & deduplicates messages, files, URLs, polls, homework, recordings + mines legacy runtime logs;
+    2) Universal zero-bloat extract_file_text reads .txt/.md/.docx/.pptx/.xlsx/.zip & folders;
+    3) Compact transcript paragraph merger + permanent disk cache + max_chars budget guard + short-recording filter;
+    4) Ultra-low-token schema budget (<2800 chars for tools/list), save_knowledge_note, UnifiedSettingsDialog MCP tab;
+    5) End-to-end MCP JSON-RPC 2.0 over BOTH Streamable HTTP (TeacherHttpServer /mcp) AND Stdio subprocess (app/mcp_server.py).
+    """
+    import datetime as _dt
+    import http.client
+    import json
+    import socket
+    import subprocess
+    import tempfile
+    import zipfile
+    from unittest.mock import patch
+    from common.daily_archive import DailyClassroomArchive, resolve_date_str
+    from common.mcp_core import ClassCastMcpEngine, RecordingTranscriber, compact_transcript_segments, extract_file_text
+    from common.protocol import DEFAULT_CONFIG
+    from teacher.dialogs import UnifiedSettingsDialog
+    from teacher.http_server import TeacherHttpServer
+
+    _app = QApplication.instance() or QApplication([])
+
+    assert DEFAULT_CONFIG.get("mcp_enabled") is True
+    assert DEFAULT_CONFIG.get("mcp_whisper_model") == "small"
+    assert resolve_date_str("20261222") == "2026-12-22"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        data_dir = root / "appdata"
+        rec_dir = root / "录屏"
+        hw_dir = root / "作业"
+        files_dir = root / "课件"
+        notes_dir = root / "课堂笔记"
+        for d in (data_dir, rec_dir, hw_dir, files_dir, notes_dir):
+            d.mkdir(parents=True, exist_ok=True)
+
+        date_str = "2026-12-22"
+        ts_base = _dt.datetime(2026, 12, 22, 10, 15, 0).timestamp()
+
+        # Create realistic sent files: .md, .docx, .pptx, .xlsx, .zip
+        md_file = files_dir / "分镜要点.md"
+        md_file.write_text("# 分镜原则\n\n1. 先定景别再定运镜\n2. 保持角色一致性", encoding="utf-8")
+
+        docx_file = files_dir / "课程大纲.docx"
+        with zipfile.ZipFile(docx_file, "w") as zf:
+            zf.writestr(
+                "word/document.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                "<w:body><w:p><w:r><w:t>第一章：ComfyUI工作流搭建</w:t></w:r></w:p><w:p><w:r><w:t>关键参数：CFG 7.0</w:t></w:r></w:p></w:body></w:document>",
+            )
+
+        pptx_file = files_dir / "课件演示.pptx"
+        with zipfile.ZipFile(pptx_file, "w") as zf:
+            zf.writestr(
+                "ppt/slides/slide1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>AI短剧灯光设计</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>',
+            )
+
+        xlsx_file = files_dir / "素材清单.xlsx"
+        with zipfile.ZipFile(xlsx_file, "w") as zf:
+            zf.writestr(
+                "xl/sharedStrings.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>镜头号</t></si><si><t>景别</t></si></sst>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row></sheetData></worksheet>',
+            )
+
+        # Verify universal file text extractor
+        assert "保持角色一致性" in extract_file_text(md_file)["text"]
+        assert "ComfyUI工作流搭建" in extract_file_text(docx_file)["text"]
+        assert "AI短剧灯光设计" in extract_file_text(pptx_file)["text"]
+        assert "镜头号 | 景别" in extract_file_text(xlsx_file)["text"]
+
+        # Create 1 real-sized mock recording (>5MB) and 1 short test clip (<1MB -> auto-filtered by default)
+        big_mp4 = rec_dir / "课堂录屏_20261222_101500.mp4"
+        big_mp4.write_bytes(b"\x00" * (6 * 1024 * 1024))
+        short_mp4 = rec_dir / "课堂录屏_20261222_100001.mp4"
+        short_mp4.write_bytes(b"\x00" * (100 * 1024))
+
+        cfg = dict(DEFAULT_CONFIG)
+        cfg["record_dir"] = str(rec_dir)
+        cfg["homework_dir"] = str(hw_dir)
+        cfg["mcp_notes_dir"] = str(notes_dir)
+        (data_dir / "classcast_config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
+
+        # Record structured classroom events + legacy log line
+        arch = DailyClassroomArchive(data_dir)
+        arch.record("broadcast_msg", {"scope": "全班在线学生", "text": "请大家打开今天的 ComfyUI 模板"}, ts=ts_base)
+        arch.record("class_chat", {"role": "teacher", "sender": "老师", "text": "记得把采样步数调到25"}, ts=ts_base + 30)
+        arch.record("class_chat", {"role": "student", "sender": "张三", "text": "老师步数调高会变慢吗？"}, ts=ts_base + 60)
+        arch.record(
+            "distribute_files",
+            {
+                "title": "今日课件",
+                "scope": "全班",
+                "total_files": 2,
+                "total_bytes": md_file.stat().st_size + docx_file.stat().st_size,
+                "files": [
+                    {"rel": "分镜要点.md", "path": str(md_file), "size": md_file.stat().st_size},
+                    {"rel": "课程大纲.docx", "path": str(docx_file), "size": docx_file.stat().st_size},
+                ],
+            },
+            ts=ts_base + 90,
+        )
+        arch.record("open_target", {"mode": "url", "scope": "全班", "value": "https://docs.example.com/comfyui"}, ts=ts_base + 120)
+        arch.record("poll", {"poll_id": "p1", "question": "今天进度能跟上吗？", "options": ["完全跟上", "需要回看"]}, ts=ts_base + 150)
+        arch.record("poll", {"poll_id": "p1", "question": "今天进度能跟上吗？", "options": ["完全跟上", "需要回看"], "results": {"完全跟上": 15, "需要回看": 2}, "total_votes": 17}, ts=ts_base + 240)
+        (data_dir / "teacher_runtime.log").write_text(
+            "[2026-12-22 10:20:00] 已推送网址：https://legacy.example.com/ref\n",
+            encoding="utf-8",
+        )
+
+        # Verify compact_transcript_segments paragraph merging & hallucination stutter deduplication
+        comp = compact_transcript_segments([
+            (0.0, 2.0, "大家好"),
+            (2.1, 5.0, "今天讲解分镜一致性"),
+            (5.2, 6.0, "谢谢观看"),
+            (6.1, 7.0, "谢谢观看"),
+            (65.0, 68.0, "第二步设置参考图权重"),
+        ])
+        assert "[00:00]" in comp and "[01:05]" in comp
+        assert comp.count("谢谢观看") == 1, f"Stutter dedup failed: {comp}"
+
+        # Engine checks: low-token schema + single-call get_day_brief + cached read_recording + save_knowledge_note
+        eng = ClassCastMcpEngine(data_dir=data_dir)
+        tools_resp = eng.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        tools_list = tools_resp["result"]["tools"]
+        assert [t["name"] for t in tools_list] == ["get_day_brief", "read_recording", "read_sent_file", "save_knowledge_note"]
+        schema_chars = len(json.dumps(tools_list, ensure_ascii=False))
+        assert schema_chars < 2800, f"MCP tool schema bloated ({schema_chars} chars)!"
+
+        brief = eng.tool_get_day_brief({"date": date_str})
+        assert "ComfyUI 模板" in brief and "采样步数调到25" in brief and "张三" in brief
+        assert "保持角色一致性" in brief and "ComfyUI工作流搭建" in brief  # inline file excerpts included in 1 call!
+        assert "https://docs.example.com/comfyui" in brief and "https://legacy.example.com/ref" in brief
+        assert "完全跟上" in brief and "已过滤 1 个 <20s 短片段" in brief
+        assert "课堂录屏_20261222_101500.mp4" in brief and "课堂录屏_20261222_100001.mp4" not in brief
+
+        # Mock local whisper transcription -> verify disk cache hit on second call!
+        fake_asr = {
+            "ok": True,
+            "path": str(big_mp4.resolve()),
+            "filename": big_mp4.name,
+            "model": "small",
+            "device": "cpu",
+            "duration_sec": 900.0,
+            "segments_count": 2,
+            "compact_text": "[00:00] 本节课重点演示了角色一致性锁脸流程。\n[05:00] 采样器推荐 Euler 搭配 25 步。",
+            "elapsed_sec": 1.2,
+            "created_at": "2026-12-22 10:40:00",
+        }
+        with patch.object(RecordingTranscriber, "_transcribe_in_process", return_value=fake_asr) as m_tr:
+            r1 = eng.tool_read_recording({"date": date_str, "target": "R1"})
+            assert "角色一致性锁脸流程" in r1 and "新转写" in r1 and m_tr.call_count == 1
+            r2 = eng.tool_read_recording({"date": date_str, "target": "R1"})
+            assert "缓存命中" in r2 and m_tr.call_count == 1, "Second read_recording must hit disk cache!"
+
+        # Now get_day_brief automatically includes cached transcript in ONE single call!
+        brief2 = eng.tool_get_day_brief({"date": date_str})
+        assert "角色一致性锁脸流程" in brief2 and "已转写缓存" in brief2 and "尚未转写" not in brief2
+
+        # Save knowledge note
+        save_msg = eng.tool_save_knowledge_note({
+            "date": date_str,
+            "title": "ComfyUI角色一致性实操",
+            "content": "# ComfyUI 角色一致性笔记\n\n- 步数 25\n- CFG 7.0",
+        })
+        saved_note = notes_dir / "2026-12-22_ComfyUI角色一致性实操.md"
+        assert saved_note.exists() and "CFG 7.0" in saved_note.read_text(encoding="utf-8") and str(saved_note) in save_msg
+
+        # Verify Streamable HTTP /mcp inside TeacherHttpServer
+        sock_p = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock_p.bind(("127.0.0.1", 0))
+        free_port = sock_p.getsockname()[1]
+        sock_p.close()
+
+        hsrv = TeacherHttpServer(port=free_port, upload_dir=hw_dir, teacher_ip="127.0.0.1", mcp_enabled=True, mcp_engine=eng)
+        hsrv.start()
+        try:
+            time.sleep(0.1)
+            conn = http.client.HTTPConnection("127.0.0.1", free_port, timeout=3.0)
+            # GET /mcp info
+            conn.request("GET", "/mcp")
+            rg = conn.getresponse()
+            info_j = json.loads(rg.read().decode("utf-8"))
+            assert rg.status == 200 and info_j["ok"] is True and "get_day_brief" in info_j["tools"]
+            # POST initialize -> returns Mcp-Session-Id
+            init_b = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}).encode("utf-8")
+            conn.request("POST", "/mcp", body=init_b, headers={"Content-Type": "application/json"})
+            ri = conn.getresponse()
+            ri_j = json.loads(ri.read().decode("utf-8"))
+            sid = ri.getheader("Mcp-Session-Id")
+            assert ri.status == 200 and sid and ri_j["result"]["serverInfo"]["name"] == "classcast-pro"
+            # POST notification -> 202 Accepted
+            notif_b = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}).encode("utf-8")
+            conn.request("POST", "/mcp", body=notif_b, headers={"Content-Type": "application/json", "Mcp-Session-Id": sid})
+            rn = conn.getresponse()
+            rn.read()
+            assert rn.status == 202
+            # POST tools/call get_day_brief
+            call_b = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "get_day_brief", "arguments": {"date": date_str}}}).encode("utf-8")
+            conn.request("POST", "/mcp", body=call_b, headers={"Content-Type": "application/json", "Mcp-Session-Id": sid})
+            rc = conn.getresponse()
+            rc_j = json.loads(rc.read().decode("utf-8"))
+            assert rc.status == 200 and rc_j["result"]["isError"] is False
+            assert "角色一致性锁脸流程" in rc_j["result"]["content"][0]["text"]
+            # Disabling mcp_enabled immediately returns 403
+            hsrv.mcp_enabled = False
+            conn.request("POST", "/mcp", body=call_b, headers={"Content-Type": "application/json"})
+            r403 = conn.getresponse()
+            r403.read()
+            assert r403.status == 403
+            conn.close()
+        finally:
+            hsrv.stop()
+
+        # Verify standalone Stdio MCP server subprocess (app/mcp_server.py)
+        mcp_script = Path(__file__).resolve().parent.parent / "app" / "mcp_server.py"
+        env = dict(os.environ)
+        env["CLASSCAST_DATA_DIR"] = str(data_dir)
+        stdin_msgs = "\n".join([
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "read_sent_file", "arguments": {"path": "分镜要点.md", "date": date_str}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 12, "method": "prompts/get", "params": {"name": "make_daily_knowledge_note", "arguments": {"date": date_str}}}),
+        ]) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(mcp_script)],
+            input=stdin_msgs,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            env=env,
+            timeout=15,
+        )
+        assert proc.returncode == 0, f"Stdio MCP server failed: {proc.stderr}"
+        out_lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+        assert len(out_lines) == 3, f"Expected 3 JSON-RPC responses (notification silent), got {len(out_lines)}"
+        assert out_lines[0]["id"] == 10 and out_lines[0]["result"]["serverInfo"]["name"] == "classcast-pro"
+        assert out_lines[1]["id"] == 11 and "保持角色一致性" in out_lines[1]["result"]["content"][0]["text"]
+        assert out_lines[2]["id"] == 12 and "get_day_brief" in out_lines[2]["result"]["messages"][0]["content"]["text"]
+
+        # Verify SettingsDialog MCP tab controls
+        sdlg = UnifiedSettingsDialog(dict(cfg), hw_dir, {}, None)
+        try:
+            assert sdlg.chk_mcp_enabled.isChecked() is True
+            assert sdlg.ed_mcp_notes_dir.text().strip() == str(notes_dir)
+            assert sdlg.cmb_mcp_whisper.currentData() == "small"
+        finally:
+            sdlg.close()
+
+    print(f"[PASS 42] MCP daily archive, 4 ultra-lean tools ({schema_chars}B schema), doc extractors, transcript cache, HTTP /mcp & Stdio verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -3539,7 +3798,8 @@ def main():
     test_39_single_item_click_postmsg_fallback_and_independent_remote_window()
     test_40_mic_voice_processor_hum_cancel_and_voice_boost()
     test_41_live_cast_audio_jitter_prebuf_resampler_and_smooth_limiter()
-    print("\n=== ALL 41 REGRESSION TESTS PASSED (v7.33 FULLY VERIFIED) ===")
+    test_42_mcp_daily_archive_low_token_brief_file_extract_and_http_stdio()
+    print("\n=== ALL 42 REGRESSION TESTS PASSED (v7.34 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -83,11 +83,16 @@ class TeacherHttpServer:
         upload_dir: Optional[Path] = None,
         channel: int = 1,
         teacher_ip: str = "",
+        mcp_enabled: bool = True,
+        mcp_engine=None,
     ):
         self.port = port
         self.channel = max(1, min(32, int(channel or 1)))
         self._channel_redirect: Optional[tuple[int, int, float]] = None
         self.teacher_ip = (teacher_ip or "").strip()
+        self.mcp_enabled = bool(mcp_enabled)
+        self._mcp_engine = mcp_engine
+        self._mcp_sessions: set[str] = set()
         self.on_student_update = on_student_update
         self.on_file_uploaded = on_file_uploaded
         self.on_poll_vote = on_poll_vote
@@ -146,8 +151,14 @@ class TeacherHttpServer:
         self._rev_audio_qs: dict[str, set[queue.Queue]] = {}  # ip -> set of PCM subscriber queues
         self._server: Optional[ThreadingHTTPServer] = None
 
+    def _get_mcp_engine(self):
+        if self._mcp_engine is None:
+            from common.mcp_core import ClassCastMcpEngine
+            self._mcp_engine = ClassCastMcpEngine()
+        return self._mcp_engine
+
     def _load_and_prune_chat_attachments(self) -> None:
-        """Load recent (<24h) student chat attachments and prune expired ones."""
+        """Load recent (<7d) chat attachments so MCP knowledge notes can still read recent files."""
         now = time.time()
         try:
             for p in self.chat_attach_dir.iterdir():
@@ -155,7 +166,7 @@ class TeacherHttpServer:
                     continue
                 try:
                     st = p.stat()
-                    if now - st.st_mtime > 24 * 3600:
+                    if now - st.st_mtime > 7 * 24 * 3600:
                         p.unlink(missing_ok=True)
                         continue
                     name = p.name
@@ -727,8 +738,66 @@ class TeacherHttpServer:
             def log_message(self, format, *args):
                 pass
 
+            def _send_mcp_cors(self):
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
+                self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
+
+            def do_OPTIONS(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/mcp":
+                    self.send_response(204)
+                    self._send_mcp_cors()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_DELETE(self):
+                parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/mcp":
+                    sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+                    if sid:
+                        parent._mcp_sessions.discard(sid)
+                    self.send_response(204)
+                    self._send_mcp_cors()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
+                if parsed.path == "/mcp":
+                    if not parent.mcp_enabled:
+                        err_b = b'{"error":"MCP endpoint disabled in settings"}'
+                        self.send_response(403)
+                        self._send_mcp_cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                        return
+                    info_b = json.dumps({
+                        "ok": True,
+                        "name": "classcast-pro",
+                        "transport": "streamable-http",
+                        "endpoint": "/mcp",
+                        "tools": [t["name"] for t in parent._get_mcp_engine().TOOLS],
+                    }, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self._send_mcp_cors()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(info_b)))
+                    self.end_headers()
+                    self.wfile.write(info_b)
+                    return
+
                 if parsed.path == "/api/ping":
                     body = b"OK"
                     self.send_response(200)
@@ -1214,6 +1283,68 @@ class TeacherHttpServer:
             def do_POST(self):
                 parsed = urllib.parse.urlparse(self.path)
                 length = int(self.headers.get("Content-Length", "0"))
+
+                if parsed.path == "/mcp":
+                    if not parent.mcp_enabled:
+                        err_b = b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"MCP endpoint disabled"}}'
+                        self.send_response(403)
+                        self._send_mcp_cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                        return
+                    body = self.rfile.read(length) if length > 0 else b""
+                    try:
+                        payload = json.loads(body.decode("utf-8"))
+                    except Exception as exc:
+                        err_b = json.dumps(
+                            {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}},
+                            ensure_ascii=False,
+                        ).encode("utf-8")
+                        self.send_response(400)
+                        self._send_mcp_cors()
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                        return
+
+                    eng = parent._get_mcp_engine()
+                    sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+                    if isinstance(payload, list):
+                        resps = [r for r in (eng.handle_jsonrpc(it) for it in payload) if r is not None]
+                        if not resps:
+                            self.send_response(202)
+                            self._send_mcp_cors()
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        out_b = json.dumps(resps, ensure_ascii=False).encode("utf-8")
+                    else:
+                        if isinstance(payload, dict) and payload.get("method") == "initialize" and not sid:
+                            sid = uuid.uuid4().hex
+                            parent._mcp_sessions.add(sid)
+                        resp = eng.handle_jsonrpc(payload)
+                        if resp is None:
+                            self.send_response(202)
+                            self._send_mcp_cors()
+                            if sid:
+                                self.send_header("Mcp-Session-Id", sid)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        out_b = json.dumps(resp, ensure_ascii=False).encode("utf-8")
+
+                    self.send_response(200)
+                    self._send_mcp_cors()
+                    if sid:
+                        self.send_header("Mcp-Session-Id", sid)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(out_b)))
+                    self.end_headers()
+                    self.wfile.write(out_b)
+                    return
 
                 if parsed.path == "/api/heartbeat":
                     body = self.rfile.read(length)

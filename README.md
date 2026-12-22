@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.33-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
+[![Version](https://img.shields.io/badge/Version-v7.34-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
@@ -59,6 +59,15 @@
 - **大文件与整个文件夹流式分发（支持拖拽上传）**（支持多 GB 文件、直接拖入文件/文件夹、双端实时进度与速率显示）及 **收作业**。
 - **离线/关机卡片持久化 + Wake-on-LAN 远程开机**、**立即/10 秒倒计时关机与重启**。
 - **一键跨版本远程更新学生端**（分批限流直推 + 自动绕过系统代理 + 跨版本通用兼容通道 + 40 秒未升级自动补发）；原生 C# 安装程序强制目录隔离 + 白名单安全卸载（绝不误删用户文件）。
+
+### 5. AI 课堂知识笔记 MCP 接口（极简低 Token · 支持 HTTP 与离线 Stdio）
+- **永久课堂每日归档**：教师端自动按天永久归档发送的消息、班级聊天、师生问答、推送网址/文件夹、分发文件清单、课堂投票、作业与录屏（并兼容回溯历史日志与录屏目录）。
+- **4 个极简低 Token 工具**（总 Schema 仅 ~500 Tokens，2 步生成完整知识笔记）：
+  1. `get_day_brief`：一次拉取某天精炼 Markdown 汇总（消息 + 问答 + 网址 + 投票 + 文件正文摘录 + 已缓存录屏文稿）。
+  2. `read_recording`：免费本地 `faster-whisper` 语音转写 + 60 秒段落压缩 + 永久磁盘缓存（较直传视频节省 **95%+ Token**，支持按需提取场景变化关键帧路径）。
+  3. `read_sent_file`：原生解析 `.txt/.md/.pdf/.docx/.pptx/.xlsx/代码/.zip` 及文件夹清单。
+  4. `save_knowledge_note`：将整理好的 Markdown 笔记一键保存到 `课堂笔记/YYYY-MM-DD_标题.md`。
+- **双通道零配置接入**：教师端运行中直接提供 Streamable HTTP 接口 `http://127.0.0.1:12345/mcp`；同时提供独立离线 Stdio 服务 `python app/mcp_server.py`（教师端未打开也可供 Antigravity / Claude Desktop / Cursor / Dify / n8n 等 Agent 调用）。
 
 ---
 

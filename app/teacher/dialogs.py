@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.daily_archive import get_default_notes_dir
 from common.flip_card import FlipCardWidget
 from common.platform_utils import IS_MAC, open_path_in_os
 from common.protocol import (
@@ -99,6 +100,7 @@ class UnifiedSettingsDialog(QDialog):
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_general_tab(), "班级频道与常规")
         self.tabs.addTab(self._build_record_tab(), "录屏设置")
+        self.tabs.addTab(self._build_mcp_tab(), "AI 笔记 MCP")
         self.tabs.addTab(self._build_system_tab(), "权限与开机自启")
         self.tabs.addTab(self._build_av_tab(), "macOS 权限与音频指引" if IS_MAC else "防误报指引")
         root.addWidget(self.tabs, 1)
@@ -332,6 +334,121 @@ class UnifiedSettingsDialog(QDialog):
         lay.addLayout(form)
         lay.addStretch()
         return w
+
+    def _build_mcp_tab(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(12)
+
+        form = QFormLayout()
+        form.setSpacing(12)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        self.chk_mcp_enabled = QCheckBox("开启内置 Streamable HTTP MCP 接口（供外部 Agent 一键读取课堂内容与录屏）")
+        self.chk_mcp_enabled.setChecked(bool(self.cfg.get("mcp_enabled", True)))
+        form.addRow("MCP 接口：", self.chk_mcp_enabled)
+
+        port = int(self.cfg.get("http_port", 12345))
+        http_url = f"http://127.0.0.1:{port}/mcp"
+        url_row = QHBoxLayout()
+        self.ed_mcp_url = QLineEdit(http_url)
+        self.ed_mcp_url.setReadOnly(True)
+        btn_cp_url = QPushButton("复制地址")
+        btn_cp_url.clicked.connect(lambda: self._copy_text_feedback(http_url, "已复制 HTTP MCP 地址"))
+        url_row.addWidget(self.ed_mcp_url, 1)
+        url_row.addWidget(btn_cp_url)
+        form.addRow("HTTP 地址：", url_row)
+
+        notes_row = QHBoxLayout()
+        self.ed_mcp_notes_dir = QLineEdit(str(get_default_notes_dir(self.cfg)))
+        btn_n_browse = QPushButton("浏览...")
+        btn_n_browse.clicked.connect(self._browse_mcp_notes_dir)
+        btn_n_open = QPushButton("打开目录")
+        btn_n_open.clicked.connect(self._open_mcp_notes_dir)
+        notes_row.addWidget(self.ed_mcp_notes_dir, 1)
+        notes_row.addWidget(btn_n_browse)
+        notes_row.addWidget(btn_n_open)
+        form.addRow("笔记目录：", notes_row)
+
+        self.cmb_mcp_whisper = QComboBox()
+        for m_key, m_lbl in [
+            ("small", "small（推荐 · 中文精准与速度平衡，本地免费转写）"),
+            ("base", "base（极速模式 · 转写最快，体积小）"),
+            ("medium", "medium（高精度模式 · 适合专业术语密集课程）"),
+        ]:
+            self.cmb_mcp_whisper.addItem(m_lbl, m_key)
+        cur_wm = str(self.cfg.get("mcp_whisper_model", "small") or "small")
+        w_idx = self.cmb_mcp_whisper.findData(cur_wm)
+        self.cmb_mcp_whisper.setCurrentIndex(w_idx if w_idx >= 0 else 0)
+        form.addRow("语音转写模型：", self.cmb_mcp_whisper)
+
+        lay.addLayout(form)
+
+        card = QFrame()
+        card.setObjectName("Card")
+        cl = QVBoxLayout(card)
+        cl.setSpacing(8)
+        info = QLabel(
+            "<b>极简低 Token 接入说明（仅 4 个核心工具，2 步即可生成当天知识笔记）：</b><br>"
+            "1. <b>get_day_brief</b>：一次拉取某天消息、问答、网址、投票、发送文件正文摘录与录屏缓存文稿。<br>"
+            "2. <b>read_recording / read_sent_file</b>：本地免费 Whisper 语音转写并永久缓存（较直传视频省 95%+ Token）。<br>"
+            "3. <b>save_knowledge_note</b>：直接将生成的 Markdown 笔记落盘到上方「笔记目录」。"
+        )
+        info.setWordWrap(True)
+        info.setStyleSheet("font-size: 12px; line-height: 1.55;")
+        cl.addWidget(info)
+
+        cp_row = QHBoxLayout()
+        btn_cp_http = QPushButton("复制 HTTP 接入配置 JSON")
+        btn_cp_http.setObjectName("PrimaryBtn")
+        btn_cp_http.clicked.connect(self._copy_mcp_http_snippet)
+        btn_cp_stdio = QPushButton("复制离线 Stdio 配置 JSON")
+        btn_cp_stdio.clicked.connect(self._copy_mcp_stdio_snippet)
+        cp_row.addWidget(btn_cp_http)
+        cp_row.addWidget(btn_cp_stdio)
+        cp_row.addStretch()
+        cl.addLayout(cp_row)
+        lay.addWidget(card)
+        lay.addStretch()
+        return w
+
+    def _copy_text_feedback(self, text: str, title: str):
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+        QMessageBox.information(self, title, "已复制到剪贴板，可直接粘贴到其他 Agent 的 mcp_config.json 中使用。")
+
+    def _copy_mcp_http_snippet(self):
+        import json as _json
+        port = int(self.cfg.get("http_port", 12345))
+        snippet = _json.dumps(
+            {"mcpServers": {"classcast-pro": {"url": f"http://127.0.0.1:{port}/mcp"}}},
+            ensure_ascii=False,
+            indent=2,
+        )
+        self._copy_text_feedback(snippet, "已复制 HTTP MCP 配置")
+
+    def _copy_mcp_stdio_snippet(self):
+        import json as _json
+        mcp_py = str((Path(__file__).resolve().parent.parent / "mcp_server.py"))
+        py_exe = sys.executable if not getattr(sys, "frozen", False) else "python"
+        snippet = _json.dumps(
+            {"mcpServers": {"classcast-pro": {"command": py_exe, "args": [mcp_py]}}},
+            ensure_ascii=False,
+            indent=2,
+        )
+        self._copy_text_feedback(snippet, "已复制离线 Stdio MCP 配置")
+
+    def _browse_mcp_notes_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "选择课堂知识笔记保存目录", self.ed_mcp_notes_dir.text().strip() or str(Path.home()))
+        if d:
+            self.ed_mcp_notes_dir.setText(d)
+
+    def _open_mcp_notes_dir(self):
+        p = Path(self.ed_mcp_notes_dir.text().strip() or str(get_default_notes_dir(self.cfg)))
+        p.mkdir(parents=True, exist_ok=True)
+        open_path_in_os(p)
 
     def _build_system_tab(self) -> QWidget:
         w = QWidget()
@@ -587,6 +704,9 @@ class UnifiedSettingsDialog(QDialog):
         self.cfg["loopback_device"] = draft["loopback_device"]
         self.cfg["mic_device"] = draft["mic_device"]
         self.cfg["mic_denoise_boost"] = bool(self.chk_mic_denoise.isChecked())
+        self.cfg["mcp_enabled"] = bool(self.chk_mcp_enabled.isChecked())
+        self.cfg["mcp_notes_dir"] = self.ed_mcp_notes_dir.text().strip()
+        self.cfg["mcp_whisper_model"] = str(self.cmb_mcp_whisper.currentData() or "small")
         save_config(self.cfg)
         self.accept()
 
