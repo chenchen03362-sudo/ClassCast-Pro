@@ -13,7 +13,14 @@ RELEASE_ROOT = ROOT / "Release_安装包"
 CSC_EXE = Path(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe")
 
 
-def run_pyinstaller(script: Path, name: str, icon_path: Path, version_file: Path, extra_hidden: list[str]):
+def run_pyinstaller(
+    script: Path,
+    name: str,
+    icon_path: Path,
+    version_file: Path,
+    extra_hidden: list[str],
+    excludes: list[str] | None = None,
+):
     cmd = [
         sys.executable, "-m", "PyInstaller",
         "--noconfirm",
@@ -31,6 +38,8 @@ def run_pyinstaller(script: Path, name: str, icon_path: Path, version_file: Path
     ]
     for h in extra_hidden:
         cmd += ["--hidden-import", h]
+    for ex in (excludes or []):
+        cmd += ["--exclude-module", ex]
     cmd.append(str(script))
     print("Building:", " ".join(cmd))
     subprocess.check_call(cmd)
@@ -113,6 +122,7 @@ def main():
             "teacher.http_server",
             "teacher.remote_viewer",
         ],
+        excludes=["faster_whisper", "ctranslate2", "onnxruntime", "fitz", "pymupdf", "av", "huggingface_hub", "tokenizers"],
     )
     teacher_dir = DIST_ROOT / "ClassCast教师端"
     copy_runtime_assets(teacher_dir, "teacher.ico")
@@ -132,13 +142,12 @@ def main():
             "PIL.ImageGrab",
             "pyaudiowpatch",
             "common.chat_store",
-            "common.daily_archive",
             "common.flip_card",
-            "common.mcp_core",
             "common.platform_utils",
             "common.protocol",
             "common.win_integration",
         ],
+        excludes=["faster_whisper", "ctranslate2", "onnxruntime", "fitz", "pymupdf", "av", "huggingface_hub", "tokenizers"],
     )
     student_dir = DIST_ROOT / "ClassCast学生端"
     copy_runtime_assets(student_dir, "student.ico")
