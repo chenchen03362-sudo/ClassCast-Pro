@@ -3344,7 +3344,7 @@ def test_40_mic_voice_processor_hum_cancel_and_voice_boost():
     out_vox_db = 20.0 * math.log10(float(np.sqrt(np.mean((out_i16[sr * 46 // 10 : sr * 68 // 10, 0] / 32768.0) ** 2))) + 1e-9)
 
     assert (in_sil_db - out_sil_db) >= 28.0, f"Buzz suppression too weak: in={in_sil_db:.1f}dB -> out={out_sil_db:.1f}dB"
-    assert -22.0 <= out_vox_db <= -10.0, f"Speech AGC target missed: out_vox={out_vox_db:.1f}dBFS"
+    assert -24.0 <= out_vox_db <= -12.0, f"Speech AGC target missed: out_vox={out_vox_db:.1f}dBFS"
     assert (out_vox_db - out_sil_db) >= 35.0, f"Output SNR too low: {out_vox_db - out_sil_db:.1f}dB"
 
     # Verify non-480 chunk size handling & stereo output shape
@@ -3369,6 +3369,131 @@ def test_40_mic_voice_processor_hum_cancel_and_voice_boost():
         f"[PASS 40] MicVoiceProcessor verified: buzz {in_sil_db:.1f}->{out_sil_db:.1f} dBFS "
         f"({out_sil_db - in_sil_db:+.1f} dB), speech={out_vox_db:.1f} dBFS, SNR={out_vox_db - out_sil_db:+.1f} dB, {dt_ms:.2f}ms/hop"
     )
+
+
+def test_41_live_cast_audio_jitter_prebuf_resampler_and_smooth_limiter():
+    """Verify v7.33 live cast audio fixes:
+    1) MicVoiceProcessor continuous tanh limiter (zero +28% step jump @ 0.72) + instant peak guard (no clipping bursts);
+    2) WasapiDualAudioFeeder._to_stereo_48k boundary-continuous 44.1k->48k resampling (zero 100Hz seam ticks);
+    3) WinWaveOutPlayer jitter pre-buffer (holds waveOutWrite until prebuf_slots buffered, FIFO ring order, re-primes on underrun, fade-in on latency trim);
+    4) TeacherHttpServer.push_pcm_chunk anti-aliased 48k stereo -> 24k mono Wi-Fi audio downsampler (rejects Nyquist aliasing).
+    """
+    import ctypes
+    import math
+    import queue
+    import numpy as np
+    from common.platform_utils import WinWaveOutPlayer
+    from teacher.media_engine import MicVoiceProcessor, WasapiDualAudioFeeder
+    from teacher.http_server import TeacherHttpServer
+
+    # 1) MicVoiceProcessor smooth limiter & instant peak AGC guard on loud voice bursts
+    sr, hop = 48000, 480
+    proc = MicVoiceProcessor(sample_rate=sr, hop=hop)
+    # Ramp a clean 1 kHz tone smoothly from -20 dBFS to +0 dBFS (crossing 0.72 threshold)
+    n_tot = sr * 2
+    t = np.arange(n_tot, dtype=np.float32) / float(sr)
+    amp = np.linspace(0.05, 0.90, n_tot, dtype=np.float32)
+    tone = amp * np.sin(2.0 * math.pi * 1000.0 * t)
+    in_i16 = np.repeat(np.clip(tone * 32767.0, -32768.0, 32767.0).astype(np.int16)[:, None], 2, axis=1)
+    outs = [proc.process_stereo_i16(in_i16[i : i + hop]) for i in range(0, len(in_i16), hop)]
+    out_f = np.concatenate(outs, axis=0)[:, 0].astype(np.float32) / 32768.0
+    max_pk = float(np.max(np.abs(out_f)))
+    max_step = float(np.max(np.abs(np.diff(out_f))))
+    assert max_pk <= 0.955, f"Limiter exceeded safe ceiling: {max_pk:.4f}"
+    # Clean 1kHz sine at 48kHz has max sample-to-sample diff ~2*pi*1000/48000 = 0.131; a +28% frame step jump would spike >0.35!
+    assert max_step < 0.25, f"Frame-edge limiter discontinuity detected: max_step={max_step:.4f}"
+    assert proc.agc_gain <= 7.0 + 1e-6, f"AGC exceeded conservative 7.0x cap: {proc.agc_gain}"
+
+    # 2) Boundary-continuous 44.1kHz -> 48kHz resampling across consecutive 441-sample blocks
+    n_blocks = 20
+    t44 = np.arange(n_blocks * 441, dtype=np.float32) / 44100.0
+    s44 = (20000.0 * np.sin(2.0 * math.pi * 440.0 * t44)).astype(np.int16)
+    s44_st = np.stack([s44, s44], axis=1)
+    prev_tail = None
+    resampled_chunks = []
+    for b in range(n_blocks):
+        blk = s44_st[b * 441 : (b + 1) * 441]
+        out_blk = WasapiDualAudioFeeder._to_stereo_48k(blk.tobytes(), 2, 44100, 48000, prev_tail=prev_tail)
+        prev_tail = blk[-1:].copy()
+        resampled_chunks.append(out_blk)
+    res_full = np.concatenate(resampled_chunks, axis=0)[:, 0].astype(np.float32)
+    # Check every 480-sample chunk boundary derivative against ideal 440Hz step (20000 * 2*pi*440/48000 ≈ 1152)
+    diffs = np.abs(np.diff(res_full))
+    seam_diffs = [float(diffs[b * 480 - 1]) for b in range(1, n_blocks)]
+    assert max(seam_diffs) < 1350.0, f"44.1k->48k seam tick detected! max_seam_diff={max(seam_diffs):.1f}"
+
+    # 3) WinWaveOutPlayer jitter pre-buffer + FIFO ring order + underrun re-prime + splice fade-in
+    class _FakeHdr(ctypes.Structure):
+        _fields_ = [("dwBufferLength", ctypes.c_uint32), ("dwFlags", ctypes.c_uint32)]
+
+    submitted_slots = []
+    written_payloads = []
+
+    class _FakeWinmm:
+        def waveOutWrite(self, hwo, hdr_ptr, hdr_sz):
+            hdr = ctypes.cast(hdr_ptr, ctypes.POINTER(_FakeHdr)).contents
+            for idx, h in enumerate(player._hdrs):
+                if ctypes.addressof(h) == ctypes.addressof(hdr):
+                    submitted_slots.append(idx)
+                    written_payloads.append(bytes(player._bufs[idx]))
+                    break
+            return 0
+
+    player = WinWaveOutPlayer(sample_rate=48000, channels=2, slot_ms=20, num_slots=12, prebuf_slots=3)
+    player._hwo = ctypes.c_void_p(12345)
+    player._winmm = _FakeWinmm()
+    player._hdr_size = ctypes.sizeof(_FakeHdr)
+    player._bufs = [ctypes.create_string_buffer(player._slot_bytes) for _ in range(player.num_slots)]
+    player._hdrs = [_FakeHdr(dwBufferLength=player._slot_bytes, dwFlags=0) for _ in range(player.num_slots)]
+    player._submitted = [False] * player.num_slots
+
+    slot_pcm = (np.full((player._slot_bytes // 2,), 12000, dtype=np.int16)).tobytes()
+    # Slot 1 & 2 must be held in pre-buffer (0 hardware writes yet!)
+    assert player.write(slot_pcm) is True and len(submitted_slots) == 0
+    assert player.write(slot_pcm) is True and len(submitted_slots) == 0
+    # Slot 3 triggers burst submit of slots 0, 1, 2 in strict FIFO ring order!
+    assert player.write(slot_pcm) is True and submitted_slots == [0, 1, 2]
+    # Simulate hardware underrun: all 3 slots finished (WHDR_DONE set, in_flight == 0)
+    for idx in [0, 1, 2]:
+        player._hdrs[idx].dwFlags |= player.WHDR_DONE
+    assert player._in_flight_count() == 0
+    # Next 2 slots must re-prime (hold back), 3rd submits slots 3, 4, 5!
+    assert player.write(slot_pcm) is True and len(submitted_slots) == 3
+    assert player.write(slot_pcm) is True and len(submitted_slots) == 3
+    assert player.write(slot_pcm) is True and submitted_slots == [0, 1, 2, 3, 4, 5]
+    # Latency overflow trim must apply 2ms fade-in ramp starting at 0 (no DC click!)
+    for idx in [3, 4, 5]:
+        player._hdrs[idx].dwFlags |= player.WHDR_DONE
+    player._priming = False
+    player._pending.extend(slot_pcm * 12)  # exceeds _max_pending -> triggers trim + fade-in
+    submitted_slots.clear()
+    written_payloads.clear()
+    assert player.write(slot_pcm) is True and len(written_payloads) >= 1
+    first_samples = np.frombuffer(written_payloads[0][:16], dtype=np.int16)
+    assert abs(int(first_samples[0])) == 0 and int(first_samples[-1]) > 0, f"Trim splice missing fade-in ramp: {first_samples}"
+
+    # 4) TeacherHttpServer.push_pcm_chunk anti-aliased Wi-Fi 24kHz mono downsampler
+    hs = TeacherHttpServer.__new__(TeacherHttpServer)
+    hs._pcm_lock = threading.Lock()
+    hs._pcm_queues = set()
+    wq = queue.Queue(maxsize=8)
+    hs._wifi_pcm_queues = {wq}
+    # 24 kHz Nyquist alternating signal [+10000, -10000, +10000, -10000, ...] at 48 kHz stereo:
+    # Old naive arr[::2] aliased this into FULL-SCALE +10000 DC! New 2-frame box average cancels it to 0!
+    nyq = np.zeros((480, 2), dtype=np.int16)
+    nyq[0::2, :] = 10000
+    nyq[1::2, :] = -10000
+    hs.push_pcm_chunk(nyq.tobytes())
+    wifi_out = np.frombuffer(wq.get_nowait(), dtype=np.int16)
+    assert len(wifi_out) == 240 and int(np.max(np.abs(wifi_out))) == 0, f"Nyquist aliasing leaked into Wi-Fi audio: max={int(np.max(np.abs(wifi_out)))}"
+
+    # Also verify DC / low-frequency speech signal passes with unity gain
+    dc = np.full((480, 2), 8000, dtype=np.int16)
+    hs.push_pcm_chunk(dc.tobytes())
+    wifi_dc = np.frombuffer(wq.get_nowait(), dtype=np.int16)
+    assert len(wifi_dc) == 240 and int(np.min(wifi_dc)) == 8000 and int(np.max(wifi_dc)) == 8000
+
+    print("[PASS 41] Live cast audio smooth limiter, 44.1k->48k boundary-continuous resampler, WinWaveOutPlayer jitter pre-buffer & Wi-Fi anti-alias verified")
 
 
 def main():
@@ -3413,7 +3538,8 @@ def main():
     test_38_sendinput_5stage_recovery_and_input_diag()
     test_39_single_item_click_postmsg_fallback_and_independent_remote_window()
     test_40_mic_voice_processor_hum_cancel_and_voice_boost()
-    print("\n=== ALL 40 REGRESSION TESTS PASSED (v7.32 FULLY VERIFIED) ===")
+    test_41_live_cast_audio_jitter_prebuf_resampler_and_smooth_limiter()
+    print("\n=== ALL 41 REGRESSION TESTS PASSED (v7.33 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

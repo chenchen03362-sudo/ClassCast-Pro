@@ -7819,9 +7819,10 @@ class PcmAudioPlayer:
 
         try:
             if IS_WIN:
-                # Use native winmm WAVE_MAPPER (zero PortAudio usage!) so stopping cast audio when Teacher
-                # starts remote control NEVER triggers global Pa_Terminate() that kills StudentPcmHub!
-                wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=8)
+                # Use native winmm WAVE_MAPPER (zero PortAudio usage!) with jitter pre-buffer
+                # (60ms LAN / 80ms Wi-Fi) so concurrent 60FPS video bursts never cause audio underrun crackle/buzz!
+                prebuf = 4 if sr <= 24000 else 3
+                wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=12, prebuf_slots=prebuf)
                 if wp.open():
                     win_player = wp
             else:
@@ -7844,7 +7845,8 @@ class PcmAudioPlayer:
                 conn = None
                 try:
                     if IS_WIN and (win_player is None or not win_player.is_open):
-                        wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=8)
+                        prebuf = 4 if sr <= 24000 else 3
+                        wp = WinWaveOutPlayer(sample_rate=sr, channels=ch, slot_ms=20, num_slots=12, prebuf_slots=prebuf)
                         if wp.open():
                             win_player = wp
                         else:

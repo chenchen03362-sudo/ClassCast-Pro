@@ -404,24 +404,27 @@ class WinWaveOutPlayer:
     WHDR_DONE = 0x00000001
     CALLBACK_NULL = 0
 
-    def __init__(self, sample_rate: int = 48000, channels: int = 2, slot_ms: int = 20, num_slots: int = 8):
+    def __init__(self, sample_rate: int = 48000, channels: int = 2, slot_ms: int = 20, num_slots: int = 12, prebuf_slots: int = 3):
         self.sample_rate = max(8000, int(sample_rate))
         self.channels = 2 if int(channels) >= 2 else 1
         self.frame_bytes = self.channels * 2
         self.slot_ms = max(10, int(slot_ms))
-        self.num_slots = max(4, int(num_slots))
+        self.num_slots = max(6, int(num_slots))
+        self._prebuf_slots = max(1, min(self.num_slots - 2, int(prebuf_slots)))
         self._slot_bytes = max(
             self.frame_bytes * 64,
             ((self.sample_rate * self.slot_ms) // 1000) * self.frame_bytes,
         )
-        self._max_pending = self._slot_bytes * max(4, self.num_slots - 2)
-        self._trim_pending = self._slot_bytes * 2
+        self._max_pending = self._slot_bytes * max(5, self.num_slots - 2)
+        self._trim_pending = self._slot_bytes * max(2, self._prebuf_slots)
         self._pending = bytearray()
         self._winmm = None
         self._hwo = None
         self._bufs: list = []
         self._hdrs: list = []
         self._submitted: list[bool] = []
+        self._next_slot = 0
+        self._priming = True
         self._timer_set = False
         self._stall_since = 0.0
         self._hdr_size = 0
@@ -529,6 +532,8 @@ class WinWaveOutPlayer:
             self._bufs = bufs
             self._hdrs = hdrs
             self._submitted = [False] * self.num_slots
+            self._next_slot = 0
+            self._priming = True
             self._hdr_size = hdr_size
             self._pending.clear()
             self._stall_since = 0.0
@@ -542,8 +547,17 @@ class WinWaveOutPlayer:
             self.close()
             return False
 
+    def _in_flight_count(self) -> int:
+        cnt = 0
+        for sub, hdr in zip(self._submitted, self._hdrs):
+            if sub and not bool(hdr.dwFlags & self.WHDR_DONE):
+                cnt += 1
+        return cnt
+
     def _find_free_slot(self) -> int:
-        for i in range(self.num_slots):
+        # Strict FIFO ring order so hardware playback buffers never recycle out-of-order
+        for off in range(self.num_slots):
+            i = (self._next_slot + off) % self.num_slots
             if (not self._submitted[i]) or bool(self._hdrs[i].dwFlags & self.WHDR_DONE):
                 return i
         return -1
@@ -559,6 +573,26 @@ class WinWaveOutPlayer:
             drop = (excess // self.frame_bytes) * self.frame_bytes
             if drop > 0:
                 del self._pending[:drop]
+                # Apply a 2ms linear fade-in at the splice edge so latency catch-up never clicks/pops
+                fade_frames = min(96, len(self._pending) // self.frame_bytes)
+                if fade_frames > 2:
+                    try:
+                        import numpy as _np
+                        n_bytes = fade_frames * self.frame_bytes
+                        seg = _np.frombuffer(self._pending[:n_bytes], dtype=_np.int16).reshape(fade_frames, self.channels).astype(_np.float32)
+                        ramp = _np.linspace(0.0, 1.0, fade_frames, dtype=_np.float32)[:, None]
+                        self._pending[:n_bytes] = (seg * ramp).astype(_np.int16).tobytes()
+                    except Exception:
+                        pass
+
+        # Jitter pre-buffer: on startup or after a hardware underrun (0 slots in flight), accumulate
+        # prebuf_slots (e.g. 60ms LAN / 80ms Wi-Fi) BEFORE submitting so TCP/video jitter never causes buzz/crackle!
+        if not self._priming and self._in_flight_count() == 0 and any(self._submitted):
+            self._priming = True
+        if self._priming:
+            if len(self._pending) < self._slot_bytes * self._prebuf_slots:
+                return True
+            self._priming = False
 
         while len(self._pending) >= self._slot_bytes:
             if stop_ev is not None and stop_ev.is_set():
@@ -566,7 +600,7 @@ class WinWaveOutPlayer:
             idx = self._find_free_slot()
             if idx < 0:
                 # Wait briefly for a queued hardware buffer to finish draining
-                for _ in range(2):
+                for _ in range(3):
                     if stop_ev is not None and stop_ev.is_set():
                         return True
                     time.sleep(0.005)
@@ -588,10 +622,12 @@ class WinWaveOutPlayer:
             ctypes.memmove(self._bufs[idx], chunk, self._slot_bytes)
             hdr = self._hdrs[idx]
             hdr.dwBufferLength = self._slot_bytes
+            hdr.dwFlags &= ~self.WHDR_DONE
             rc = self._winmm.waveOutWrite(self._hwo, ctypes.byref(hdr), self._hdr_size)
             if rc != 0:
                 return False
             self._submitted[idx] = True
+            self._next_slot = (idx + 1) % self.num_slots
         return True
 
     def close(self) -> None:

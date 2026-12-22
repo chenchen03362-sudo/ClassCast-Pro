@@ -427,12 +427,12 @@ class MicVoiceProcessor:
         self.freqs = np.fft.rfftfreq(self.n_fft, 1.0 / self.sr).astype(np.float32)
         df = self.sr / float(self.n_fft)
 
-        # Broadcast voice clarity EQ: steep cut <95Hz, +3 dB vocal presence @ 2.6 kHz, smooth >9.5kHz rolloff
+        # Clean speech EQ: steep cut <95Hz, gentle +2dB vocal presence @ 2.4 kHz, smooth hiss rolloff >7.5 kHz (-20dB by 12kHz)
         eq = np.clip((self.freqs - 80.0) / 40.0, 0.0, 1.0).astype(np.float32) ** 2
-        pres = np.exp(-0.5 * ((self.freqs - 2600.0) / 1100.0) ** 2).astype(np.float32)
-        eq *= (1.0 + 0.42 * pres)
-        hi = self.freqs > 9500.0
-        eq[hi] *= np.clip(1.0 - (self.freqs[hi] - 9500.0) / 14000.0, 0.35, 1.0)
+        pres = np.exp(-0.5 * ((self.freqs - 2400.0) / 1000.0) ** 2).astype(np.float32)
+        eq *= (1.0 + 0.25 * pres)
+        hi = self.freqs > 7500.0
+        eq[hi] *= np.clip(1.0 - 0.90 * (self.freqs[hi] - 7500.0) / 4500.0, 0.10, 1.0)
         self.eq_curve = eq.astype(np.float32)
 
         # 50Hz odd harmonics (50..1950Hz) + low even harmonics (100, 200, 300Hz)
@@ -465,8 +465,8 @@ class MicVoiceProcessor:
         self._band_cnt = 0
         self.band_floor = 1e-6
 
-        self.agc_gain = 4.5
-        self.gate_gain = 0.018
+        self.agc_gain = 2.5
+        self.gate_gain = 0.012
         self.speech_hold = 0
 
     def _apply_hpf(self, x: np.ndarray) -> np.ndarray:
@@ -569,7 +569,7 @@ class MicVoiceProcessor:
                 self._band_slot = (self._band_slot + 1) % len(self._band_min_ring)
                 self._band_min_cur = be
                 self._band_cnt = 0
-            b_est = min(float(np.min(self._band_min_ring)), self._band_min_cur) * 1.40
+            b_est = min(float(np.min(self._band_min_ring)), self._band_min_cur) * 1.45
             b_alpha = 0.20 if b_est < self.band_floor else 0.06
             self.band_floor = (1.0 - b_alpha) * self.band_floor + b_alpha * b_est
 
@@ -583,7 +583,7 @@ class MicVoiceProcessor:
         prior_snr = 0.90 * (self.prev_clean_psd / (self.noise_psd + 1e-12)) + 0.10 * inst_prior
         g_wiener = prior_snr / (1.0 + prior_snr)
 
-        g_floor = np.where(self.hum_core, 0.005, np.where(self.hum_near, 0.015, 0.025)).astype(np.float32)
+        g_floor = np.where(self.hum_core, 0.005, np.where(self.hum_near, 0.015, 0.022)).astype(np.float32)
         gain = np.maximum(g_wiener, g_floor)
         g_sm = gain.copy()
         g_sm[1:-1] = np.where(self.hum_near[1:-1], gain[1:-1], 0.15 * gain[:-2] + 0.70 * gain[1:-1] + 0.15 * gain[2:])
@@ -601,29 +601,31 @@ class MicVoiceProcessor:
         self.out_buf[-h:] = 0.0
 
         hop_rms = float(np.sqrt(np.mean(y_hop * y_hop)) + 1e-9)
-        is_speech = (band_snr > 2.3 and hop_rms > 0.0008) or (inst_snr > 3.6 and band_snr > 1.5 and hop_rms > 0.0010)
+        hop_pk = float(np.max(np.abs(y_hop)))
+        is_speech = (band_snr > 2.6 and hop_rms > 0.0010) or (inst_snr > 4.0 and band_snr > 1.7 and hop_rms > 0.0012)
         if is_speech:
-            self.speech_hold = 32  # 320ms natural vocal hangover so word endings never chop
+            self.speech_hold = 30  # 300ms natural vocal hangover so word endings never chop
         elif self.speech_hold > 0:
             self.speech_hold -= 1
 
-        # Smooth soft gate: 1.0 during speech, 0.018 (-35 dB) during silence
-        target_gate = 1.0 if self.speech_hold > 0 else 0.018
-        g_rate = 0.65 if target_gate > self.gate_gain else 0.06
+        # Smooth soft gate: 1.0 during speech, 0.012 (-38 dB) during silence
+        target_gate = 1.0 if self.speech_hold > 0 else 0.012
+        g_rate = 0.55 if target_gate > self.gate_gain else 0.06
         self.gate_gain += g_rate * (target_gate - self.gate_gain)
 
-        # Voice-only AGC: smoothly targets -15.5 dBFS (~0.17 RMS) ONLY while speaking
-        target_rms = 0.17
-        if is_speech and hop_rms > 0.0015:
-            desired = min(14.0, max(0.7, target_rms / hop_rms))
-            a_rate = 0.18 if desired < self.agc_gain else 0.04
+        # Conservative, feedback-safe voice-only AGC (target -18.4 dBFS, max +16.9 dB, instant peak guard!)
+        target_rms = 0.12
+        if hop_pk * self.agc_gain > 0.60:
+            desired = max(0.5, 0.55 / max(hop_pk, 1e-6))
+            self.agc_gain += 0.35 * (desired - self.agc_gain)
+        elif is_speech and band_snr > 3.5 and hop_rms > 0.003:
+            desired = min(7.0, max(0.6, target_rms / hop_rms))
+            a_rate = 0.18 if desired < self.agc_gain else 0.03
             self.agc_gain += a_rate * (desired - self.agc_gain)
 
-        y_out = y_hop * (self.agc_gain * self.gate_gain)
-        pk = float(np.max(np.abs(y_out)))
-        if pk > 0.72:
-            y_out = 0.72 * np.tanh(y_out / 0.72) * 1.28
-        return np.clip(y_out, -0.96, 0.96)
+        # 100% continuous smooth limiter (unity slope at 0, saturates smoothly at +/-0.88, ZERO frame-edge step jump!)
+        y_out = 0.88 * np.tanh((y_hop * (self.agc_gain * self.gate_gain)) / 0.88)
+        return np.clip(y_out, -0.95, 0.95)
 
 
 class WasapiDualAudioFeeder:
@@ -679,7 +681,7 @@ class WasapiDualAudioFeeder:
                     pass
 
     @staticmethod
-    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int):
+    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int, prev_tail=None):
         arr = np.frombuffer(raw, dtype=np.int16)
         if in_ch <= 1:
             stereo = np.repeat(arr[:, None], 2, axis=1)
@@ -688,12 +690,25 @@ class WasapiDualAudioFeeder:
             if frames <= 0:
                 return np.empty((0, 2), dtype=np.int16)
             stereo = arr[: frames * in_ch].reshape(frames, in_ch)[:, :2]
-        if in_rate != target_rate and len(stereo) > 1:
-            n_out = max(1, int(round(len(stereo) * target_rate / float(in_rate))))
-            x_old = np.linspace(0.0, 1.0, len(stereo), endpoint=False)
-            x_new = np.linspace(0.0, 1.0, n_out, endpoint=False)
-            left = np.interp(x_new, x_old, stereo[:, 0].astype(np.float32))
-            right = np.interp(x_new, x_old, stereo[:, 1].astype(np.float32))
+        if in_rate != target_rate and len(stereo) > 0:
+            n_in = len(stereo)
+            n_out = max(1, int(round(n_in * target_rate / float(in_rate))))
+            if prev_tail is not None and len(prev_tail) == 1:
+                # Boundary-continuous resampling using previous chunk's final sample (zero 100Hz seam ticks on 44.1kHz Bluetooth!)
+                # Exact step-invariant grid: k=0 sits at (-1 + step) right after prev_tail(-1), k=n_out-1 lands exactly on (n_in - 1).
+                ext = np.concatenate([prev_tail, stereo], axis=0).astype(np.float32)
+                x_old = np.arange(-1, n_in, dtype=np.float32)
+                x_new = -1.0 + (np.arange(1, n_out + 1, dtype=np.float32) * (float(n_in) / float(n_out)))
+                left = np.interp(x_new, x_old, ext[:, 0])
+                right = np.interp(x_new, x_old, ext[:, 1])
+            elif n_in > 1:
+                x_old = np.arange(n_in, dtype=np.float32)
+                x_new = np.linspace(0.0, float(n_in - 1), n_out, dtype=np.float32)
+                left = np.interp(x_new, x_old, stereo[:, 0].astype(np.float32))
+                right = np.interp(x_new, x_old, stereo[:, 1].astype(np.float32))
+            else:
+                left = np.full(n_out, float(stereo[0, 0]), dtype=np.float32)
+                right = np.full(n_out, float(stereo[0, 1]), dtype=np.float32)
             stereo = np.stack([left, right], axis=1).clip(-32768, 32767).astype(np.int16)
         return stereo
 
@@ -758,19 +773,33 @@ class WasapiDualAudioFeeder:
             want_mic = ("mic" in active_modes) or ("both" in active_modes)
             target_rate = self.sample_rate
             tick_frames = 480  # 10ms @ 48kHz for minimal muxer audio/video interleave latency
-            max_buf_frames = target_rate // 16  # cap drift at ~62ms
+            prime_frames = tick_frames * 2  # 20ms jitter cushion absorbs 13ms WASAPI callback jitter with ZERO underrun zeros!
+            max_buf_frames = target_rate // 10  # cap drift at 100ms
 
             lb_buf: collections.deque = collections.deque()
             lb_lock = threading.Lock()
             lb_len = [0]
+            lb_primed = [False]
+            lb_prev_tail = [None]
 
             mic_buf: collections.deque = collections.deque()
             mic_lock = threading.Lock()
             mic_len = [0]
+            mic_primed = [False]
+            mic_prev_tail = [None]
 
-            def _push_pcm(buf, lock, cur_len, raw: bytes, in_ch: int, in_rate: int):
+            def _push_pcm(buf, lock, cur_len, prev_tail_ref, raw: bytes, in_ch: int, in_rate: int):
                 try:
-                    st = self._to_stereo_48k(raw, in_ch, in_rate, target_rate)
+                    # Capture exact pre-resampling raw tail sample for boundary-free 44.1k->48k interpolation
+                    arr_raw = np.frombuffer(raw, dtype=np.int16)
+                    if in_ch <= 1:
+                        next_tail = np.repeat(arr_raw[-1:, None], 2, axis=1).copy() if len(arr_raw) > 0 else None
+                    else:
+                        fr = len(arr_raw) // in_ch
+                        next_tail = arr_raw[(fr - 1) * in_ch : fr * in_ch][:2].reshape(1, 2).copy() if fr > 0 else None
+                    st = self._to_stereo_48k(raw, in_ch, in_rate, target_rate, prev_tail=prev_tail_ref[0])
+                    if next_tail is not None:
+                        prev_tail_ref[0] = next_tail
                     if len(st) > 0:
                         with lock:
                             buf.append(st)
@@ -781,20 +810,25 @@ class WasapiDualAudioFeeder:
                 except Exception:
                     pass
 
-            def _make_cb(buf, lock, cur_len, in_ch, in_rate):
+            def _make_cb(buf, lock, cur_len, prev_tail_ref, in_ch, in_rate):
                 def _cb(in_data, frame_count, time_info, status):
-                    _push_pcm(buf, lock, cur_len, in_data, in_ch, in_rate)
+                    _push_pcm(buf, lock, cur_len, prev_tail_ref, in_data, in_ch, in_rate)
                     return (None, pyaudio.paContinue)
                 return _cb
 
-            def _make_sd_cb(buf, lock, cur_len, in_ch, in_rate):
+            def _make_sd_cb(buf, lock, cur_len, prev_tail_ref, in_ch, in_rate):
                 def _cb(indata, frames, time_info, status):
-                    _push_pcm(buf, lock, cur_len, bytes(indata), in_ch, in_rate)
+                    _push_pcm(buf, lock, cur_len, prev_tail_ref, bytes(indata), in_ch, in_rate)
                 return _cb
 
-            def _pull(buf, lock, cur_len, n: int):
+            def _pull(buf, lock, cur_len, primed_ref, n: int):
                 with lock:
+                    if not primed_ref[0]:
+                        if cur_len[0] < prime_frames:
+                            return None
+                        primed_ref[0] = True
                     if cur_len[0] == 0:
+                        primed_ref[0] = False
                         return None
                     parts = []
                     need = n
@@ -809,8 +843,14 @@ class WasapiDualAudioFeeder:
                             buf[0] = head[need:]
                             cur_len[0] -= need
                             need = 0
-                out = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+                out = np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0].copy()
                 if len(out) < n:
+                    # Stream went silent/underran: smoothly ramp trailing samples to 0 (no hard discontinuity click!)
+                    primed_ref[0] = False
+                    fade_n = min(64, len(out))
+                    if fade_n > 1:
+                        ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, None]
+                        out[-fade_n:] = (out[-fade_n:].astype(np.float32) * ramp).astype(np.int16)
                     pad = np.zeros((n - len(out), 2), dtype=np.int16)
                     out = np.concatenate([out, pad], axis=0)
                 return out
@@ -871,7 +911,7 @@ class WasapiDualAudioFeeder:
                                             input=True,
                                             input_device_index=int(cand["index"]),
                                             frames_per_buffer=max(128, int(lb_rate * 0.01)),
-                                            stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_ch, lb_rate),
+                                            stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_prev_tail, lb_ch, lb_rate),
                                         )
                                         s_lb.start_stream()
                                         lb_stream_ref[0] = s_lb
@@ -894,7 +934,7 @@ class WasapiDualAudioFeeder:
                                             input=True,
                                             input_device_index=int(mic["index"]),
                                             frames_per_buffer=max(128, int(mic_rate * 0.01)),
-                                            stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_ch, mic_rate),
+                                            stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_prev_tail, mic_ch, mic_rate),
                                         )
                                         s_mic.start_stream()
                                         mic_stream_ref[0] = s_mic
@@ -937,7 +977,7 @@ class WasapiDualAudioFeeder:
                                     s_lb = sd.RawInputStream(
                                         samplerate=in_rate, channels=in_ch, dtype="int16",
                                         device=idx, blocksize=max(128, int(in_rate * 0.01)),
-                                        callback=_make_sd_cb(lb_buf, lb_lock, lb_len, in_ch, in_rate),
+                                        callback=_make_sd_cb(lb_buf, lb_lock, lb_len, lb_prev_tail, in_ch, in_rate),
                                     )
                                     s_lb.start()
                                     lb_stream_ref[0] = s_lb
@@ -955,7 +995,7 @@ class WasapiDualAudioFeeder:
                                     s_mic = sd.RawInputStream(
                                         samplerate=in_rate, channels=in_ch, dtype="int16",
                                         device=idx, blocksize=max(128, int(in_rate * 0.01)),
-                                        callback=_make_sd_cb(mic_buf, mic_lock, mic_len, in_ch, in_rate),
+                                        callback=_make_sd_cb(mic_buf, mic_lock, mic_len, mic_prev_tail, in_ch, in_rate),
                                     )
                                     s_mic.start()
                                     mic_stream_ref[0] = s_mic
@@ -1004,9 +1044,8 @@ class WasapiDualAudioFeeder:
                 if mode_key == "both":
                     if lb_pcm is not None and mic_pcm is not None:
                         mixed = (lb_pcm.astype(np.float32) * 0.90) + mic_pcm.astype(np.float32)
-                        pk = float(np.max(np.abs(mixed)))
-                        if pk > 30000.0:
-                            mixed = 30000.0 * np.tanh(mixed / 30000.0) * 1.08
+                        # Continuous soft-knee mix ceiling (unity slope near 0, ZERO step jump at peak!)
+                        mixed = 31000.0 * np.tanh(mixed / 31000.0)
                         return np.clip(mixed, -32768.0, 32767.0).astype(np.int16).tobytes()
                     if lb_pcm is not None:
                         return lb_pcm.tobytes()
@@ -1052,8 +1091,8 @@ class WasapiDualAudioFeeder:
                             _open_audio_streams()
 
                     try:
-                        lb_pcm = _pull(lb_buf, lb_lock, lb_len, tick_frames) if want_lb else None
-                        mic_pcm = _pull(mic_buf, mic_lock, mic_len, tick_frames) if want_mic else None
+                        lb_pcm = _pull(lb_buf, lb_lock, lb_len, lb_primed, tick_frames) if want_lb else None
+                        mic_pcm = _pull(mic_buf, mic_lock, mic_len, mic_primed, tick_frames) if want_mic else None
                         if mic_pcm is not None and mic_proc is not None:
                             mic_pcm = mic_proc.process_stereo_i16(mic_pcm)
                         out_primary = _mix_for(self.mode, lb_pcm, mic_pcm)

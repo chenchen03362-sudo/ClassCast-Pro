@@ -634,10 +634,18 @@ class TeacherHttpServer:
                 except queue.Full:
                     pass
         if wqs and len(chunk) >= 8:
-            # Downsample 48kHz stereo s16le -> 24kHz mono s16le (4x smaller = 48 KB/s for Wi-Fi laptops!)
+            # Anti-aliased 48kHz stereo s16le -> 24kHz mono s16le (2-frame average prevents >12kHz aliasing hiss on Wi-Fi!)
             try:
                 arr = np.frombuffer(chunk, dtype=np.int16).reshape(-1, 2)
-                mono_24k = ((arr[::2, 0].astype(np.int32) + arr[::2, 1].astype(np.int32)) >> 1).astype(np.int16).tobytes()
+                n_pairs = len(arr) // 2
+                if n_pairs > 0:
+                    a0 = arr[: n_pairs * 2 : 2].astype(np.int32)
+                    a1 = arr[1 : n_pairs * 2 : 2].astype(np.int32)
+                    mono_24k = ((a0[:, 0] + a0[:, 1] + a1[:, 0] + a1[:, 1]) >> 2).astype(np.int16).tobytes()
+                else:
+                    mono_24k = b""
+                if not mono_24k:
+                    return
                 for q in wqs:
                     try:
                         q.put_nowait(mono_24k)
@@ -744,7 +752,7 @@ class TeacherHttpServer:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    q: queue.Queue = queue.Queue(maxsize=16)
+                    q: queue.Queue = queue.Queue(maxsize=36)
                     with parent._rev_lock:
                         parent._rev_audio_qs.setdefault(sip, set()).add(q)
                     sendall = self.connection.sendall
@@ -891,7 +899,7 @@ class TeacherHttpServer:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    q: queue.Queue = queue.Queue(maxsize=16)
+                    q: queue.Queue = queue.Queue(maxsize=36)
                     with parent._pcm_lock:
                         parent._wifi_pcm_queues.add(q)
                     sendall = self.connection.sendall
@@ -1041,7 +1049,7 @@ class TeacherHttpServer:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "close")
                     self.end_headers()
-                    q: queue.Queue = queue.Queue(maxsize=12)
+                    q: queue.Queue = queue.Queue(maxsize=32)
                     with parent._pcm_lock:
                         parent._pcm_queues.add(q)
                     sendall = self.connection.sendall
