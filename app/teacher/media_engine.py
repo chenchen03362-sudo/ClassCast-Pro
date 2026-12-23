@@ -1219,10 +1219,89 @@ def build_record_path(cfg: dict, record_dir: Optional[Path] = None, ensure_dir: 
 
 _FINALIZE_LOCK = threading.Lock()
 _FINALIZING_PATHS: set[str] = set()
+_ACTIVE_FINALIZE_THREADS: set[threading.Thread] = set()
+
+
+def mp4_needs_finalize(mp4_path: Path) -> bool:
+    """Fast (<0.5ms) pure-Python MP4 box check: True if fragmented (has moof) or mvhd duration == 0."""
+    try:
+        if not mp4_path or not mp4_path.exists():
+            return False
+        fsize = mp4_path.stat().st_size
+        if fsize < 1024:
+            return False
+        import struct as _struct
+
+        has_moof = False
+        mvhd_dur = -1.0
+        with open(mp4_path, "rb") as fh:
+            pos = 0
+            boxes_seen = 0
+            while pos + 8 <= fsize and boxes_seen < 64:
+                fh.seek(pos)
+                hdr = fh.read(8)
+                if len(hdr) < 8:
+                    break
+                sz, btype = _struct.unpack(">I4s", hdr)
+                hl = 8
+                if sz == 1:
+                    ext = fh.read(8)
+                    if len(ext) < 8:
+                        break
+                    sz = _struct.unpack(">Q", ext)[0]
+                    hl = 16
+                elif sz == 0:
+                    sz = fsize - pos
+                if sz < hl:
+                    break
+                boxes_seen += 1
+                if btype == b"moof":
+                    has_moof = True
+                elif btype == b"moov":
+                    mpos = pos + hl
+                    mend = min(fsize, pos + sz)
+                    while mpos + 8 <= mend:
+                        fh.seek(mpos)
+                        mh = fh.read(8)
+                        if len(mh) < 8:
+                            break
+                        msz, mbt = _struct.unpack(">I4s", mh)
+                        mhl = 8
+                        if msz == 1:
+                            mext = fh.read(8)
+                            if len(mext) < 8:
+                                break
+                            msz = _struct.unpack(">Q", mext)[0]
+                            mhl = 16
+                        elif msz == 0:
+                            msz = mend - mpos
+                        if msz < mhl:
+                            break
+                        if mbt == b"mvhd":
+                            body = fh.read(32)
+                            if len(body) >= 20:
+                                ver = body[0]
+                                if ver == 1 and len(body) >= 32:
+                                    ts, dur = _struct.unpack(">IQ", body[20:32])
+                                else:
+                                    ts, dur = _struct.unpack(">II", body[12:20])
+                                mvhd_dur = (float(dur) / float(ts)) if ts > 0 else 0.0
+                            break
+                        mpos += msz
+                pos += sz
+        if has_moof or mvhd_dur <= 0.0:
+            return True
+        return False
+    except Exception:
+        return False
 
 
 def finalize_mp4_metadata(mp4_path: Path) -> bool:
-    """Lossless (-c copy) faststart remux so Windows Explorer & players show exact MP4 duration & bitrate."""
+    """Lossless (-c copy) faststart remux so Windows Explorer & players show exact MP4 duration & bitrate.
+
+    Hardened against crash-truncated fragmented MP4s (-fflags +genpts -err_detect ignore_err) and
+    Windows Explorer / antivirus file locks (up to ~8.4s atomic replace retry).
+    """
     if not mp4_path or not mp4_path.exists():
         return False
     key = str(mp4_path.resolve()).lower()
@@ -1237,26 +1316,51 @@ def finalize_mp4_metadata(mp4_path: Path) -> bool:
             return False
         ffmpeg = find_ffmpeg()
         cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        cmd = [
-            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(mp4_path),
-            "-map", "0",
-            "-c", "copy",
-            "-movflags", "+faststart",
-            str(tmp_path),
+        remux_cmds = [
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-fflags", "+genpts",
+                "-err_detect", "ignore_err",
+                "-i", str(mp4_path),
+                "-map", "0",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                str(tmp_path),
+            ],
+            [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-fflags", "+genpts",
+                "-err_detect", "ignore_err",
+                "-i", str(mp4_path),
+                "-map", "0:v:0", "-map", "0:a?",
+                "-c", "copy",
+                "-movflags", "+faststart",
+                str(tmp_path),
+            ],
         ]
-        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, creationflags=cf)
-        if r.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size >= int(orig_stat.st_size * 0.85):
+        ok_remux = False
+        min_ok_size = max(1024, int(orig_stat.st_size * 0.70))
+        for cmd in remux_cmds:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except Exception:
+                pass
+            r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, creationflags=cf)
+            if r.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size >= min_ok_size:
+                ok_remux = True
+                break
+        if ok_remux:
             try:
                 os.utime(tmp_path, (orig_stat.st_atime, orig_stat.st_mtime))
             except Exception:
                 pass
-            for _ in range(5):
+            for _ in range(24):
                 try:
                     os.replace(tmp_path, mp4_path)
                     return True
                 except PermissionError:
-                    time.sleep(0.25)
+                    time.sleep(0.35)
         return False
     except Exception:
         return False
@@ -1268,6 +1372,122 @@ def finalize_mp4_metadata(mp4_path: Path) -> bool:
             pass
         with _FINALIZE_LOCK:
             _FINALIZING_PATHS.discard(key)
+
+
+def spawn_finalize_mp4(mp4_path: Path, on_done: Optional[Callable[[Path, bool], None]] = None) -> threading.Thread:
+    """Launch finalize_mp4_metadata in a tracked thread so app shutdown waits for duration remux to finish."""
+    def _runner():
+        ok = False
+        try:
+            ok = finalize_mp4_metadata(mp4_path)
+        finally:
+            with _FINALIZE_LOCK:
+                _ACTIVE_FINALIZE_THREADS.discard(threading.current_thread())
+            if on_done is not None:
+                try:
+                    on_done(mp4_path, ok)
+                except Exception:
+                    pass
+
+    t = threading.Thread(target=_runner, daemon=True)
+    with _FINALIZE_LOCK:
+        _ACTIVE_FINALIZE_THREADS.add(t)
+    t.start()
+    return t
+
+
+def spawn_concat_mp4(parts: list[Path], out_path: Optional[Path] = None) -> threading.Thread:
+    """Launch concat_mp4_segments in a tracked thread so shutdown waits for lossless merge to complete."""
+    def _runner():
+        try:
+            concat_mp4_segments(parts, out_path)
+        finally:
+            with _FINALIZE_LOCK:
+                _ACTIVE_FINALIZE_THREADS.discard(threading.current_thread())
+
+    t = threading.Thread(target=_runner, daemon=True)
+    with _FINALIZE_LOCK:
+        _ACTIVE_FINALIZE_THREADS.add(t)
+    t.start()
+    return t
+
+
+def wait_pending_finalizers(timeout_sec: float = 12.0) -> None:
+    """Block briefly on graceful shutdown so in-flight MP4 faststart remux/concat threads never get killed mid-write."""
+    deadline = time.monotonic() + max(0.5, float(timeout_sec))
+    while time.monotonic() < deadline:
+        with _FINALIZE_LOCK:
+            alive = [t for t in _ACTIVE_FINALIZE_THREADS if t.is_alive()]
+        if not alive:
+            return
+        for t in alive:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            t.join(timeout=min(0.5, rem))
+
+
+def repair_unfinalized_recordings(
+    record_dir: Path,
+    max_age_days: float = 7.0,
+    skip_paths: Optional[set[str]] = None,
+    on_repaired: Optional[Callable[[Path, bool], None]] = None,
+) -> list[Path]:
+    """Scan recent recordings and losslessly finalize any fragmented / zero-duration MP4 left by crashes or locks."""
+    repaired: list[Path] = []
+    if not record_dir or not record_dir.exists() or not record_dir.is_dir():
+        return repaired
+    now = time.time()
+    cutoff = now - max(0.1, float(max_age_days)) * 86400.0
+    skip_norm = {str(Path(p).resolve()).lower() for p in (skip_paths or set()) if p}
+
+    candidates: list[Path] = []
+    try:
+        for entry in record_dir.iterdir():
+            if entry.is_file():
+                candidates.append(entry)
+            elif entry.is_dir():
+                try:
+                    for sub in entry.iterdir():
+                        if sub.is_file():
+                            candidates.append(sub)
+                except Exception:
+                    pass
+    except Exception:
+        return repaired
+
+    for p in candidates:
+        name_low = p.name.lower()
+        # Clean orphaned temporary remux/concat artifacts older than 60s
+        if (".__faststart__.mp4" in name_low or ".__concat__.mp4" in name_low or ".__concat_list__.txt" in name_low):
+            try:
+                if now - p.stat().st_mtime > 60.0:
+                    p.unlink(missing_ok=True)
+            except Exception:
+                pass
+            continue
+        if p.suffix.lower() != ".mp4":
+            continue
+        try:
+            st = p.stat()
+        except Exception:
+            continue
+        # Skip actively recording files (modified within last 8s), tiny files, or old archives
+        if st.st_size < 64 * 1024 or st.st_mtime < cutoff or (now - st.st_mtime) < 8.0:
+            continue
+        if str(p.resolve()).lower() in skip_norm:
+            continue
+        if not mp4_needs_finalize(p):
+            continue
+        ok = finalize_mp4_metadata(p)
+        if ok:
+            repaired.append(p)
+        if on_repaired is not None:
+            try:
+                on_repaired(p, ok)
+            except Exception:
+                pass
+    return repaired
 
 
 def concat_mp4_segments(parts: list[Path], out_path: Optional[Path] = None) -> bool:
@@ -2120,10 +2340,10 @@ class MediaEngine:
                     except Exception:
                         final_sz = sz
                     if self._user_stopping:
-                        threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()
+                        spawn_finalize_mp4(rec_path)
                         return
                     # Immediately start the next recording segment seamlessly, while finalizing Part N's MP4 duration in background!
-                    threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()
+                    spawn_finalize_mp4(rec_path)
                     next_cfg = dict(cfg_copy)
                     if "_orig_record_max_mb" in next_cfg:
                         next_cfg["record_max_mb"] = next_cfg["_orig_record_max_mb"]
@@ -2365,7 +2585,7 @@ class MediaEngine:
                 user_stop = self._user_stopping
 
             if rec_to_fix is not None:
-                threading.Thread(target=finalize_mp4_metadata, args=(rec_to_fix,), daemon=True).start()
+                spawn_finalize_mp4(rec_to_fix)
 
             if not is_current or is_rot:
                 return
@@ -2525,4 +2745,4 @@ class MediaEngine:
                             break
                 threading.Thread(target=_del_short, args=(rec_path,), daemon=True).start()
             elif finalize:
-                threading.Thread(target=finalize_mp4_metadata, args=(rec_path,), daemon=True).start()
+                spawn_finalize_mp4(rec_path)

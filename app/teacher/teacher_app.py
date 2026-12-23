@@ -1,4 +1,5 @@
 import ctypes
+import faulthandler
 import math
 import os
 import random
@@ -93,6 +94,9 @@ from teacher.media_engine import (
     concat_mp4_segments,
     get_default_record_dir,
     normalize_capture_region,
+    repair_unfinalized_recordings,
+    spawn_concat_mp4,
+    wait_pending_finalizers,
 )
 from teacher.remote_viewer import RemoteControlDialog
 
@@ -782,6 +786,34 @@ class TeacherMainWindow(QMainWindow):
         self._rec_ui_timer.start(1000)
 
         self._log(f"教师端已启动 | 频道 {self.channel} ({self.cfg['multicast_ip']}) | 本机网卡: {self.cfg['teacher_ip']}")
+        QTimer.singleShot(2500, self._repair_unfinalized_recordings_async)
+
+    def _repair_unfinalized_recordings_async(self):
+        """Background startup check: auto-repair any crash-interrupted/unfinalized MP4s so Explorer always shows duration."""
+        rdir = get_default_record_dir(self.cfg)
+        if not rdir.exists():
+            return
+
+        def _worker():
+            skip: set[str] = set()
+            try:
+                if self.recorder.is_recording and self.recorder.current_record_path:
+                    skip.add(str(self.recorder.current_record_path))
+                if self.media.is_recording and self.media.current_record_path:
+                    skip.add(str(self.media.current_record_path))
+            except Exception:
+                pass
+
+            def _on_rep(p: Path, ok: bool):
+                if ok:
+                    QTimer.singleShot(0, lambda nm=p.name: self._log(f"[录屏时长修复] 已自动补全时长元数据：{nm}"))
+
+            try:
+                repair_unfinalized_recordings(rdir, max_age_days=7.0, skip_paths=skip, on_repaired=_on_rep)
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _apply_theme(self):
         self.setStyleSheet(APPLE_MAIN_STYLE)
@@ -1705,7 +1737,7 @@ class TeacherMainWindow(QMainWindow):
             if cur_part is not None and cur_part not in all_parts and cur_part.exists():
                 all_parts.append(cur_part)
             final_out = all_parts[0]
-            threading.Thread(target=concat_mp4_segments, args=(all_parts, final_out), daemon=True).start()
+            spawn_concat_mp4(all_parts, final_out)
             self._log(f"{saved_prefix}（总时长 {dur_str}，已自动无损合并 {len(all_parts)} 个暂停分段）：{final_out}")
             if hasattr(self, "daily_archive"):
                 self.daily_archive.record("recording", {"path": str(final_out), "filename": final_out.name, "duration_sec": round(elapsed_sec, 1)})
@@ -5408,7 +5440,7 @@ class TeacherMainWindow(QMainWindow):
             old_name = merged_out.name
             self._rec_paused_parts = []
             self._rec_paused_bytes = 0
-            threading.Thread(target=concat_mp4_segments, args=(all_parts, merged_out), daemon=True).start()
+            spawn_concat_mp4(all_parts, merged_out)
         mb = total_b / (1024 * 1024)
         lim = int(self.cfg.get("record_max_mb", 700))
         self._rec_seg_index += 1
@@ -5547,6 +5579,7 @@ class TeacherMainWindow(QMainWindow):
             self._stop_recording_with_min_check("退出前录屏已保存")
         else:
             self.recorder.stop()
+        wait_pending_finalizers(timeout_sec=10.0)
         self.ctrl_sender.send("STOP_CAST", ["ALL"], repeat=2)
         self.ctrl_sender.close()
         self.http_srv.stop()
@@ -5576,6 +5609,14 @@ class TeacherMainWindow(QMainWindow):
 
 
 def main():
+    # Record native Python fatal fault tracebacks on disk for zero-guesswork post-mortem diagnostics
+    try:
+        _crash_log = get_config_path().parent / "teacher_crash.log"
+        _crash_log.parent.mkdir(parents=True, exist_ok=True)
+        _crash_fh = open(_crash_log, "a", encoding="utf-8")
+        faulthandler.enable(file=_crash_fh, all_threads=True)
+    except Exception:
+        pass
     # Cross-platform single-instance lock so Teacher port 12345 is never opened twice
     if IS_WIN:
         try:

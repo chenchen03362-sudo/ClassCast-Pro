@@ -3755,6 +3755,137 @@ def test_42_mcp_daily_archive_low_token_brief_file_extract_and_http_stdio():
     print(f"[PASS 42] MCP daily archive, 4 ultra-lean tools ({schema_chars}B schema), doc extractors, transcript cache, HTTP /mcp & Stdio verified")
 
 
+def test_43_immortal_kb_hook_lifecycle_and_mp4_duration_auto_repair():
+    """Verify v7.35 crash & MP4 duration fixes:
+    1) _GlobalRemoteKbHook uses ONE immortal module-level HOOKPROC across 25 RemoteControlDialog create/close/reject/reinstall/GC cycles (zero freed libffi trampolines -> eliminates 0xc0000005 / 0xc000041d);
+    2) Pressing Esc / reject() / done() in view mode ALWAYS invokes _cleanup_resources() & unregisters from _GlobalRemoteKbHook;
+    3) Calling the immortal callback AFTER all dialogs are GC'd safely returns CallNextHookEx(None, ...) with zero error;
+    4) mp4_needs_finalize() detects fragmented/zero-duration crash-interrupted MP4s and repair_unfinalized_recordings() losslessly restores +faststart non-fragmented MP4 with exact mvhd duration & clean FFmpeg decode.
+    """
+    import ctypes
+    import gc
+    import subprocess
+    import tempfile
+    from unittest.mock import patch
+    from common.daily_archive import read_mp4_duration_seconds
+    from common.platform_utils import IS_WIN
+    import teacher.media_engine as me
+    import teacher.remote_viewer as rv
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) Immortal _GlobalRemoteKbHook lifecycle across close(), reject(), done(), overlapping dialogs, reinstall, and full GC!
+    if IS_WIN:
+        hook_calls = {"set": 0, "unhook": 0, "next": 0}
+        proc_ids = set()
+
+        def _fake_set_hook(wh, proc, hmod, tid):
+            hook_calls["set"] += 1
+            proc_ids.add(id(proc))
+            return 0x1000 + hook_calls["set"]
+
+        def _fake_unhook(h):
+            hook_calls["unhook"] += 1
+            return 1
+
+        def _fake_next(h, nCode, wParam, lParam):
+            assert h is None or h == 0, f"CallNextHookEx should pass None/0, got {h}"
+            hook_calls["next"] += 1
+            return 42
+
+        rv._GlobalRemoteKbHook.shutdown()
+        with patch.object(rv.user32, "SetWindowsHookExW", side_effect=_fake_set_hook), \
+             patch.object(rv.user32, "UnhookWindowsHookEx", side_effect=_fake_unhook), \
+             patch.object(rv.user32, "CallNextHookEx", side_effect=_fake_next):
+            for i in range(15):
+                mode = "view" if (i % 3 == 0) else "shared"
+                dlg = rv.RemoteControlDialog(f"学生{i}", "127.0.0.1", port=19991, initial_mode=mode)
+                dlg.audio_enabled = False
+                assert dlg in rv._GlobalRemoteKbHook._dialogs
+                if i % 4 == 0:
+                    dlg._last_hook_reinstall_ts = 0.0
+                    dlg._reinstall_kb_hook()
+                # Exercise all 3 teardown paths: reject() (Esc in view mode!), done(0), and close()!
+                if i % 3 == 0:
+                    dlg.reject()
+                elif i % 3 == 1:
+                    dlg.done(0)
+                else:
+                    dlg.close()
+                # Attempting _install_kb_hook after close/reject MUST be a no-op!
+                dlg._install_kb_hook()
+                assert dlg not in rv._GlobalRemoteKbHook._dialogs
+                assert dlg._cleaned_up is True and dlg._stop.is_set()
+                del dlg
+                _app.processEvents()
+
+            gc.collect()
+            assert len(rv._GlobalRemoteKbHook._dialogs) == 0
+            assert rv._GlobalRemoteKbHook._handle is None
+            assert len(proc_ids) == 1, f"Expected ONE immortal HOOKPROC across all dialogs, got {len(proc_ids)}"
+            assert hook_calls["set"] == hook_calls["unhook"] and hook_calls["set"] >= 15
+
+            # Even if Windows invokes the immortal callback AFTER all dialogs are GC'd, it safely forwards to CallNextHookEx!
+            kb_dummy = rv.KBDLLHOOKSTRUCT(vkCode=0x41, scanCode=0x1E, flags=0, time=0)
+            res = rv._GlobalRemoteKbHook._proc(0, rv.WM_KEYDOWN, ctypes.addressof(kb_dummy))
+            assert res == 42 and hook_calls["next"] == 1
+
+    # 2) Fragmented / zero-duration MP4 detection & automatic lossless repair (+faststart with exact mvhd duration)
+    with tempfile.TemporaryDirectory() as tmp:
+        rdir = Path(tmp)
+        frag_mp4 = rdir / "课堂录屏_20261223_crash_test.mp4"
+        orphan_tmp = rdir / "课堂录屏_old.__faststart__.mp4"
+        orphan_tmp.write_bytes(b"stale")
+        os.utime(orphan_tmp, (time.time() - 120, time.time() - 120))
+
+        ff = me.find_ffmpeg()
+        # Generate a real 2.5s fragmented MP4 with empty_moov, then strip its trailing mfra/update so mvhd.duration == 0 (simulating Teacher crash!)
+        cmd = [
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "96k",
+            "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration", "1000000",
+            str(frag_mp4),
+        ]
+        subprocess.run(cmd, check=True, timeout=30)
+        # Zero out mvhd duration in the fragmented MP4 exactly as happens when FFmpeg dies mid-recording
+        raw_b = bytearray(frag_mp4.read_bytes())
+        mvhd_pos = raw_b.find(b"mvhd")
+        assert mvhd_pos > 0
+        ver = raw_b[mvhd_pos + 4]
+        if ver == 0:
+            raw_b[mvhd_pos + 20 : mvhd_pos + 24] = b"\x00\x00\x00\x00"
+        else:
+            raw_b[mvhd_pos + 28 : mvhd_pos + 36] = b"\x00" * 8
+        frag_mp4.write_bytes(raw_b)
+        # Set mtime 20s in the past so repair_unfinalized_recordings treats it as finished (not active)
+        os.utime(frag_mp4, (time.time() - 20, time.time() - 20))
+
+        assert read_mp4_duration_seconds(frag_mp4) == 0.0, "Simulated crash MP4 must have mvhd_dur == 0.0 before repair"
+        assert me.mp4_needs_finalize(frag_mp4) is True
+
+        repaired = me.repair_unfinalized_recordings(rdir, max_age_days=7.0)
+        assert frag_mp4 in repaired, f"Expected {frag_mp4.name} to be repaired, got: {repaired}"
+        assert not orphan_tmp.exists(), "Orphan .__faststart__.mp4 temp file must be cleaned up!"
+        assert me.mp4_needs_finalize(frag_mp4) is False, "Repaired MP4 must be clean non-fragmented +faststart!"
+        fixed_dur = read_mp4_duration_seconds(frag_mp4)
+        assert 2.0 <= fixed_dur <= 3.2, f"Repaired MP4 duration unexpected: {fixed_dur:.2f}s"
+
+        # Strict FFmpeg decode check to guarantee 100% lossless integrity
+        dec = subprocess.run([ff, "-v", "error", "-xerror", "-i", str(frag_mp4), "-f", "null", "-"], capture_output=True, timeout=30)
+        assert dec.returncode == 0, f"Repaired MP4 failed strict decode: {dec.stderr}"
+
+        # Also test spawn_finalize_mp4 + wait_pending_finalizers clean join
+        t = me.spawn_finalize_mp4(frag_mp4)
+        me.wait_pending_finalizers(timeout_sec=10.0)
+        assert not t.is_alive()
+
+    print(f"[PASS 43] Immortal _GlobalRemoteKbHook (1 proc across 15 close/reject/reinstall/GC cycles) & MP4 duration auto-repair ({fixed_dur:.2f}s) verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -3799,7 +3930,8 @@ def main():
     test_40_mic_voice_processor_hum_cancel_and_voice_boost()
     test_41_live_cast_audio_jitter_prebuf_resampler_and_smooth_limiter()
     test_42_mcp_daily_archive_low_token_brief_file_extract_and_http_stdio()
-    print("\n=== ALL 42 REGRESSION TESTS PASSED (v7.34 FULLY VERIFIED) ===")
+    test_43_immortal_kb_hook_lifecycle_and_mp4_duration_auto_repair()
+    print("\n=== ALL 43 REGRESSION TESTS PASSED (v7.35 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import atexit
 import ctypes
 import http.client
 import json
@@ -87,6 +88,105 @@ if IS_WIN:
     user32.MapVirtualKeyW.restype = wt.UINT
     kernel32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wt.HMODULE
+
+
+class _GlobalRemoteKbHook:
+    """Process-lifetime immortal WH_KEYBOARD_LL dispatcher shared by all RemoteControlDialog windows.
+
+    Allocates ONE module-level HOOKPROC trampoline for the entire process lifetime so closing,
+    rejecting (Esc), re-installing, or GC-collecting RemoteControlDialog instances can NEVER leave
+    Windows calling a freed libffi closure (eliminates 0xc0000005 / 0xc000041d crashes completely).
+    """
+
+    _handle = None
+    _proc = None
+    _dialogs: list = []
+
+    @classmethod
+    def _ensure_proc(cls):
+        if cls._proc is None and IS_WIN and user32 is not None:
+            def _dispatch(nCode, wParam, lParam):
+                if nCode == 0 and cls._dialogs:
+                    for dlg in tuple(reversed(cls._dialogs)):
+                        try:
+                            res = dlg._handle_ll_key(wParam, lParam)
+                            if res is not None:
+                                return res
+                        except Exception:
+                            pass
+                try:
+                    return user32.CallNextHookEx(None, nCode, wParam, lParam)
+                except Exception:
+                    return 0
+
+            cls._proc = HOOKPROC(_dispatch)
+        return cls._proc
+
+    @classmethod
+    def _install_os_hook(cls) -> None:
+        if not IS_WIN or user32 is None:
+            return
+        proc = cls._ensure_proc()
+        if proc is None:
+            return
+        try:
+            hmod = kernel32.GetModuleHandleW(None) if kernel32 is not None else None
+            cls._handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, proc, hmod, 0)
+        except Exception:
+            cls._handle = None
+
+    @classmethod
+    def register(cls, dlg) -> None:
+        if not IS_WIN or user32 is None:
+            return
+        if dlg not in cls._dialogs:
+            cls._dialogs.append(dlg)
+        if not cls._handle:
+            cls._install_os_hook()
+
+    @classmethod
+    def unregister(cls, dlg) -> None:
+        try:
+            cls._dialogs = [d for d in cls._dialogs if d is not dlg]
+        except Exception:
+            pass
+        if not cls._dialogs and cls._handle and user32 is not None:
+            h = cls._handle
+            cls._handle = None
+            try:
+                user32.UnhookWindowsHookEx(h)
+            except Exception:
+                pass
+
+    @classmethod
+    def reinstall(cls, dlg) -> None:
+        if not IS_WIN or user32 is None:
+            return
+        if dlg not in cls._dialogs:
+            cls._dialogs.append(dlg)
+        if cls._handle:
+            h = cls._handle
+            cls._handle = None
+            try:
+                user32.UnhookWindowsHookEx(h)
+            except Exception:
+                pass
+        cls._install_os_hook()
+
+    @classmethod
+    def shutdown(cls) -> None:
+        cls._dialogs.clear()
+        if cls._handle and user32 is not None:
+            h = cls._handle
+            cls._handle = None
+            try:
+                user32.UnhookWindowsHookEx(h)
+            except Exception:
+                pass
+
+
+if IS_WIN:
+    atexit.register(_GlobalRemoteKbHook.shutdown)
 
 
 def _qt_key_to_vk(key: int) -> int:
@@ -650,11 +750,11 @@ class RemoteControlDialog(QDialog):
 
         self._my_hwnd: int = 0
         self._win_visible: bool = False
+        self._closing: bool = False
+        self._cleaned_up: bool = False
         self._held_mods: set[int] = set()
         self._last_hook_reinstall_ts: float = 0.0
         self._hook_last_ctrl_shift_ts: float = 0.0
-        self._hook_handle = None
-        self._hook_proc = None
         self._sync_window_handle()
         self._install_kb_hook()
 
@@ -871,99 +971,87 @@ class RemoteControlDialog(QDialog):
             alt = alt or bool(qt_mods & Qt.AltModifier)
         return {"ctrl": ctrl, "shift": shift, "alt": alt, "win": win}
 
-    def _install_kb_hook(self):
-        if not IS_WIN or user32 is None or self._hook_handle:
-            return
-        try:
-            def _ll_cb(nCode, wParam, lParam):
-                # CRITICAL: Zero PySide6 calls inside WH_KEYBOARD_LL (<5us pure ctypes) so Windows never drops the hook!
-                if nCode == 0 and not self._stop.is_set():
-                    try:
-                        kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                        if not (kb.flags & LLKHF_INJECTED):
-                            vk = int(kb.vkCode)
-                            scan = int(kb.scanCode) & 0xFF
-                            ext = bool(kb.flags & LLKHF_EXTENDED) or (vk in _EXT_VKS)
+    def _handle_ll_key(self, wParam, lParam):
+        """Pure-ctypes WH_KEYBOARD_LL handler (<5us, zero PySide6 calls). Returns 1 to swallow or None to pass through."""
+        if self._closing or self._stop.is_set():
+            return None
+        kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+        if kb.flags & LLKHF_INJECTED:
+            return None
+        vk = int(kb.vkCode)
+        scan = int(kb.scanCode) & 0xFF
+        ext = bool(kb.flags & LLKHF_EXTENDED) or (vk in _EXT_VKS)
 
-                            # GLOBAL modifier key-up tracking (even if focus left window!) so _held_mods can NEVER get stuck!
-                            if wParam in (WM_KEYUP, WM_SYSKEYUP) and vk in _MOD_VKS:
-                                was_held = vk in self._held_mods
-                                self._held_mods.discard(vk)
-                                if was_held and self.control_enabled:
-                                    self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
-                                # Never swallow Ctrl/Shift key-up (or any modifier that local OS thinks is down)
-                                if vk in (_CTRL_VKS | _SHIFT_VKS):
-                                    self._hook_last_ctrl_shift_ts = time.perf_counter()
-                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
-                                hwnd_chk = self._my_hwnd
-                                fg_chk = user32.GetForegroundWindow() if (hwnd_chk and self._win_visible) else 0
-                                is_mine = bool(
-                                    fg_chk
-                                    and hwnd_chk
-                                    and (
-                                        fg_chk == hwnd_chk
-                                        or user32.IsChild(hwnd_chk, fg_chk)
-                                        or user32.GetAncestor(fg_chk, GA_ROOT) == hwnd_chk
-                                    )
-                                )
-                                if (not is_mine) or (not was_held) or bool(user32.GetAsyncKeyState(vk) & 0x8000):
-                                    return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
+        # GLOBAL modifier key-up tracking (even if focus left window!) so _held_mods can NEVER get stuck!
+        if wParam in (WM_KEYUP, WM_SYSKEYUP) and vk in _MOD_VKS:
+            was_held = vk in self._held_mods
+            self._held_mods.discard(vk)
+            if was_held and self.control_enabled:
+                self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+            # Never swallow Ctrl/Shift key-up (or any modifier that local OS thinks is down)
+            if vk in (_CTRL_VKS | _SHIFT_VKS):
+                self._hook_last_ctrl_shift_ts = time.perf_counter()
+                return None
+            hwnd_chk = self._my_hwnd
+            fg_chk = user32.GetForegroundWindow() if (hwnd_chk and self._win_visible) else 0
+            is_mine = bool(
+                fg_chk
+                and hwnd_chk
+                and (
+                    fg_chk == hwnd_chk
+                    or user32.IsChild(hwnd_chk, fg_chk)
+                    or user32.GetAncestor(fg_chk, GA_ROOT) == hwnd_chk
+                )
+            )
+            if (not is_mine) or (not was_held) or bool(user32.GetAsyncKeyState(vk) & 0x8000):
+                return None
+            return 1
+
+        if self.control_enabled and self._win_visible:
+            hwnd = self._my_hwnd
+            if hwnd:
+                fg = user32.GetForegroundWindow()
+                if fg and (fg == hwnd or user32.IsChild(hwnd, fg) or user32.GetAncestor(fg, GA_ROOT) == hwnd):
+                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+                        if vk in (_CTRL_VKS | _SHIFT_VKS):
+                            # Forward Ctrl/Shift ONCE on initial press, and let local OS pass through
+                            # so Windows GetAsyncKeyState & Qt event.modifiers() NEVER get out of sync!
+                            self._hook_last_ctrl_shift_ts = time.perf_counter()
+                            if vk not in self._held_mods:
+                                self._held_mods.add(vk)
+                                self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
+                            return None
+                        if vk in (_ALT_VKS | _WIN_VKS):
+                            if vk in self._held_mods:
                                 return 1
+                            self._held_mods.add(vk)
+                            self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
+                            return 1
+                        mods = self._current_mods_state()
+                        self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
+                        return 1
+                    elif wParam in (WM_KEYUP, WM_SYSKEYUP):
+                        self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
+                        return 1
+        return None
 
-                            if self.control_enabled and self._win_visible:
-                                hwnd = self._my_hwnd
-                                if hwnd:
-                                    fg = user32.GetForegroundWindow()
-                                    if fg and (fg == hwnd or user32.IsChild(hwnd, fg) or user32.GetAncestor(fg, GA_ROOT) == hwnd):
-                                        if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                                            if vk in (_CTRL_VKS | _SHIFT_VKS):
-                                                # Forward Ctrl/Shift ONCE on initial press, and let local OS pass through
-                                                # so Windows GetAsyncKeyState & Qt event.modifiers() NEVER get out of sync!
-                                                self._hook_last_ctrl_shift_ts = time.perf_counter()
-                                                if vk not in self._held_mods:
-                                                    self._held_mods.add(vk)
-                                                    self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
-                                                return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
-                                            if vk in (_ALT_VKS | _WIN_VKS):
-                                                if vk in self._held_mods:
-                                                    return 1
-                                                self._held_mods.add(vk)
-                                                self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext})
-                                                return 1
-                                            mods = self._current_mods_state()
-                                            self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
-                                            return 1
-                                        elif wParam in (WM_KEYUP, WM_SYSKEYUP):
-                                            self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
-                                            return 1
-                    except Exception:
-                        pass
-                return user32.CallNextHookEx(self._hook_handle, nCode, wParam, lParam)
-
-            hmod = kernel32.GetModuleHandleW(None) if kernel32 is not None else None
-            self._hook_proc = HOOKPROC(_ll_cb)
-            self._hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._hook_proc, hmod, 0)
-        except Exception:
-            self._hook_handle = None
+    def _install_kb_hook(self):
+        if not IS_WIN or user32 is None or self._closing or self._stop.is_set():
+            return
+        _GlobalRemoteKbHook.register(self)
 
     def _reinstall_kb_hook(self):
-        if not IS_WIN or self._stop.is_set():
+        if not IS_WIN or self._closing or self._stop.is_set():
             return
         now = time.perf_counter()
         if now - self._last_hook_reinstall_ts < 2.0:
             return
         self._last_hook_reinstall_ts = now
-        self._uninstall_kb_hook(clear_mods=False)
         self._sync_window_handle()
-        self._install_kb_hook()
+        _GlobalRemoteKbHook.reinstall(self)
 
     def _uninstall_kb_hook(self, clear_mods: bool = True):
-        if self._hook_handle and user32 is not None:
-            try:
-                user32.UnhookWindowsHookEx(self._hook_handle)
-            except Exception:
-                pass
-            self._hook_handle = None
+        _GlobalRemoteKbHook.unregister(self)
         if clear_mods:
             self._held_mods.clear()
 
@@ -1391,7 +1479,13 @@ class RemoteControlDialog(QDialog):
                     self._send_input({"type": "release_all_mods"}, force=True)
         super().changeEvent(event)
 
-    def closeEvent(self, event):
+    def _cleanup_resources(self):
+        """Idempotent teardown called from closeEvent, done, reject, and accept (prevents leaked hooks/threads)."""
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        self._closing = True
+        self._win_visible = False
         self._uninstall_kb_hook()
         if hasattr(self, "_exclusive_keepalive_timer"):
             self._exclusive_keepalive_timer.stop()
@@ -1420,4 +1514,11 @@ class RemoteControlDialog(QDialog):
             except Exception:
                 pass
         self._stop_audio_player()
+
+    def done(self, result: int):
+        self._cleanup_resources()
+        super().done(result)
+
+    def closeEvent(self, event):
+        self._cleanup_resources()
         super().closeEvent(event)

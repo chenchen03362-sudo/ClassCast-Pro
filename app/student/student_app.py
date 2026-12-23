@@ -8803,21 +8803,23 @@ class StudentAgent:
                             return 1
                     except Exception:
                         pass
-                return user32.CallNextHookEx(self._lock_hook_handle, nCode, wParam, lParam)
+                return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
-            self._lock_hook_proc = _HOOKPROC(_cb)
+            if self._lock_hook_proc is None:
+                self._lock_hook_proc = _HOOKPROC(_cb)
             self._lock_hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._lock_hook_proc, None, 0)
         except Exception:
             self._lock_hook_handle = None
 
     def _uninstall_cast_lock_hook(self):
         if self._lock_hook_handle:
+            h = self._lock_hook_handle
+            self._lock_hook_handle = None
             try:
-                user32.UnhookWindowsHookEx(self._lock_hook_handle)
+                user32.UnhookWindowsHookEx(h)
             except Exception:
                 pass
-            self._lock_hook_handle = None
-            self._lock_hook_proc = None
+            # Retain self._lock_hook_proc forever (never GC a ctypes HOOKPROC once handed to Windows!)
 
     def _on_remote_ctrl_mode(self, mode: str):
         m = str(mode or "shared").strip().lower()
@@ -8861,7 +8863,7 @@ class StudentAgent:
                             kb = ctypes.cast(lParam, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
                             # Pass through ALL injected Teacher remote keyboard events
                             if kb.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED):
-                                return user32.CallNextHookEx(self._excl_kb_hook_handle, nCode, wParam, lParam)
+                                return user32.CallNextHookEx(None, nCode, wParam, lParam)
                             # Safety emergency escape: Ctrl+Alt+Shift+U releases exclusive lock immediately
                             vk = int(kb.vkCode)
                             if (
@@ -8876,13 +8878,13 @@ class StudentAgent:
                             return 1
                         except Exception:
                             pass
-                    return user32.CallNextHookEx(self._excl_kb_hook_handle, nCode, wParam, lParam)
+                    return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
-                self._excl_kb_hook_proc = _HOOKPROC(_kb_cb)
+                if self._excl_kb_hook_proc is None:
+                    self._excl_kb_hook_proc = _HOOKPROC(_kb_cb)
                 self._excl_kb_hook_handle = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._excl_kb_hook_proc, None, 0)
             except Exception:
                 self._excl_kb_hook_handle = None
-                self._excl_kb_hook_proc = None
 
         if self._excl_mouse_hook_handle is None:
             try:
@@ -8892,33 +8894,34 @@ class StudentAgent:
                             ms = ctypes.cast(lParam, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
                             # Pass through ALL injected Teacher remote mouse events (SetCursorPos bypasses hook; mouse_event sets LLMHF_INJECTED)
                             if ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED):
-                                return user32.CallNextHookEx(self._excl_mouse_hook_handle, nCode, wParam, lParam)
+                                return user32.CallNextHookEx(None, nCode, wParam, lParam)
                             return 1
                         except Exception:
                             pass
-                    return user32.CallNextHookEx(self._excl_mouse_hook_handle, nCode, wParam, lParam)
+                    return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
-                self._excl_mouse_hook_proc = _HOOKPROC(_ms_cb)
+                if self._excl_mouse_hook_proc is None:
+                    self._excl_mouse_hook_proc = _HOOKPROC(_ms_cb)
                 self._excl_mouse_hook_handle = user32.SetWindowsHookExW(WH_MOUSE_LL, self._excl_mouse_hook_proc, None, 0)
             except Exception:
                 self._excl_mouse_hook_handle = None
-                self._excl_mouse_hook_proc = None
 
     def _uninstall_exclusive_input_hooks(self):
         if self._excl_kb_hook_handle and user32 is not None:
-            try:
-                user32.UnhookWindowsHookEx(self._excl_kb_hook_handle)
-            except Exception:
-                pass
+            h = self._excl_kb_hook_handle
             self._excl_kb_hook_handle = None
-            self._excl_kb_hook_proc = None
-        if self._excl_mouse_hook_handle and user32 is not None:
             try:
-                user32.UnhookWindowsHookEx(self._excl_mouse_hook_handle)
+                user32.UnhookWindowsHookEx(h)
             except Exception:
                 pass
+        if self._excl_mouse_hook_handle and user32 is not None:
+            h = self._excl_mouse_hook_handle
             self._excl_mouse_hook_handle = None
-            self._excl_mouse_hook_proc = None
+            try:
+                user32.UnhookWindowsHookEx(h)
+            except Exception:
+                pass
+        # Keep _excl_*_hook_proc alive forever so Windows can never jump into a GC-freed libffi closure!
 
     def _prompt_emergency_unlock(self):
         if self._unlock_dialog_open:
