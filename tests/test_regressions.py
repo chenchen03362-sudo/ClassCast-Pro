@@ -3886,6 +3886,117 @@ def test_43_immortal_kb_hook_lifecycle_and_mp4_duration_auto_repair():
     print(f"[PASS 43] Immortal _GlobalRemoteKbHook (1 proc across 15 close/reject/reinstall/GC cycles) & MP4 duration auto-repair ({fixed_dur:.2f}s) verified")
 
 
+def test_44_canvas_ctrl_wheel_zoom_grid_and_free_layout():
+    """Verify v7.36 monitoring canvas Ctrl+MouseWheel zoom across Grid & Free-Layout modes:
+    1) _ZoomableScrollArea intercepts Ctrl+Wheel without scrolling and emits zoom_requested; plain Wheel scrolls normally;
+    2) StudentCard.set_zoom() scales card/thumb/fonts proportionally from 50%..200% and re-renders crisp thumbnails from cached QImage;
+    3) Grid mode dynamically recomputes column count as zoom changes;
+    4) Free-Layout mode scales visual card positions by zoom while storing logical 1.0x coordinates on canvas drop (zero coordinate drift!).
+    """
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QColor, QImage, QWheelEvent
+    from PySide6.QtWidgets import QGridLayout, QPushButton
+    from common.protocol import DEFAULT_CONFIG
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+    assert DEFAULT_CONFIG.get("canvas_zoom") == 1.0
+
+    # Build a lightweight TeacherMainWindow instance with real _ZoomableScrollArea + _StudentGridCanvas + StudentCards
+    win = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    win.cfg = dict(DEFAULT_CONFIG)
+    win.cfg["student_layout_mode"] = "grid"
+    win.cfg["student_free_positions"] = {}
+    win.cfg["student_order"] = []
+    win._canvas_zoom = 1.0
+    win._zoom_save_timer = None
+    win.cards = {}
+    win.selected_ips = set()
+    win._log = lambda s: None
+
+    win.scroll = ta._ZoomableScrollArea()
+    win.scroll.setWidgetResizable(True)
+    win.scroll.resize(1040, 620)
+    win.scroll.viewport().resize(1040, 620)
+    win.grid_host = ta._StudentGridCanvas()
+    win.grid_layout = QGridLayout(win.grid_host)
+    win.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+    win.scroll.setWidget(win.grid_host)
+    win.btn_zoom_reset = QPushButton("100%")
+    win.scroll.zoom_requested.connect(win._on_canvas_wheel_zoom)
+
+    # Create 6 student cards with a real JPEG thumbnail
+    img = QImage(320, 180, QImage.Format_RGB32)
+    img.fill(QColor("#2563EB"))
+    from PySide6.QtCore import QBuffer, QIODevice
+    buf = QBuffer()
+    buf.open(QIODevice.WriteOnly)
+    img.save(buf, "JPG")
+    jpg_bytes = bytes(buf.data())
+    buf.close()
+
+    for i in range(6):
+        ip = f"192.168.1.{10 + i}"
+        c = ta.StudentCard(ip, f"学生{i + 1}", online=True, mac=f"AA:BB:CC:DD:EE:{10 + i:02X}")
+        c.update_info({"name": f"学生{i + 1}", "state": "在线", "thumb_bytes": jpg_bytes})
+        win.cards[ip] = c
+    win._relayout_cards()
+
+    try:
+        c0 = win.cards["192.168.1.10"]
+        assert c0.size().width() == 242 and c0.size().height() == 190
+        assert c0.thumb.size().width() == 222 and c0.thumb.size().height() == 125
+
+        # 1) Ctrl + Wheel Up (+120) zooms IN to 110%, Ctrl + Wheel Up again -> 120%
+        ev_in = QWheelEvent(
+            QPointF(200, 150), QPointF(200, 150), QPoint(0, 0), QPoint(0, 120),
+            Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False,
+        )
+        win.scroll.wheelEvent(ev_in)
+        assert ev_in.isAccepted()
+        assert abs(win._canvas_zoom - 1.10) < 0.01
+        assert win.btn_zoom_reset.text() == "110%"
+        assert c0.width() > 260 and c0.thumb.width() > 240 and not c0.thumb.pixmap().isNull()
+
+        # 2) Ctrl + Wheel Down (-720 = 6 notches) zooms OUT to 50% (clamped at CANVAS_ZOOM_MIN)
+        ev_out = QWheelEvent(
+            QPointF(200, 150), QPointF(200, 150), QPoint(0, 0), QPoint(0, -1200),
+            Qt.NoButton, Qt.ControlModifier, Qt.NoScrollPhase, False,
+        )
+        win.scroll.wheelEvent(ev_out)
+        assert abs(win._canvas_zoom - ta.CANVAS_ZOOM_MIN) < 0.01
+        assert win.btn_zoom_reset.text() == "50%"
+        assert c0.width() == 121 and c0.thumb.width() == 111
+
+        # Zooming out to 50% packs more cards per row in Grid mode (cols >= 6 on 1040px viewport)
+        pos_last = win.grid_layout.getItemPosition(win.grid_layout.indexOf(win.cards["192.168.1.15"]))
+        assert pos_last[0] == 0, f"At 50% zoom all 6 cards should fit on row 0, got row {pos_last[0]}"
+
+        # 3) Plain Wheel (NO Ctrl) must NOT change zoom!
+        ev_plain = QWheelEvent(
+            QPointF(200, 150), QPointF(200, 150), QPoint(0, 0), QPoint(0, 240),
+            Qt.NoButton, Qt.NoModifier, Qt.NoScrollPhase, False,
+        )
+        win.scroll.wheelEvent(ev_plain)
+        assert abs(win._canvas_zoom - ta.CANVAS_ZOOM_MIN) < 0.01
+
+        # 4) Free-Layout mode: drop at visual (300, 200) while zoomed to 150% -> saves logical (200, 133),
+        #    and zooming to 100% moves card cleanly to (200, 133) with zero drift!
+        win.cfg["student_layout_mode"] = "free"
+        win._set_canvas_zoom(1.50, persist=False)
+        win._on_card_dropped_on_canvas("192.168.1.10", 300, 200)
+        oid0 = win._card_order_id(c0)
+        assert win.cfg["student_free_positions"][oid0] == [200, 133], f"Unexpected logical pos: {win.cfg['student_free_positions'][oid0]}"
+        assert c0.x() == 300 and c0.y() == 200
+        win._set_canvas_zoom(1.0, persist=False)
+        assert c0.x() == 200 and c0.y() == 133 and c0.width() == 242 and win.btn_zoom_reset.text() == "100%"
+    finally:
+        win.scroll.close()
+        win.btn_zoom_reset.close()
+
+    print("[PASS 44] Monitoring canvas Ctrl+Wheel zoom (50%-200%), crisp thumb rescale, Grid repack & Free-Layout logical coords verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -3931,7 +4042,8 @@ def main():
     test_41_live_cast_audio_jitter_prebuf_resampler_and_smooth_limiter()
     test_42_mcp_daily_archive_low_token_brief_file_extract_and_http_stdio()
     test_43_immortal_kb_hook_lifecycle_and_mp4_duration_auto_repair()
-    print("\n=== ALL 43 REGRESSION TESTS PASSED (v7.35 FULLY VERIFIED) ===")
+    test_44_canvas_ctrl_wheel_zoom_grid_and_free_layout()
+    print("\n=== ALL 44 REGRESSION TESTS PASSED (v7.36 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

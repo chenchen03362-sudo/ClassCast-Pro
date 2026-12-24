@@ -155,6 +155,39 @@ class _ClassChatDropPanel(QWidget):
         event.ignore()
 
 
+CANVAS_ZOOM_MIN = 0.50
+CANVAS_ZOOM_MAX = 2.00
+CANVAS_ZOOM_STEP = 0.10
+
+
+def _clamp_canvas_zoom(val) -> float:
+    try:
+        z = float(val)
+    except Exception:
+        z = 1.0
+    if not math.isfinite(z):
+        z = 1.0
+    return round(max(CANVAS_ZOOM_MIN, min(CANVAS_ZOOM_MAX, z)), 2)
+
+
+class _ZoomableScrollArea(QScrollArea):
+    """QScrollArea that intercepts Ctrl+MouseWheel anywhere over the monitoring canvas to zoom smoothly."""
+
+    zoom_requested = Signal(int, object)  # angleDelta, viewport QPoint
+
+    def wheelEvent(self, event):
+        if event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier):
+            delta = event.angleDelta().y()
+            if delta == 0:
+                delta = event.angleDelta().x()
+            if delta != 0:
+                vp_pt = self.viewport().mapFrom(self, event.position().toPoint())
+                self.zoom_requested.emit(int(delta), vp_pt)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+
 class _StudentGridCanvas(QWidget):
     """Student canvas host widget:
     - Left-clicking empty background clears all selections; right-clicking offers layout & grid actions.
@@ -168,6 +201,7 @@ class _StudentGridCanvas(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.free_layout_mode: bool = False
+        self.zoom_scale: float = 1.0
         self.setAcceptDrops(True)
 
     def paintEvent(self, event):
@@ -178,13 +212,14 @@ class _StudentGridCanvas(QWidget):
         p = QPainter(self)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(0, 0, 0, 18))
-        step = 28
+        step = max(12, int(round(28 * self.zoom_scale)))
         rect = event.rect()
         x0 = (rect.left() // step) * step
         y0 = (rect.top() // step) * step
-        for x in range(max(14, x0), rect.right() + 1, step):
-            for y in range(max(14, y0), rect.bottom() + 1, step):
-                p.drawEllipse(x, y, 2, 2)
+        dot_sz = max(2, int(round(2 * self.zoom_scale)))
+        for x in range(max(step // 2, x0), rect.right() + 1, step):
+            for y in range(max(step // 2, y0), rect.bottom() + 1, step):
+                p.drawEllipse(x, y, dot_sz, dot_sz)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -234,7 +269,7 @@ class StudentCard(QFrame):
     right_clicked = Signal(str, object)
     reordered = Signal(str, str)  # src_key, dst_key
 
-    def __init__(self, ip: str, name: str, online: bool = True, mac: str = ""):
+    def __init__(self, ip: str, name: str, online: bool = True, mac: str = "", zoom: float = 1.0):
         super().__init__()
         self.ip = ip
         self.raw_name = name
@@ -251,6 +286,8 @@ class StudentCard(QFrame):
         self.group_color = ""
         self._drag_start_pos: QPoint | None = None
         self._drop_hover = False
+        self._zoom: float = _clamp_canvas_zoom(zoom)
+        self._raw_thumb_img: QImage | None = None
         self.setFixedSize(242, 190)
         self.setCursor(Qt.PointingHandCursor)
         self.setAcceptDrops(True)
@@ -262,9 +299,9 @@ class StudentCard(QFrame):
         shadow.setColor(QColor(0, 0, 0, 18))
         self.setGraphicsEffect(shadow)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 10, 10, 9)
-        lay.setSpacing(6)
+        self._main_lay = QVBoxLayout(self)
+        self._main_lay.setContentsMargins(10, 10, 10, 9)
+        self._main_lay.setSpacing(6)
 
         self.thumb = QLabel("等待画面...")
         self.thumb.setFixedSize(222, 125)
@@ -272,38 +309,90 @@ class StudentCard(QFrame):
         self.thumb.setStyleSheet(
             "background: #1C1C1E; color: #8E8E93; border-radius: 8px; font-size: 12px;"
         )
-        lay.addWidget(self.thumb)
+        self._main_lay.addWidget(self.thumb)
 
-        title_row = QHBoxLayout()
-        title_row.setContentsMargins(2, 0, 2, 0)
-        title_row.setSpacing(6)
+        self._title_row = QHBoxLayout()
+        self._title_row.setContentsMargins(2, 0, 2, 0)
+        self._title_row.setSpacing(6)
 
         self.status_dot = QFrame()
         self.status_dot.setFixedSize(8, 8)
         self.status_dot.setStyleSheet("background: #34C759; border-radius: 4px; border: none;")
-        title_row.addWidget(self.status_dot)
+        self._title_row.addWidget(self.status_dot)
 
         self.title_lbl = QLabel(f"{name}")
         self.title_lbl.setStyleSheet("font-weight: 600; color: #1D1D1F; font-size: 13px; background: transparent;")
-        title_row.addWidget(self.title_lbl, 1)
+        self._title_row.addWidget(self.title_lbl, 1)
 
         self.group_lbl = QLabel("")
         self.group_lbl.setVisible(False)
-        title_row.addWidget(self.group_lbl)
+        self._title_row.addWidget(self.group_lbl)
 
         self.badge_lbl = QLabel("")
         self.badge_lbl.setVisible(False)
-        title_row.addWidget(self.badge_lbl)
-        lay.addLayout(title_row)
+        self._title_row.addWidget(self.badge_lbl)
+        self._main_lay.addLayout(self._title_row)
 
         self.sub_lbl = QLabel(f"{ip} · 在线")
         self.sub_lbl.setStyleSheet("color: #86868B; font-size: 11px; padding-left: 2px; background: transparent;")
-        lay.addWidget(self.sub_lbl)
+        self._main_lay.addWidget(self.sub_lbl)
 
         if not online:
             self.set_offline()
         else:
             self._refresh_style()
+        if self._zoom != 1.0:
+            self.set_zoom(self._zoom)
+
+    def _font_px(self, base: int, lo: int = 8) -> int:
+        return max(lo, int(round(base * self._zoom)))
+
+    def _redraw_thumb(self):
+        if self._raw_thumb_img is not None and not self._raw_thumb_img.isNull() and self.online:
+            pm = QPixmap.fromImage(self._raw_thumb_img).scaled(
+                self.thumb.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            )
+            self.thumb.setPixmap(pm)
+
+    def set_zoom(self, scale: float):
+        s = _clamp_canvas_zoom(scale)
+        self._zoom = s
+        pad_x = max(5, int(round(10 * s)))
+        pad_top = max(5, int(round(10 * s)))
+        pad_bot = max(4, int(round(9 * s)))
+        sp = max(2, int(round(6 * s)))
+        card_w = max(120, int(round(242 * s)))
+        thumb_w = max(108, card_w - 2 * pad_x)
+        thumb_h = max(60, int(round(125 * s)))
+        title_px = self._font_px(13, lo=9)
+        sub_px = self._font_px(11, lo=8)
+        badge_px = self._font_px(10, lo=8)
+        min_card_h = pad_top + pad_bot + thumb_h + (title_px + 6) + (sub_px + 4) + 2 * sp
+        card_h = max(int(round(190 * s)), min_card_h)
+
+        self.setFixedSize(card_w, card_h)
+        self._main_lay.setContentsMargins(pad_x, pad_top, pad_x, pad_bot)
+        self._main_lay.setSpacing(sp)
+        self._title_row.setSpacing(max(3, int(round(6 * s))))
+        self.thumb.setFixedSize(thumb_w, thumb_h)
+        dot_sz = max(5, int(round(8 * s)))
+        self.status_dot.setFixedSize(dot_sz, dot_sz)
+
+        # Update font sizes proportionally without losing state colors
+        import re as _re
+        def _rescale_px(w, px: int):
+            ss = w.styleSheet() or ""
+            if "font-size:" in ss:
+                w.setStyleSheet(_re.sub(r"font-size:\s*\d+px", f"font-size: {px}px", ss))
+        _rescale_px(self.title_lbl, title_px)
+        _rescale_px(self.sub_lbl, sub_px)
+        _rescale_px(self.badge_lbl, badge_px)
+        _rescale_px(self.group_lbl, badge_px)
+        _rescale_px(self.thumb, self._font_px(12, lo=9))
+        dot_ss = self.status_dot.styleSheet() or ""
+        if "border-radius:" in dot_ss:
+            self.status_dot.setStyleSheet(_re.sub(r"border-radius:\s*\d+px", f"border-radius: {dot_sz // 2}px", dot_ss))
+        self._redraw_thumb()
 
     def set_selected(self, sel: bool):
         self.selected = sel
@@ -316,7 +405,7 @@ class StudentCard(QFrame):
             self.group_lbl.setText(self.group_name)
             self.group_lbl.setStyleSheet(
                 f"background: {self.group_color}; color: #FFFFFF; border-radius: 6px; "
-                f"padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                f"padding: 1px 6px; font-size: {self._font_px(10, lo=8)}px; font-weight: 700;"
             )
             self.group_lbl.setVisible(True)
         else:
@@ -327,7 +416,7 @@ class StudentCard(QFrame):
         if self.unread_chat_count > 0 and self.online and not self.hand_raised:
             self.badge_lbl.setText(f"消息 {self.unread_chat_count}")
             self.badge_lbl.setStyleSheet(
-                "background: #FFE5E5; color: #D70015; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                f"background: #FFE5E5; color: #D70015; border-radius: 6px; padding: 1px 6px; font-size: {self._font_px(10, lo=8)}px; font-weight: 700;"
             )
             self.badge_lbl.setVisible(True)
         elif self.unread_chat_count == 0 and self.online and not self.hand_raised:
@@ -387,18 +476,20 @@ class StudentCard(QFrame):
         self.online = False
         self.hand_raised = False
         self.hand_msg = ""
+        self._raw_thumb_img = None
         self.thumb.setPixmap(QPixmap())
         self.thumb.setText("已关机 / 离线\n双击或右键远程开机")
         self.thumb.setStyleSheet(
-            "background: #E5E5EA; color: #8E8E93; border-radius: 8px; font-size: 12px;"
+            f"background: #E5E5EA; color: #8E8E93; border-radius: 8px; font-size: {self._font_px(12, lo=9)}px;"
         )
-        self.status_dot.setStyleSheet("background: #AEAEB2; border-radius: 4px; border: none;")
+        dot_r = max(2, self.status_dot.width() // 2)
+        self.status_dot.setStyleSheet(f"background: #AEAEB2; border-radius: {dot_r}px; border: none;")
         card_title = self.teacher_note or self.student_note or self.student_name or self.raw_name
         self.title_lbl.setText(card_title)
-        self.title_lbl.setStyleSheet("font-weight: 600; color: #6E6E73; font-size: 13px; background: transparent;")
+        self.title_lbl.setStyleSheet(f"font-weight: 600; color: #6E6E73; font-size: {self._font_px(13, lo=9)}px; background: transparent;")
         self.badge_lbl.setText("离线")
         self.badge_lbl.setStyleSheet(
-            "background: #E5E5EA; color: #6E6E73; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+            f"background: #E5E5EA; color: #6E6E73; border-radius: 6px; padding: 1px 6px; font-size: {self._font_px(10, lo=8)}px; font-weight: 600;"
         )
         self.badge_lbl.setVisible(True)
         ip_disp = self.ip if not self.ip.startswith("MAC:") else "未分配IP"
@@ -409,7 +500,7 @@ class StudentCard(QFrame):
             self.sub_lbl.setText(f"自备注 · {ip_disp} · {mac_disp}")
         else:
             self.sub_lbl.setText(f"{ip_disp} · {mac_disp}")
-        self.sub_lbl.setStyleSheet("color: #8E8E93; font-size: 11px; padding-left: 2px; background: transparent;")
+        self.sub_lbl.setStyleSheet(f"color: #8E8E93; font-size: {self._font_px(11, lo=8)}px; padding-left: 2px; background: transparent;")
         notes_tip = (
             f"老师备注：{self.teacher_note or '无'} | 学生自设备注：{self.student_note or '无'} | 原设备名：{self.raw_name}"
         )
@@ -448,28 +539,32 @@ class StudentCard(QFrame):
         self.hand_msg = str(info.get("hand_msg", "") or "").strip()
 
         card_title = self.teacher_note or self.student_note or self.raw_name
+        t_px = self._font_px(13, lo=9)
+        s_px = self._font_px(11, lo=8)
+        b_px = self._font_px(10, lo=8)
+        dot_r = max(2, self.status_dot.width() // 2)
         self.title_lbl.setText(card_title)
-        self.title_lbl.setStyleSheet("font-weight: 600; color: #1D1D1F; font-size: 13px; background: transparent;")
+        self.title_lbl.setStyleSheet(f"font-weight: 600; color: #1D1D1F; font-size: {t_px}px; background: transparent;")
 
         if self.hand_raised:
-            self.status_dot.setStyleSheet("background: #FF9500; border-radius: 4px; border: none;")
+            self.status_dot.setStyleSheet(f"background: #FF9500; border-radius: {dot_r}px; border: none;")
             self.badge_lbl.setText("举手")
             self.badge_lbl.setStyleSheet(
-                "background: #FFF0D6; color: #C96A00; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                f"background: #FFF0D6; color: #C96A00; border-radius: 6px; padding: 1px 6px; font-size: {b_px}px; font-weight: 700;"
             )
             self.badge_lbl.setVisible(True)
         else:
-            self.status_dot.setStyleSheet("background: #34C759; border-radius: 4px; border: none;")
+            self.status_dot.setStyleSheet(f"background: #34C759; border-radius: {dot_r}px; border: none;")
             if self.unread_chat_count > 0:
                 self.badge_lbl.setText(f"消息 {self.unread_chat_count}")
                 self.badge_lbl.setStyleSheet(
-                    "background: #FFE5E5; color: #D70015; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 700;"
+                    f"background: #FFE5E5; color: #D70015; border-radius: 6px; padding: 1px 6px; font-size: {b_px}px; font-weight: 700;"
                 )
                 self.badge_lbl.setVisible(True)
             elif adm:
                 self.badge_lbl.setText("高权")
                 self.badge_lbl.setStyleSheet(
-                    "background: #EAF3FF; color: #007AFF; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600;"
+                    f"background: #EAF3FF; color: #007AFF; border-radius: 6px; padding: 1px 6px; font-size: {b_px}px; font-weight: 600;"
                 )
                 self.badge_lbl.setVisible(True)
             else:
@@ -483,7 +578,7 @@ class StudentCard(QFrame):
         if self.hand_raised:
             msg_short = (self.hand_msg[:18] + "…") if len(self.hand_msg) > 18 else (self.hand_msg or "请求老师帮助")
             self.sub_lbl.setText(f"举手: {msg_short}")
-            self.sub_lbl.setStyleSheet("color: #C96A00; font-weight: 600; font-size: 11px; padding-left: 2px; background: transparent;")
+            self.sub_lbl.setStyleSheet(f"color: #C96A00; font-weight: 600; font-size: {s_px}px; padding-left: 2px; background: transparent;")
             self.setToolTip(
                 f"[举手] {self.student_name} ({self.ip}) 正在举手提问！\n"
                 f"{notes_tip}\n"
@@ -494,7 +589,7 @@ class StudentCard(QFrame):
                 self.sub_lbl.setText(f"学生备注: {self.student_note} · {ver}")
             else:
                 self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
-            self.sub_lbl.setStyleSheet("color: #C96A00; font-size: 11px; padding-left: 2px; background: transparent;")
+            self.sub_lbl.setStyleSheet(f"color: #C96A00; font-size: {s_px}px; padding-left: 2px; background: transparent;")
             self.setToolTip(f"{self.student_name} ({self.ip})\n{notes_tip}\n当前版本 {ver} ({priv_tip})，可点击「更新学生端」升级至 {APP_VERSION}")
         else:
             if both_diff:
@@ -503,7 +598,7 @@ class StudentCard(QFrame):
                 self.sub_lbl.setText(f"自备注 · {self.ip} · {state}{ver_tag}")
             else:
                 self.sub_lbl.setText(f"{self.ip} · {state}{ver_tag}")
-            self.sub_lbl.setStyleSheet("color: #86868B; font-size: 11px; padding-left: 2px; background: transparent;")
+            self.sub_lbl.setStyleSheet(f"color: #86868B; font-size: {s_px}px; padding-left: 2px; background: transparent;")
             self.setToolTip(f"{self.student_name} ({self.ip})\n{notes_tip}\n{ver or ''} · {priv_tip} — 双击远程控制 / 右键重命名或更多操作")
 
         if prev_hand != self.hand_raised or was_offline:
@@ -511,18 +606,16 @@ class StudentCard(QFrame):
         if was_offline and not info.get("thumb_bytes"):
             self.thumb.setText("已上线，等待画面...")
             self.thumb.setStyleSheet(
-                "background: #1C1C1E; color: #8E8E93; border-radius: 8px; font-size: 12px;"
+                f"background: #1C1C1E; color: #8E8E93; border-radius: 8px; font-size: {self._font_px(12, lo=9)}px;"
             )
 
         tb = info.get("thumb_bytes")
         if tb:
             img = QImage.fromData(tb, "JPG")
             if not img.isNull():
+                self._raw_thumb_img = img
                 self.thumb.setStyleSheet("background: #1C1C1E; border-radius: 8px;")
-                pm = QPixmap.fromImage(img).scaled(
-                    self.thumb.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-                self.thumb.setPixmap(pm)
+                self._redraw_thumb()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -641,6 +734,12 @@ class TeacherMainWindow(QMainWindow):
             self.cfg["student_layout_mode"] = "grid"
         if not isinstance(self.cfg.get("student_free_positions"), dict):
             self.cfg["student_free_positions"] = {}
+        self._canvas_zoom: float = _clamp_canvas_zoom(self.cfg.get("canvas_zoom", 1.0))
+        self.cfg["canvas_zoom"] = self._canvas_zoom
+        self._zoom_save_timer = QTimer(self)
+        self._zoom_save_timer.setSingleShot(True)
+        self._zoom_save_timer.setInterval(350)
+        self._zoom_save_timer.timeout.connect(lambda: save_config(self.cfg))
         if not isinstance(self.cfg.get("active_grouping"), dict):
             self.cfg["active_grouping"] = {"active": False}
         # Remove Teacher PC's own IP from known_students if it was ever recorded accidentally
@@ -1015,6 +1114,12 @@ class TeacherMainWindow(QMainWindow):
         bar2.addWidget(self.btn_layout_mode)
         self._refresh_layout_mode_btn()
 
+        self.btn_zoom_reset = QPushButton(f"{int(round(self._canvas_zoom * 100))}%")
+        self.btn_zoom_reset.setObjectName("GhostBtn")
+        self.btn_zoom_reset.setToolTip("画布缩放比例（按住 Ctrl + 鼠标滚轮放大缩小，快捷键 Ctrl+加减号 / Ctrl+0，点击恢复 100%）")
+        self.btn_zoom_reset.clicked.connect(lambda: self._set_canvas_zoom(1.0))
+        bar2.addWidget(self.btn_zoom_reset)
+
         bar2.addWidget(self._make_divider())
 
         btn_open_rec = QPushButton("录屏目录")
@@ -1034,24 +1139,36 @@ class TeacherMainWindow(QMainWindow):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        self.scroll = QScrollArea()
+        self.scroll = _ZoomableScrollArea()
         self.scroll.setObjectName("StudentScroll")
         self.scroll.setWidgetResizable(True)
+        self.scroll.zoom_requested.connect(self._on_canvas_wheel_zoom)
         self.grid_host = _StudentGridCanvas()
+        self.grid_host.zoom_scale = self._canvas_zoom
         self.grid_host.setObjectName("GridHost")
         self.grid_host.blank_clicked.connect(self._select_none)
         self.grid_host.blank_right_clicked.connect(self._on_blank_context_menu)
         self.grid_host.card_dropped_on_canvas.connect(self._on_card_dropped_on_canvas)
         self.grid_layout = QGridLayout(self.grid_host)
         self.grid_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-        self.grid_layout.setSpacing(16)
-        self.grid_layout.setContentsMargins(20, 18, 20, 18)
+        self.grid_layout.setSpacing(max(6, int(round(16 * self._canvas_zoom))))
+        mx = max(8, int(round(20 * self._canvas_zoom)))
+        my = max(8, int(round(18 * self._canvas_zoom)))
+        self.grid_layout.setContentsMargins(mx, my, mx, my)
         self.scroll.setWidget(self.grid_host)
         body.addWidget(self.scroll, 1)
 
-        # Ctrl+A selects all student cards cleanly (unless focus is inside a text input)
+        # Ctrl+A selects all student cards; Ctrl+= / Ctrl+- / Ctrl+0 zoom canvas cleanly
         self._sc_select_all = QShortcut(QKeySequence.SelectAll, self)
         self._sc_select_all.activated.connect(self._on_ctrl_a_shortcut)
+        self._sc_zoom_in_eq = QShortcut(QKeySequence("Ctrl+="), self)
+        self._sc_zoom_in_eq.activated.connect(lambda: self._on_zoom_shortcut(CANVAS_ZOOM_STEP))
+        self._sc_zoom_in_plus = QShortcut(QKeySequence("Ctrl++"), self)
+        self._sc_zoom_in_plus.activated.connect(lambda: self._on_zoom_shortcut(CANVAS_ZOOM_STEP))
+        self._sc_zoom_out = QShortcut(QKeySequence("Ctrl+-"), self)
+        self._sc_zoom_out.activated.connect(lambda: self._on_zoom_shortcut(-CANVAS_ZOOM_STEP))
+        self._sc_zoom_reset = QShortcut(QKeySequence("Ctrl+0"), self)
+        self._sc_zoom_reset.activated.connect(lambda: self._on_zoom_shortcut(0.0))
 
         sidebar = QFrame()
         sidebar.setObjectName("RightSidebar")
@@ -1240,7 +1357,7 @@ class TeacherMainWindow(QMainWindow):
         return online_sel if online_sel else ["ALL"]
 
     def _create_card(self, key: str, disp_name: str, raw_name: str, online: bool, mac: str = "") -> StudentCard:
-        card = StudentCard(key, disp_name, online=online, mac=mac)
+        card = StudentCard(key, disp_name, online=online, mac=mac, zoom=getattr(self, "_canvas_zoom", 1.0))
         card.raw_name = raw_name
         card.clicked.connect(self._on_card_clicked)
         card.double_clicked.connect(self._open_remote_control)
@@ -4625,6 +4742,65 @@ class TeacherMainWindow(QMainWindow):
             return
         self._select_all()
 
+    def _on_zoom_shortcut(self, delta_zoom: float):
+        fw = QApplication.focusWidget()
+        if isinstance(fw, (QLineEdit, QTextEdit, QPlainTextEdit)):
+            return
+        if delta_zoom == 0.0:
+            self._set_canvas_zoom(1.0)
+        else:
+            self._set_canvas_zoom(self._canvas_zoom + delta_zoom)
+
+    def _on_canvas_wheel_zoom(self, angle_delta: int, anchor_vp_pos=None):
+        steps = float(angle_delta) / 120.0
+        step_delta = steps * CANVAS_ZOOM_STEP
+        if abs(step_delta) < 0.02:
+            step_delta = CANVAS_ZOOM_STEP if angle_delta > 0 else -CANVAS_ZOOM_STEP
+        self._set_canvas_zoom(self._canvas_zoom + step_delta, anchor_vp_pos=anchor_vp_pos)
+
+    def _set_canvas_zoom(self, new_zoom: float, anchor_vp_pos=None, persist: bool = True):
+        old_z = getattr(self, "_canvas_zoom", 1.0)
+        z = _clamp_canvas_zoom(new_zoom)
+        if abs(z - old_z) < 0.005:
+            return
+        # Capture logical content point under cursor so zooming stays anchored to mouse position
+        hbar = self.scroll.horizontalScrollBar() if hasattr(self, "scroll") else None
+        vbar = self.scroll.verticalScrollBar() if hasattr(self, "scroll") else None
+        anchor_content = None
+        if anchor_vp_pos is not None and hbar is not None and vbar is not None and old_z > 0:
+            ax, ay = float(anchor_vp_pos.x()), float(anchor_vp_pos.y())
+            anchor_content = ((hbar.value() + ax) / old_z, (vbar.value() + ay) / old_z, ax, ay)
+
+        self._canvas_zoom = z
+        self.cfg["canvas_zoom"] = z
+        if hasattr(self, "grid_host"):
+            self.grid_host.zoom_scale = z
+        if hasattr(self, "btn_zoom_reset"):
+            self.btn_zoom_reset.setText(f"{int(round(z * 100))}%")
+            if abs(z - 1.0) > 0.005:
+                self.btn_zoom_reset.setStyleSheet(
+                    "QPushButton { background: #EAF3FF; color: #007AFF; border: 1px solid #007AFF; border-radius: 7px; padding: 4px 10px; font-weight: 600; }"
+                    "QPushButton:hover { background: #D9EBFF; }"
+                )
+            else:
+                self.btn_zoom_reset.setStyleSheet("")
+
+        for card in self.cards.values():
+            card.set_zoom(z)
+        self._relayout_cards()
+
+        if anchor_content is not None and hbar is not None and vbar is not None:
+            cx, cy, ax, ay = anchor_content
+            hbar.setValue(max(0, int(round(cx * z - ax))))
+            vbar.setValue(max(0, int(round(cy * z - ay))))
+
+        if persist:
+            tmr = getattr(self, "_zoom_save_timer", None)
+            if tmr is not None:
+                tmr.start()
+            else:
+                save_config(self.cfg)
+
     def _is_free_layout(self) -> bool:
         return str(self.cfg.get("student_layout_mode") or "grid") == "free"
 
@@ -4650,16 +4826,17 @@ class TeacherMainWindow(QMainWindow):
     def _set_layout_mode(self, mode: str):
         clean = "free" if mode == "free" else "grid"
         if clean == "free":
-            # Seed any cards without saved free positions from their current visual coordinates so nothing jumps!
+            # Seed any cards without saved free positions from their logical 1.0x coordinates so nothing jumps!
             free_pos = self.cfg.setdefault("student_free_positions", {})
+            z = getattr(self, "_canvas_zoom", 1.0) or 1.0
             cols = max(2, (self.scroll.viewport().width() - 36) // 258) if hasattr(self, "scroll") else 4
             for idx, k in enumerate(self._sorted_card_keys()):
                 c = self.cards[k]
                 oid = self._card_order_id(c)
                 if oid not in free_pos:
-                    cx, cy = c.x(), c.y()
+                    cx, cy = int(round(c.x() / z)), int(round(c.y() / z))
                     if cx >= 10 and cy >= 10 and c.isVisible():
-                        free_pos[oid] = [int(cx), int(cy)]
+                        free_pos[oid] = [cx, cy]
                     else:
                         free_pos[oid] = [20 + (idx % cols) * 258, 18 + (idx // cols) * 206]
         self.cfg["student_layout_mode"] = clean
@@ -4690,6 +4867,9 @@ class TeacherMainWindow(QMainWindow):
         is_free = self._is_free_layout()
         act_toggle_mode = menu.addAction("切换为网格排列" if is_free else "切换为自定义布局（不遵循网格）")
         act_align = menu.addAction("按网格整齐对齐当前卡片位置") if is_free else None
+        act_zoom_reset = None
+        if abs(getattr(self, "_canvas_zoom", 1.0) - 1.0) > 0.005:
+            act_zoom_reset = menu.addAction("恢复画布默认缩放 (100%)")
         act_reset = None
         if self.cfg.get("student_order"):
             act_reset = menu.addAction("恢复默认机位排序")
@@ -4702,6 +4882,8 @@ class TeacherMainWindow(QMainWindow):
             self._toggle_layout_mode()
         elif act_align is not None and chosen == act_align:
             self._align_free_positions_to_grid()
+        elif act_zoom_reset is not None and chosen == act_zoom_reset:
+            self._set_canvas_zoom(1.0)
         elif act_reset is not None and chosen == act_reset:
             self._reset_student_order()
 
@@ -4821,20 +5003,21 @@ class TeacherMainWindow(QMainWindow):
         )
 
     def _on_card_dropped_on_canvas(self, src_key: str, x: int, y: int):
-        """Free-layout mode: place dragged card at arbitrary (x, y) coordinate on canvas (not bound to grid)."""
+        """Free-layout mode: place dragged card at arbitrary (x, y) coordinate on canvas (stored in logical 1.0x coords)."""
         if not TeacherMainWindow._is_free_layout(self) or src_key not in self.cards:
             return
         card = self.cards[src_key]
         oid = self._card_order_id(card)
-        nx = max(16, int(x))
-        ny = max(16, int(y))
+        z = getattr(self, "_canvas_zoom", 1.0) or 1.0
+        lx = max(16, int(round(x / z)))
+        ly = max(16, int(round(y / z)))
         free_pos = self.cfg.setdefault("student_free_positions", {})
-        free_pos[oid] = [nx, ny]
+        free_pos[oid] = [lx, ly]
         save_config(self.cfg)
-        card.move(nx, ny)
+        card.move(int(round(lx * z)), int(round(ly * z)))
         card.raise_()
         self._update_free_canvas_bounds()
-        self._log(f"已自定义机位位置：{card.student_name} -> ({nx}, {ny})")
+        self._log(f"已自定义机位位置：{card.student_name} -> ({lx}, {ly})")
 
     def _reset_student_order(self):
         self.cfg["student_order"] = []
@@ -5250,9 +5433,18 @@ class TeacherMainWindow(QMainWindow):
     def _relayout_cards(self):
         while self.grid_layout.count():
             self.grid_layout.takeAt(0)
-        cols = max(2, (self.scroll.viewport().width() - 36) // 258)
+        z = getattr(self, "_canvas_zoom", 1.0) or 1.0
+        sp = max(6, int(round(16 * z)))
+        mx = max(8, int(round(20 * z)))
+        my = max(8, int(round(18 * z)))
+        self.grid_layout.setSpacing(sp)
+        self.grid_layout.setContentsMargins(mx, my, mx, my)
+        card_w = max(120, int(round(242 * z)))
+        vp_w = self.scroll.viewport().width() if hasattr(self, "scroll") else 1020
+        cols = max(1, (vp_w - 2 * mx + sp) // (card_w + sp))
         if self._is_free_layout():
             self.grid_host.free_layout_mode = True
+            self.grid_host.zoom_scale = z
             self.grid_layout.setEnabled(False)
             free_pos = self.cfg.setdefault("student_free_positions", {})
             occupied: list[tuple[int, int]] = []
@@ -5261,20 +5453,21 @@ class TeacherMainWindow(QMainWindow):
                 if oid in free_pos and isinstance(free_pos[oid], (list, tuple)) and len(free_pos[oid]) == 2:
                     occupied.append((int(free_pos[oid][0]), int(free_pos[oid][1])))
             dirty = False
+            logical_cols = max(2, (vp_w - 36) // 258)
             for ip in self._sorted_card_keys():
                 card = self.cards[ip]
                 oid = self._card_order_id(card)
                 pos = free_pos.get(oid)
                 if isinstance(pos, (list, tuple)) and len(pos) == 2:
-                    nx, ny = max(16, int(pos[0])), max(16, int(pos[1]))
+                    lx, ly = max(16, int(pos[0])), max(16, int(pos[1]))
                 else:
-                    nx, ny = self._find_free_slot(occupied, cols)
-                    free_pos[oid] = [nx, ny]
-                    occupied.append((nx, ny))
+                    lx, ly = self._find_free_slot(occupied, logical_cols)
+                    free_pos[oid] = [lx, ly]
+                    occupied.append((lx, ly))
                     dirty = True
                 if card.parent() is not self.grid_host:
                     card.setParent(self.grid_host)
-                card.move(nx, ny)
+                card.move(int(round(lx * z)), int(round(ly * z)))
                 card.show()
             if dirty:
                 save_config(self.cfg)
@@ -5283,6 +5476,7 @@ class TeacherMainWindow(QMainWindow):
             return
 
         self.grid_host.free_layout_mode = False
+        self.grid_host.zoom_scale = z
         self.grid_host.setMinimumSize(0, 0)
         self.grid_layout.setEnabled(True)
         for idx, ip in enumerate(self._sorted_card_keys()):
