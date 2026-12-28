@@ -3997,6 +3997,143 @@ def test_44_canvas_ctrl_wheel_zoom_grid_and_free_layout():
     print("[PASS 44] Monitoring canvas Ctrl+Wheel zoom (50%-200%), crisp thumb rescale, Grid repack & Free-Layout logical coords verified")
 
 
+def test_45_mpv_vulkan_dll_bundle_and_multi_stage_vo_fallback():
+    """Verify v7.37 bundled vulkan-1.dll satisfies mpv.exe PE static import, 5-stage VO fallback ladder,
+    0xC0000135 DLL error reporting, and safe cast-lock release when mpv.exe is missing or fails to spawn.
+    """
+    import collections
+    import struct
+    from unittest.mock import MagicMock, patch
+    import student.student_app as sa
+
+    # 1) Static PE import audit of student/mpv/mpv.exe + bundled vulkan-1.dll verification
+    mpv_dir = ROOT / "student" / "mpv"
+    mpv_exe = mpv_dir / "mpv.exe"
+    vk_dll = mpv_dir / "vulkan-1.dll"
+    if mpv_exe.exists():
+        assert vk_dll.exists() and vk_dll.stat().st_size > 500_000, f"Bundled vulkan-1.dll missing or truncated: {vk_dll}"
+        data = mpv_exe.read_bytes()
+        pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+        assert data[pe_off:pe_off + 4] == b"PE\x00\x00"
+        num_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+        opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+        opt_off = pe_off + 24
+        magic = struct.unpack_from("<H", data, opt_off)[0]
+        dd_off = opt_off + (112 if magic == 0x20B else 96)
+        imp_rva, _ = struct.unpack_from("<II", data, dd_off + 8)
+        sec_off = opt_off + opt_sz
+        sections = []
+        for i in range(num_sec):
+            o = sec_off + i * 40
+            vs, va, rsz, rptr = struct.unpack_from("<IIII", data, o + 8)
+            sections.append((va, max(vs, rsz), rptr))
+
+        def _rva2off(rva: int) -> int:
+            for va, span, rptr in sections:
+                if va <= rva < va + span:
+                    return rptr + (rva - va)
+            return -1
+
+        imports = set()
+        off = _rva2off(imp_rva)
+        while off >= 0:
+            _, _, _, name_rva, _ = struct.unpack_from("<IIIII", data, off)
+            if name_rva == 0:
+                break
+            no = _rva2off(name_rva)
+            end = data.find(b"\x00", no)
+            imports.add(data[no:end].decode("ascii", "ignore").lower())
+            off += 20
+        assert "vulkan-1.dll" in imports, f"Expected vulkan-1.dll in mpv.exe PE imports, got {sorted(imports)}"
+
+    # 2) Progressive 5-stage Windows VO fallback ladder (0..4) + macOS
+    assert sa._mpv_vo_args_for_stage(0, use_wifi_mode=False, is_mac=False) == []
+    assert sa._mpv_vo_args_for_stage(0, use_wifi_mode=True, is_mac=False) == ["--hwdec=auto-safe"]
+    assert sa._mpv_vo_args_for_stage(1, use_wifi_mode=False, is_mac=False) == ["--hwdec=no"]
+    assert sa._mpv_vo_args_for_stage(2, use_wifi_mode=False, is_mac=False) == ["--hwdec=no", "--vo=gpu", "--gpu-api=opengl"]
+    assert sa._mpv_vo_args_for_stage(3, use_wifi_mode=False, is_mac=False) == ["--hwdec=no", "--vo=direct3d"]
+    s4 = sa._mpv_vo_args_for_stage(4, use_wifi_mode=False, is_mac=False)
+    assert "--d3d11-adapter=Microsoft Basic Render Driver" in s4 and "--hwdec=no" in s4
+    assert sa._mpv_vo_args_for_stage(0, use_wifi_mode=True, is_mac=True) == ["--hwdec=videotoolbox"]
+    assert sa._mpv_vo_args_for_stage(1, use_wifi_mode=False, is_mac=True) == ["--hwdec=no", "--vo=gpu"]
+
+    # 3) _cast_watchdog steps stage 0->1->2->3->4, captures 0xC0000135 missing-DLL code, and releases on 5th rapid exit
+    agent = MagicMock(spec=sa.StudentAgent)
+    agent.casting = True
+    agent.teacher_casting = True
+    agent.cast_locked = True
+    agent._hb_fail_count = 0
+    agent._exclusive_ctrl_active = False
+    agent._mpv_fail_times = collections.deque(maxlen=8)
+    agent._force_wifi_stream = False
+    agent._mpv_safe_mode = False
+    agent._mpv_fallback_stage = 0
+    agent._mpv_last_err = ""
+    agent.dock_bar = MagicMock()
+    dead_dll = MagicMock()
+    dead_dll.poll.return_value = -1073741515  # 0xC0000135 STATUS_DLL_NOT_FOUND
+    dead_dll.returncode = -1073741515
+    agent.mpv_proc = dead_dll
+
+    stages_seen = []
+    for i in range(4):
+        sa.StudentAgent._cast_watchdog(agent)
+        stages_seen.append(agent._mpv_fallback_stage)
+    assert stages_seen == [1, 2, 3, 4], f"Expected progressive stages [1,2,3,4], got {stages_seen}"
+    assert "0xC0000135" in agent._mpv_last_err
+    assert agent._force_wifi_stream is True and agent._mpv_safe_mode is True
+    # 5th rapid exit releases cast lock cleanly and resets stage to 0
+    sa.StudentAgent._cast_watchdog(agent)
+    assert agent.casting is False and agent.cast_locked is False and agent._mpv_fallback_stage == 0
+    agent.dock_bar.set_suppressed.assert_called_with(False)
+
+    # 4) _launch_mpv safely releases cast & restores dock_bar when mpv.exe is missing or Popen throws OSError
+    def _make_stub():
+        st = sa.StudentAgent.__new__(sa.StudentAgent)
+        st.casting = True
+        st.teacher_casting = True
+        st.cast_hidden_by_student = False
+        st.cast_locked = True
+        st.cast_params = {"force_fullscreen": True, "with_audio": False, "stream_url": "http://127.0.0.1:12345/live.ts"}
+        st.cfg = {"multicast_ip": "239.255.10.2", "video_port": 12340}
+        st.my_ip = "127.0.0.1"
+        st.is_wifi = False
+        st._force_wifi_stream = False
+        st._mpv_safe_mode = False
+        st._mpv_fallback_stage = 0
+        st._mpv_last_err = ""
+        st._mpv_launch_mono = 0.0
+        st.mpv_proc = None
+        st.pcm_player = None
+        st.state_text = "收看投屏(锁屏)"
+        st.dock_bar = MagicMock()
+        st._uninstall_cast_lock_hook = MagicMock()
+        st._install_cast_lock_hook = MagicMock()
+        st._ensure_mpv_configs = MagicMock()
+        st._show_toast = MagicMock()
+        st._push_heartbeat_soon = MagicMock()
+        return st
+
+    stub1 = _make_stub()
+    with patch.object(sa, "find_mpv", return_value=Path(ROOT / "nonexistent_mpv_99999.exe")):
+        sa.StudentAgent._launch_mpv(stub1)
+    assert stub1.casting is False and stub1.cast_locked is False
+    assert stub1.state_text == "在线(投屏异常)"
+    assert "未找到播放器" in stub1._mpv_last_err
+    stub1.dock_bar.set_suppressed.assert_called_with(False)
+
+    stub2 = _make_stub()
+    with patch.object(sa, "find_mpv", return_value=Path(sys.executable)), \
+         patch.object(sa.subprocess, "Popen", side_effect=OSError("Access denied")):
+        sa.StudentAgent._launch_mpv(stub2)
+    assert stub2.casting is False and stub2.cast_locked is False
+    assert stub2.state_text == "在线(投屏异常)"
+    assert "Access denied" in stub2._mpv_last_err
+    stub2.dock_bar.set_suppressed.assert_called_with(False)
+
+    print("[PASS 45] Bundled vulkan-1.dll PE import check, 5-stage mpv VO fallback (incl. WARP), 0xC0000135 diag & launch-failure recovery verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4043,7 +4180,8 @@ def main():
     test_42_mcp_daily_archive_low_token_brief_file_extract_and_http_stdio()
     test_43_immortal_kb_hook_lifecycle_and_mp4_duration_auto_repair()
     test_44_canvas_ctrl_wheel_zoom_grid_and_free_layout()
-    print("\n=== ALL 44 REGRESSION TESTS PASSED (v7.36 FULLY VERIFIED) ===")
+    test_45_mpv_vulkan_dll_bundle_and_multi_stage_vo_fallback()
+    print("\n=== ALL 45 REGRESSION TESTS PASSED (v7.37 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -85,6 +85,13 @@ def copy_runtime_assets(app_dir: Path, ico_name: str):
     if mpv_dst.exists():
         shutil.rmtree(mpv_dst)
     shutil.copytree(ROOT / "student" / "mpv", mpv_dst)
+    # Ensure Khronos vulkan-1.dll is bundled beside mpv.exe (static PE import of mpv.exe;
+    # prevents 0xC0000135 missing-DLL failure on lab Windows PCs without Vulkan/GPU drivers!)
+    vk_dst = mpv_dst / "vulkan-1.dll"
+    if not vk_dst.exists():
+        vk_sys = Path(r"C:\Windows\System32\vulkan-1.dll")
+        if vk_sys.exists():
+            shutil.copy2(vk_sys, vk_dst)
     ast_dst = app_dir / "assets"
     ast_dst.mkdir(exist_ok=True)
     shutil.copy2(ASSETS_DIR / ico_name, ast_dst / ico_name)

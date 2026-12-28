@@ -7922,6 +7922,38 @@ def _detect_is_wifi(ip: str) -> bool:
     return detect_is_wifi_os(ip)
 
 
+def _mpv_vo_args_for_stage(stage: int, use_wifi_mode: bool, is_mac: bool = IS_MAC) -> list[str]:
+    """Return progressive mpv decoder/VO fallback flags (Stage 0..4).
+
+    Windows 5-stage ladder ensures playback succeeds on every PC (even with broken GPU drivers
+    or Microsoft Basic Display Adapter):
+      0: default D3D11 GPU VO + HW decode (d3d11va wired / auto-safe Wi-Fi)
+      1: D3D11 GPU VO + software decode (--hwdec=no)
+      2: OpenGL GPU VO + software decode (--vo=gpu --gpu-api=opengl)
+      3: Legacy Direct3D9 VO + software decode (--vo=direct3d)
+      4: Windows built-in WARP software D3D11 (--d3d11-adapter=Microsoft Basic Render Driver)
+    """
+    st = max(0, min(4, int(stage or 0)))
+    if is_mac:
+        if st == 0:
+            return ["--hwdec=videotoolbox"] if use_wifi_mode else []
+        return ["--hwdec=no", "--vo=gpu"]
+    if st == 0:
+        return ["--hwdec=auto-safe"] if use_wifi_mode else []
+    if st == 1:
+        return ["--hwdec=no"]
+    if st == 2:
+        return ["--hwdec=no", "--vo=gpu", "--gpu-api=opengl"]
+    if st == 3:
+        return ["--hwdec=no", "--vo=direct3d"]
+    return [
+        "--hwdec=no",
+        "--vo=gpu",
+        "--gpu-api=d3d11",
+        "--d3d11-adapter=Microsoft Basic Render Driver",
+    ]
+
+
 class StudentAgent:
     def __init__(self, app: QApplication):
         self.app = app
@@ -7956,7 +7988,10 @@ class StudentAgent:
         self._power_sync_lock = threading.Lock()
         self._force_wifi_stream: bool = False
         self._mpv_safe_mode: bool = False
-        self._mpv_fail_times: collections.deque = collections.deque(maxlen=6)
+        self._mpv_fallback_stage: int = 0
+        self._mpv_last_err: str = ""
+        self._mpv_launch_mono: float = 0.0
+        self._mpv_fail_times: collections.deque = collections.deque(maxlen=8)
         self._hb_tick: int = 0
         self._mac_focus_tick: int = 0
         self._mac_power_cancel = threading.Event()
@@ -8022,6 +8057,12 @@ class StudentAgent:
                 "excl_kb_hook": bool(self._excl_kb_hook_handle),
                 "excl_mouse_hook": bool(self._excl_mouse_hook_handle),
                 "lock_kb_hook": bool(self._lock_hook_handle),
+                "casting": bool(self.casting),
+                "teacher_casting": bool(self.teacher_casting),
+                "cast_locked": bool(self.cast_locked),
+                "mpv_pid": int(self.mpv_proc.pid) if (self.mpv_proc and self.mpv_proc.poll() is None) else 0,
+                "mpv_fallback_stage": int(self._mpv_fallback_stage),
+                "mpv_last_err": str(self._mpv_last_err),
             },
         )
         self.remote_srv.start()
@@ -8994,9 +9035,45 @@ class StudentAgent:
             pass
         threading.Thread(target=self._apply_local_power_schedules_sync, daemon=True).start()
 
+    def _release_cast_on_launch_error(self, err_msg: str):
+        self._mpv_last_err = str(err_msg)
+        self.teacher_casting = False
+        self.cast_hidden_by_student = False
+        self.casting = False
+        self.cast_locked = False
+        try:
+            self._uninstall_cast_lock_hook()
+        except Exception:
+            pass
+        try:
+            self._kill_mpv()
+        except Exception:
+            pass
+        self.state_text = "在线(投屏异常)"
+        if getattr(self, "dock_bar", None) is not None:
+            try:
+                self.dock_bar.set_suppressed(False)
+                self.dock_bar.set_cast_toggle_state(False, False)
+            except Exception:
+                pass
+        if hasattr(self, "act_cast_toggle"):
+            try:
+                self.act_cast_toggle.setVisible(False)
+            except Exception:
+                pass
+        try:
+            self._show_toast("投屏播放器启动失败", f"{err_msg}，请通知老师推送更新学生端。")
+        except Exception:
+            pass
+        try:
+            threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
+        except Exception:
+            pass
+
     def _launch_mpv(self):
         mpv_exe = find_mpv()
         if not mpv_exe.exists():
+            self._release_cast_on_launch_error(f"未找到播放器文件 ({mpv_exe.name})")
             return
         self._kill_mpv()
         self._ensure_mpv_configs()
@@ -9025,6 +9102,12 @@ class StudentAgent:
         # runs at TRUE zero-buffer speed with zero audio-clock hold!
         mpv_audio_flag = "--audio=no" if (use_decoupled_pcm or not with_audio) else "--audio=auto"
 
+        stage = getattr(self, "_mpv_fallback_stage", 0)
+        if not isinstance(stage, int):
+            stage = 0
+        if self._mpv_safe_mode and stage < 1:
+            stage = 1
+
         args = [
             str(mpv_exe),
             f"--config-dir={conf_dir}",
@@ -9040,14 +9123,9 @@ class StudentAgent:
                 "--demuxer-max-bytes=256KiB",
                 "--demuxer-lavf-o=probesize=32768,analyzeduration=20000,fflags=+nobuffer+discardcorrupt,flags=+low_delay",
             ]
-            if self._mpv_safe_mode:
-                args += ["--hwdec=no", "--vo=gpu" if IS_MAC else "--vo=direct3d"]
-            else:
-                args += ["--hwdec=videotoolbox" if IS_MAC else "--hwdec=auto-safe"]
         else:
             args += ["--network-timeout=6"]
-            if self._mpv_safe_mode:
-                args += ["--hwdec=no", "--vo=gpu" if IS_MAC else "--vo=direct3d"]
+        args += _mpv_vo_args_for_stage(stage, use_wifi_mode, is_mac=IS_MAC)
 
         if locked:
             args += ["--fs", "--ontop", "--no-border", "--no-input-default-bindings"]
@@ -9064,11 +9142,26 @@ class StudentAgent:
         clean_env["NO_PROXY"] = "*"
         clean_env["no_proxy"] = "*"
 
-        self.mpv_proc = subprocess.Popen(
-            args,
-            env=clean_env,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
+        if IS_WIN:
+            try:
+                # Inherited by child mpv.exe: suppress blocking OS modal DLL/crash dialogs!
+                ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+            except Exception:
+                pass
+
+        try:
+            self.mpv_proc = subprocess.Popen(
+                args,
+                env=clean_env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            self._mpv_launch_mono = time.monotonic()
+            self._mpv_last_err = ""
+        except Exception as e:
+            self.mpv_proc = None
+            self._release_cast_on_launch_error(f"启动失败({type(e).__name__}: {e})")
+            return
+
         if use_decoupled_pcm:
             if use_wifi_mode and wifi_audio:
                 self.pcm_player = PcmAudioPlayer(audio_url, sample_rate=24000, channels=1, max_ms=140, trim_ms=40)
@@ -9128,10 +9221,21 @@ class StudentAgent:
                     self._show_toast("已关闭投屏画面", "老师仍在投屏中，随时点击悬浮栏「开启投屏」可重新观看。")
                     threading.Thread(target=self._push_heartbeat_soon, args=(0.15,), daemon=True).start()
                     return
-                # Auto self-heal on laptops & safety release if stream repeatedly dies:
-                # - 2 rapid exits in 15s -> fall back to Wi-Fi 1.8M + universal software mode
+                # Auto self-heal across progressive 5-stage VO fallback ladder (Stage 0 -> 1 -> 2 -> 3 -> 4 WARP)
+                # & safety release if stream/mpv repeatedly dies:
+                # - Each rapid exit advances fallback stage (d3d11va -> sw-dec -> opengl -> direct3d -> D3D11 WARP)
+                # - 2 rapid exits in 15s -> also switch to Wi-Fi 1.8M + safe mode
                 # - 5 rapid exits in 20s -> release cast & fullscreen lock so student is NEVER trapped!
                 if self.mpv_proc is not None:
+                    rc = self.mpv_proc.returncode
+                    if isinstance(rc, int) and rc != 0:
+                        u_rc = rc & 0xFFFFFFFF
+                        if u_rc == 0xC0000135:
+                            self._mpv_last_err = "mpv缺系统DLL(0xC0000135)"
+                        elif u_rc >= 0xC0000000:
+                            self._mpv_last_err = f"mpv异常退出(0x{u_rc:08X})"
+                        else:
+                            self._mpv_last_err = f"mpv退出(code={rc})"
                     now_t = time.monotonic()
                     self._mpv_fail_times.append(now_t)
                     recent_20 = [t for t in self._mpv_fail_times if now_t - t <= 20.0]
@@ -9140,6 +9244,7 @@ class StudentAgent:
                         self.cast_hidden_by_student = False
                         self.casting = False
                         self.cast_locked = False
+                        self._mpv_fallback_stage = 0
                         self._uninstall_cast_lock_hook()
                         self._kill_mpv()
                         self.state_text = "在线"
@@ -9151,6 +9256,10 @@ class StudentAgent:
                             self.act_cast_toggle.setVisible(False)
                         threading.Thread(target=self._push_heartbeat_soon, args=(0.2,), daemon=True).start()
                         return
+                    cur_stage = getattr(self, "_mpv_fallback_stage", 0)
+                    if not isinstance(cur_stage, int):
+                        cur_stage = 0
+                    self._mpv_fallback_stage = min(4, cur_stage + 1)
                     recent_15 = [t for t in recent_20 if now_t - t <= 15.0]
                     if len(recent_15) >= 2:
                         self._force_wifi_stream = True
@@ -10627,6 +10736,11 @@ def main():
             pass
         sys.exit(0)
     if IS_WIN:
+        try:
+            # Suppress blocking OS critical/DLL error dialogs (inherited by child mpv.exe!)
+            ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+        except Exception:
+            pass
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ClassCast.Pro.Student.4")
         except Exception:
