@@ -4134,6 +4134,149 @@ def test_45_mpv_vulkan_dll_bundle_and_multi_stage_vo_fallback():
     print("[PASS 45] Bundled vulkan-1.dll PE import check, 5-stage mpv VO fallback (incl. WARP), 0xC0000135 diag & launch-failure recovery verified")
 
 
+def test_46_channel_isolated_known_students_restart_switch_and_wol():
+    """Verify v7.38 per-channel isolation across restarts, channel switches, WOL dialog, scheduled WOL & free-layout de-overlap."""
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QGridLayout
+    import common.protocol as proto
+    import teacher.dialogs as td
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) known_student_channel & known_student_matches_channel (legacy untagged -> Ch 1, never leaks to Ch 2+)
+    assert proto.known_student_channel({}) == 1
+    assert proto.known_student_channel({"mac": "AA:BB:CC:DD:EE:01"}) == 1
+    assert proto.known_student_channel({"mac": "AA:BB:CC:DD:EE:02", "channel": 2}) == 2
+    assert proto.known_student_matches_channel({}, 1) is True
+    assert proto.known_student_matches_channel({}, 2) is False
+    assert proto.known_student_matches_channel({"channel": 2}, 2) is True
+    assert proto.known_student_matches_channel({"channel": 2}, 1) is False
+
+    # 2) Startup _load_offline_cards_from_known strictly loads ONLY current channel's PCs
+    def _make_win(ch: int, known: dict):
+        win = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+        win.channel = ch
+        win.cfg = {
+            "channel": ch,
+            "teacher_ip": "192.168.1.0",
+            "known_students": known,
+            "student_aliases": {},
+            "student_self_notes": {},
+            "student_order": [],
+            "student_layout_mode": "grid",
+            "student_free_positions": {},
+            "active_grouping": {"active": False},
+        }
+        win.cards = {}
+        win.selected_ips = set()
+        win._raised_hands = set()
+        win._canvas_zoom = 1.0
+        win._group_lock = threading.Lock()
+        win.chat_store = MagicMock()
+        win.scroll = ta._ZoomableScrollArea()
+        win.scroll.setWidgetResizable(True)
+        win.scroll.resize(1040, 620)
+        win.scroll.viewport().resize(1040, 620)
+        win.grid_host = ta._StudentGridCanvas()
+        win.grid_layout = QGridLayout(win.grid_host)
+        win.scroll.setWidget(win.grid_host)
+        win._refresh_online_label = MagicMock()
+        win._on_card_clicked = MagicMock()
+        win._open_remote_control = MagicMock()
+        win._on_card_context_menu = MagicMock()
+        win._on_card_reordered = MagicMock()
+        win._log = MagicMock()
+        return win
+
+    mixed_known = {
+        "AA:AA:AA:AA:01:01": {"mac": "AA:AA:AA:AA:01:01", "ip": "192.168.0.11", "name": "Ch1_Legacy", "is_laptop": False, "is_wifi": False},
+        "AA:AA:AA:AA:01:02": {"mac": "AA:AA:AA:AA:01:02", "ip": "192.168.0.12", "name": "Ch1_Tagged", "channel": 1, "is_laptop": False, "is_wifi": False},
+        "BB:BB:BB:BB:02:01": {"mac": "BB:BB:BB:BB:02:01", "ip": "192.168.0.21", "name": "Ch2_PC1", "channel": 2, "is_laptop": False, "is_wifi": False},
+        "BB:BB:BB:BB:02:02": {"mac": "BB:BB:BB:BB:02:02", "ip": "192.168.0.22", "name": "Ch2_PC2", "channel": 2, "is_laptop": False, "is_wifi": False},
+        "CC:CC:CC:CC:03:01": {"mac": "CC:CC:CC:CC:03:01", "ip": "192.168.0.31", "name": "Ch3_PC1", "channel": 3, "is_laptop": False, "is_wifi": False},
+    }
+
+    w2 = _make_win(2, {k: dict(v) for k, v in mixed_known.items()})
+    try:
+        ta.TeacherMainWindow._load_offline_cards_from_known(w2)
+        loaded_macs_ch2 = {c.mac for c in w2.cards.values()}
+        assert loaded_macs_ch2 == {"BB:BB:BB:BB:02:01", "BB:BB:BB:BB:02:02"}, f"Ch2 leaked other channels: {loaded_macs_ch2}"
+
+        # _remember_student_mac stamps channel=2 when a legacy PC connects on Channel 2
+        with patch.object(ta, "save_config", lambda _c: None):
+            ta.TeacherMainWindow._remember_student_mac(w2, "AA:AA:AA:AA:01:01", "192.168.0.11", "Ch1_Legacy", channel=2)
+        assert w2.cfg["known_students"]["AA:AA:AA:AA:01:01"]["channel"] == 2
+
+        # _on_student_updated ignores stale heartbeat carrying channel=1 while Teacher is on channel=2
+        w2._create_card = MagicMock()
+        ta.TeacherMainWindow._on_student_updated(w2, {"ip": "192.168.0.99", "name": "ForeignPC", "mac": "DD:DD:DD:DD:01:99", "channel": 1})
+        w2._create_card.assert_not_called()
+
+        # Free-layout exact-stack collision guard separates two cards that share the exact same saved (x, y)
+        w2.cfg["student_layout_mode"] = "free"
+        w2.cfg["student_free_positions"] = {
+            "MAC:BB:BB:BB:BB:02:01": [20, 18],
+            "MAC:BB:BB:BB:BB:02:02": [20, 18],
+        }
+        with patch.object(ta, "save_config", lambda _c: None):
+            ta.TeacherMainWindow._relayout_cards(w2)
+        p1 = w2.cfg["student_free_positions"]["MAC:BB:BB:BB:BB:02:01"]
+        p2 = w2.cfg["student_free_positions"]["MAC:BB:BB:BB:BB:02:02"]
+        assert abs(p1[0] - p2[0]) >= 24 or abs(p1[1] - p2[1]) >= 24, f"Stacked cards not separated: {p1} vs {p2}"
+    finally:
+        w2.scroll.close()
+
+    # Channel 1 restart loads ONLY Ch1 (legacy + tagged Ch1), never Ch2 or Ch3
+    w1 = _make_win(1, {k: dict(v) for k, v in mixed_known.items()})
+    try:
+        ta.TeacherMainWindow._load_offline_cards_from_known(w1)
+        loaded_macs_ch1 = {c.mac for c in w1.cards.values()}
+        assert loaded_macs_ch1 == {"AA:AA:AA:AA:01:01", "AA:AA:AA:AA:01:02"}, f"Ch1 leaked other channels: {loaded_macs_ch1}"
+    finally:
+        w1.scroll.close()
+
+    # 3) WakeOnLanDialog filters to current channel only
+    wol_cfg = {"channel": 2, "teacher_ip": "192.168.1.0", "known_students": {k: dict(v) for k, v in mixed_known.items()}}
+    dlg = td.WakeOnLanDialog(wol_cfg, set(), lambda _ip, nm: nm, None)
+    try:
+        assert "频道 2" in dlg.windowTitle()
+        listed_macs = {dlg.lst.item(i).data(Qt.UserRole)[0] for i in range(dlg.lst.count()) if dlg.lst.item(i).data(Qt.UserRole)}
+        assert listed_macs == {"BB:BB:BB:BB:02:01", "BB:BB:BB:BB:02:02"}, f"WOL dialog leaked other channels: {listed_macs}"
+    finally:
+        dlg.close()
+
+    # 4) Scheduled WOL wake ONLY wakes current channel's wired desktops
+    w_sched = _make_win(2, {k: dict(v) for k, v in mixed_known.items()})
+    w_sched.http_srv = MagicMock(students={})
+    w_sched.ctrl_sender = MagicMock()
+    w_sched._is_exempt_laptop_or_wifi = lambda ip="", mac="": False
+    w_sched._resolve_student_name = lambda ip, nm: nm
+    woke_macs = []
+
+    class _SyncThread:
+        def __init__(self, target=None, daemon=True):
+            self._t = target
+        def start(self):
+            if self._t:
+                self._t()
+
+    try:
+        with patch.object(ta.threading, "Thread", _SyncThread), \
+             patch.object(ta.time, "sleep", lambda _s: None), \
+             patch.object(ta, "send_wol_magic_packet", lambda mac, **kw: woke_macs.append(mac) or True):
+            ta.TeacherMainWindow._execute_scheduled_power(
+                w_sched,
+                {"action": "wake", "scope": "ALL", "target_keys": [], "scope_label": "全班有线台式机", "time": "08:00"},
+            )
+        assert set(woke_macs) == {"BB:BB:BB:BB:02:01", "BB:BB:BB:BB:02:02"}, f"Scheduled WOL woke other channels: {woke_macs}"
+    finally:
+        w_sched.scroll.close()
+
+    print("[PASS 46] Per-channel isolation of known_students on restart, heartbeat, WOL dialog, scheduled WOL & free-layout de-overlap verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4181,7 +4324,8 @@ def main():
     test_43_immortal_kb_hook_lifecycle_and_mp4_duration_auto_repair()
     test_44_canvas_ctrl_wheel_zoom_grid_and_free_layout()
     test_45_mpv_vulkan_dll_bundle_and_multi_stage_vo_fallback()
-    print("\n=== ALL 45 REGRESSION TESTS PASSED (v7.37 FULLY VERIFIED) ===")
+    test_46_channel_isolated_known_students_restart_switch_and_wol()
+    print("\n=== ALL 46 REGRESSION TESTS PASSED (v7.38 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

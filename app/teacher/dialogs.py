@@ -47,6 +47,7 @@ from common.protocol import (
     GROUP_PALETTE,
     channel_to_multicast_ip,
     get_app_root,
+    known_student_matches_channel,
     normalize_mac,
     save_config,
     send_wol_magic_packet,
@@ -1666,7 +1667,8 @@ class WakeOnLanDialog(QDialog):
         self.alias_resolver = alias_resolver
         self.on_log = on_log
 
-        self.setWindowTitle("远程开机 (网络唤醒 WOL)")
+        cur_ch = max(1, min(32, int(self.cfg.get("channel", 1) or 1)))
+        self.setWindowTitle(f"远程开机 (网络唤醒 WOL · 频道 {cur_ch})")
         self.resize(620, 460)
         self.setStyleSheet(DARK_DIALOG_STYLE)
 
@@ -1725,8 +1727,11 @@ class WakeOnLanDialog(QDialog):
     def _reload_list(self):
         self.lst.clear()
         known = self.cfg.get("known_students") or {}
+        cur_ch = max(1, min(32, int(self.cfg.get("channel", 1) or 1)))
         entries = []
         for mac, rec in known.items():
+            if not known_student_matches_channel(rec, cur_ch):
+                continue
             ip = str(rec.get("ip", ""))
             raw = str(rec.get("name", ip or mac))
             disp = self.alias_resolver(ip, raw)
@@ -1795,7 +1800,8 @@ class WakeOnLanDialog(QDialog):
         if not ok2:
             return
         known = self.cfg.setdefault("known_students", {})
-        known[mac] = {"mac": mac, "ip": "", "name": name.strip() or mac}
+        cur_ch = max(1, min(32, int(self.cfg.get("channel", 1) or 1)))
+        known[mac] = {"mac": mac, "ip": "", "name": name.strip() or mac, "channel": cur_ch}
         save_config(self.cfg)
         self._reload_list()
 

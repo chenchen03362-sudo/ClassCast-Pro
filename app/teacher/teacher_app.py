@@ -61,6 +61,7 @@ from common.protocol import (
     channel_to_multicast_ip,
     detect_lan_ip,
     get_config_path,
+    known_student_matches_channel,
     load_config,
     normalize_mac,
     parse_version_tuple,
@@ -1368,9 +1369,12 @@ class TeacherMainWindow(QMainWindow):
 
     def _load_offline_cards_from_known(self):
         known = self.cfg.get("known_students") or {}
+        cur_ch = int(getattr(self, "channel", self.cfg.get("channel", 1)) or 1)
         existing_macs = {c.mac for c in self.cards.values() if c.mac}
         changed = False
         for mac, rec in known.items():
+            if not known_student_matches_channel(rec, cur_ch):
+                continue
             norm_mac = normalize_mac(mac)
             if not norm_mac or norm_mac in existing_macs:
                 continue
@@ -2008,18 +2012,28 @@ class TeacherMainWindow(QMainWindow):
                 self.ctrl_sender.send("SET_CHANNEL", ["ALL"], repeat=3, target_channel=new_ch)
                 # Also open an 8s HTTP heartbeat migration redirect for Wi-Fi students that missed UDP multicast!
                 self.http_srv.set_channel_redirect(old_ch, new_ch, duration=8.0)
+                # Move currently online students' known_students records to new_ch so they follow cleanly across restarts!
+                known = self.cfg.get("known_students") or {}
+                moved_known = False
+                for _k, c in self.cards.items():
+                    if c.online and c.mac and c.mac in known and isinstance(known[c.mac], dict):
+                        known[c.mac]["channel"] = new_ch
+                        moved_known = True
+                if moved_known:
+                    save_config(self.cfg)
             self.channel = new_ch
             self.http_srv.channel = new_ch
             self.ctrl_sender.set_channel(new_ch)
             self.lbl_channel.setText(f"频道 {new_ch}")
             self.setWindowTitle(f"ClassCast Pro 教师端 {APP_VERSION} [频道 {new_ch}] - 60FPS 高清教室系统")
-            # Clear old channel's student roster so only students on new_ch appear
+            # Clear old channel's student roster and load ONLY offline students belonging to new_ch
             self.http_srv.students.clear()
             self.selected_ips.clear()
             self._raised_hands.clear()
             for card in list(self.cards.values()):
                 card.deleteLater()
             self.cards.clear()
+            self._load_offline_cards_from_known()
             self._relayout_cards()
             self._refresh_online_label()
             extra = "（已同步通知在线学生切换）" if dlg.sync_students_to_new_channel else ""
@@ -4369,8 +4383,9 @@ class TeacherMainWindow(QMainWindow):
         dlg.exec()
         # Sync any manually added or deleted offline records back to the main grid
         known = self.cfg.get("known_students") or {}
+        cur_ch = int(getattr(self, "channel", self.cfg.get("channel", 1)) or 1)
         for k, card in list(self.cards.items()):
-            if not card.online and card.mac and card.mac not in known:
+            if not card.online and card.mac and (card.mac not in known or not known_student_matches_channel(known.get(card.mac), cur_ch)):
                 self.cards.pop(k, None)
                 self.selected_ips.discard(k)
                 card.deleteLater()
@@ -4515,7 +4530,10 @@ class TeacherMainWindow(QMainWindow):
                     extra.append(f"{ps[0]}.{ps[1]}.{ps[2]}.255")
                 wol_targets[mac] = (card.student_name, extra)
 
+            cur_ch = int(getattr(self, "channel", self.cfg.get("channel", 1)) or 1)
             for raw_mac, rec in (self.cfg.get("known_students") or {}).items():
+                if not known_student_matches_channel(rec, cur_ch):
+                    continue
                 mac = normalize_mac(raw_mac)
                 if not mac or mac in online_macs or mac in wol_targets:
                     continue
@@ -5205,6 +5223,14 @@ class TeacherMainWindow(QMainWindow):
             self.daily_archive.record("student_dm", {"role": "teacher", "sender": "老师", "peer": disp_name, "text": clean}, ts=now_ts, event_id=entry["id"])
 
     def _on_student_updated(self, info: dict):
+        cur_ch = int(getattr(self, "channel", self.cfg.get("channel", 1)) or 1)
+        raw_hb_ch = info.get("channel")
+        if raw_hb_ch is not None:
+            try:
+                if int(raw_hb_ch) != cur_ch:
+                    return
+            except Exception:
+                pass
         ip = info["ip"]
         raw_name = info.get("name", ip)
         hb_mac = normalize_mac(str(info.get("mac", "") or ""))
@@ -5267,14 +5293,14 @@ class TeacherMainWindow(QMainWindow):
             self._dismiss_hand_raise_popup(ip)
             need_relayout = True
 
-        # Remember student MAC address & laptop/Wi-Fi flags for Wake-on-LAN & scheduled power exemptions
+        # Remember student MAC address, channel & laptop/Wi-Fi flags for Wake-on-LAN & scheduled power exemptions
         hb_laptop = bool(info.get("is_laptop", False)) if "is_laptop" in info else None
         hb_wifi = bool(info.get("is_wifi", False)) if "is_wifi" in info else None
         if hb_mac:
-            self._remember_student_mac(hb_mac, ip, raw_name, is_laptop=hb_laptop, is_wifi=hb_wifi)
+            self._remember_student_mac(hb_mac, ip, raw_name, is_laptop=hb_laptop, is_wifi=hb_wifi, channel=cur_ch)
         elif ip not in self._mac_resolved_ips:
             self._mac_resolved_ips.add(ip)
-            threading.Thread(target=self._resolve_and_remember_mac, args=(ip, raw_name), daemon=True).start()
+            threading.Thread(target=self._resolve_and_remember_mac, args=(ip, raw_name, cur_ch), daemon=True).start()
 
         # Auto-sync local scheduled power plans whenever a student connects with an older schedule version
         cur_pver = str(self.cfg.get("power_schedules_ver") or "")
@@ -5454,17 +5480,24 @@ class TeacherMainWindow(QMainWindow):
                     occupied.append((int(free_pos[oid][0]), int(free_pos[oid][1])))
             dirty = False
             logical_cols = max(2, (vp_w - 36) // 258)
+            placed: list[tuple[int, int]] = []
             for ip in self._sorted_card_keys():
                 card = self.cards[ip]
                 oid = self._card_order_id(card)
                 pos = free_pos.get(oid)
                 if isinstance(pos, (list, tuple)) and len(pos) == 2:
                     lx, ly = max(16, int(pos[0])), max(16, int(pos[1]))
+                    # De-overlap exact/near-exact accidental stacking so no card completely hides another
+                    if any(abs(lx - ox) < 24 and abs(ly - oy) < 24 for ox, oy in placed):
+                        lx, ly = self._find_free_slot(placed, logical_cols)
+                        free_pos[oid] = [lx, ly]
+                        dirty = True
                 else:
-                    lx, ly = self._find_free_slot(occupied, logical_cols)
+                    lx, ly = self._find_free_slot(occupied + placed, logical_cols)
                     free_pos[oid] = [lx, ly]
                     occupied.append((lx, ly))
                     dirty = True
+                placed.append((lx, ly))
                 if card.parent() is not self.grid_host:
                     card.setParent(self.grid_host)
                 card.move(int(round(lx * z)), int(round(ly * z)))
@@ -5496,6 +5529,7 @@ class TeacherMainWindow(QMainWindow):
         raw_name: str,
         is_laptop: bool | None = None,
         is_wifi: bool | None = None,
+        channel: int | None = None,
     ):
         card = self.cards.get(ip)
         if card and not card.mac:
@@ -5540,6 +5574,7 @@ class TeacherMainWindow(QMainWindow):
         prev = known.get(mac) or {}
         new_laptop = prev.get("is_laptop", False) if is_laptop is None else bool(is_laptop)
         new_wifi = prev.get("is_wifi", False) if is_wifi is None else bool(is_wifi)
+        ch = max(1, min(32, int(channel if channel is not None else getattr(self, "channel", self.cfg.get("channel", 1)) or 1)))
         if (
             order_changed
             or not prev
@@ -5547,20 +5582,22 @@ class TeacherMainWindow(QMainWindow):
             or prev.get("name") != raw_name
             or prev.get("is_laptop") != new_laptop
             or prev.get("is_wifi") != new_wifi
+            or prev.get("channel") != ch
         ):
             known[mac] = {
                 "mac": mac,
                 "ip": ip,
                 "name": raw_name,
+                "channel": ch,
                 "is_laptop": new_laptop,
                 "is_wifi": new_wifi,
             }
             save_config(self.cfg)
 
-    def _resolve_and_remember_mac(self, ip: str, raw_name: str):
+    def _resolve_and_remember_mac(self, ip: str, raw_name: str, channel: int | None = None):
         mac = resolve_mac_via_arp(ip)
         if mac:
-            self._remember_student_mac(mac, ip, raw_name)
+            self._remember_student_mac(mac, ip, raw_name, channel=channel)
 
     def _refresh_online_label(self):
         online_cnt = sum(1 for c in self.cards.values() if c.online)

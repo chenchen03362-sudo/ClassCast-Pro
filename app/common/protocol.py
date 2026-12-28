@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.37"
+APP_VERSION = "v7.38"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -69,6 +69,24 @@ def channel_to_multicast_ip(channel: int) -> str:
     if ch == 10:
         return "239.255.10.110"
     return f"239.255.10.{ch}"
+
+
+def known_student_channel(rec: dict | None) -> int:
+    """Return the channel (1..32) a known_students entry belongs to (legacy untagged records default to Channel 1)."""
+    if isinstance(rec, dict):
+        raw = rec.get("channel")
+        if raw is not None:
+            try:
+                return max(1, min(32, int(raw)))
+            except Exception:
+                pass
+    return 1
+
+
+def known_student_matches_channel(rec: dict | None, channel: int) -> bool:
+    """Return True iff a known_students record belongs to `channel` (strictly isolates classrooms across restarts)."""
+    target = max(1, min(32, int(channel or 1)))
+    return known_student_channel(rec) == target
 
 
 DEFAULT_CONFIG = {
