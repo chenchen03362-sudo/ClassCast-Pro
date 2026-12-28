@@ -1,9 +1,11 @@
 """Automated regression test suite for ClassCast Pro v7.10 features & fixes."""
 from __future__ import annotations
 
+import atexit
 import collections
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,13 @@ import time
 import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
+
+# Isolate ALL test config/chat/archive writes from the host user's live ClassCastPro AppData!
+_TEST_APPDATA_ROOT = tempfile.mkdtemp(prefix="cc_regtest_appdata_")
+os.environ["APPDATA"] = _TEST_APPDATA_ROOT
+os.environ["LOCALAPPDATA"] = _TEST_APPDATA_ROOT
+os.environ["XDG_CONFIG_HOME"] = _TEST_APPDATA_ROOT
+atexit.register(lambda: shutil.rmtree(_TEST_APPDATA_ROOT, ignore_errors=True))
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_DIR = ROOT / "app"
