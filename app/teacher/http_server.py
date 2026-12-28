@@ -89,6 +89,7 @@ class TeacherHttpServer:
         self.port = port
         self.channel = max(1, min(32, int(channel or 1)))
         self._channel_redirect: Optional[tuple[int, int, float]] = None
+        self._student_channel_redirects: dict[str, tuple[int, int, float]] = {}
         self.teacher_ip = (teacher_ip or "").strip()
         self.mcp_enabled = bool(mcp_enabled)
         self._mcp_engine = mcp_engine
@@ -222,6 +223,18 @@ class TeacherHttpServer:
         """Keep a short migration window so students still heartbeating on old_channel smoothly switch."""
         with self._lock:
             self._channel_redirect = (int(old_channel), int(new_channel), time.time() + max(1.0, float(duration)))
+
+    def set_student_channel_redirect(self, ips: list[str], old_channel: int, new_channel: int, duration: float = 10.0) -> None:
+        """Keep a short per-IP HTTP heartbeat redirect so specifically migrated students (incl. firewalled Wi-Fi)
+        stop casting and switch cleanly to new_channel without flickering back onto old_channel."""
+        exp = time.time() + max(1.0, float(duration))
+        oc = max(1, min(32, int(old_channel or 1)))
+        nc = max(1, min(32, int(new_channel or 1)))
+        with self._lock:
+            for ip in ips:
+                s = str(ip or "").strip()
+                if s:
+                    self._student_channel_redirects[s] = (oc, nc, exp)
 
     def _get_rev_cond(self, ip: str) -> threading.Condition:
         with self._rev_lock:
@@ -1380,6 +1393,42 @@ class TeacherHttpServer:
                         if ip in ("127.0.0.1", parent.teacher_ip) and parent.teacher_ip:
                             # Never allow the Teacher PC itself to register as a student (prevents hall-of-mirrors cast!)
                             resp_bytes = json.dumps({"ok": True, "ignored_self": True, "seq": -1, "cmds": []}).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(resp_bytes)))
+                            self.end_headers()
+                            self.wfile.write(resp_bytes)
+                            return
+                        # Per-student targeted channel migration redirect (stops cast + switches channel over HTTP, no flicker)
+                        stu_redir = None
+                        now_hb = time.time()
+                        with parent._lock:
+                            rec_r = parent._student_channel_redirects.get(ip)
+                            if rec_r is not None:
+                                if now_hb <= rec_r[2] and stu_ch == rec_r[0]:
+                                    stu_redir = rec_r
+                                elif now_hb > rec_r[2] or stu_ch == rec_r[1]:
+                                    parent._student_channel_redirects.pop(ip, None)
+                        if stu_redir is not None:
+                            now_ts = time.time()
+                            cmds = [
+                                {
+                                    "cmd": "STOP_CAST",
+                                    "targets": [ip],
+                                    "ts": now_ts,
+                                    "teacher_ip": parent.teacher_ip,
+                                    "channel": stu_redir[0],
+                                },
+                                {
+                                    "cmd": "SET_CHANNEL",
+                                    "targets": [ip],
+                                    "ts": now_ts + 0.001,
+                                    "teacher_ip": parent.teacher_ip,
+                                    "channel": stu_redir[0],
+                                    "target_channel": stu_redir[1],
+                                },
+                            ]
+                            resp_bytes = json.dumps({"ok": True, "seq": -1, "cmds": cmds}).encode("utf-8")
                             self.send_response(200)
                             self.send_header("Content-Type", "application/json")
                             self.send_header("Content-Length", str(len(resp_bytes)))

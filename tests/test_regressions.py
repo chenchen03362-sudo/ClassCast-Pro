@@ -4277,6 +4277,121 @@ def test_46_channel_isolated_known_students_restart_switch_and_wol():
     print("[PASS 46] Per-channel isolation of known_students on restart, heartbeat, WOL dialog, scheduled WOL & free-layout de-overlap verified")
 
 
+def test_47_channel_sync_default_off_and_per_student_channel_migration():
+    """Verify v7.39: chk_sync_ch defaults OFF, per-IP HTTP channel redirect stops cast + migrates without flicker,
+    Teacher _move_students_to_channel moves ONLY chosen cards, and Student _apply_channel exits active cast/lock cleanly.
+    """
+    import urllib.request
+    from unittest.mock import MagicMock, patch
+    from PySide6.QtWidgets import QGridLayout
+    import common.protocol as proto
+    import student.student_app as sa
+    import teacher.dialogs as td
+    import teacher.http_server as http_server
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+
+    # 1) UnifiedSettingsDialog sync-channel checkbox MUST default to False (prevents pulling whole classrooms!)
+    cfg_dlg = dict(proto.DEFAULT_CONFIG)
+    cfg_dlg["channel"] = 2
+    dlg = td.UnifiedSettingsDialog(cfg_dlg, Path(tempfile.gettempdir()), {}, lambda: None)
+    try:
+        assert dlg.chk_sync_ch.isChecked() is False, "chk_sync_ch MUST default to False!"
+    finally:
+        dlg.close()
+
+    # 2) TeacherHttpServer per-IP redirect returns [STOP_CAST, SET_CHANNEL] on heartbeat and does NOT re-add student
+    seen_updates = []
+    srv = http_server.TeacherHttpServer(
+        port=0,
+        channel=2,
+        teacher_ip="10.0.0.1",
+        on_student_update=lambda info: seen_updates.append(info),
+    )
+    srv.start()
+    try:
+        port = srv._server.server_address[1]
+        srv.set_student_channel_redirect(["10.0.0.55"], old_channel=2, new_channel=1, duration=8.0)
+        body = json.dumps({"ip": "10.0.0.55", "name": "CH1_STRAY", "channel": 2, "last_seq": -1}).encode("utf-8")
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/heartbeat",
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        resp = json.loads(urllib.request.urlopen(req, timeout=3.0).read().decode("utf-8"))
+        cmd_names = [c["cmd"] for c in (resp.get("cmds") or [])]
+        assert cmd_names == ["STOP_CAST", "SET_CHANNEL"], f"Unexpected redirect cmds: {resp}"
+        assert resp["cmds"][1]["target_channel"] == 1
+        assert "10.0.0.55" not in srv.students and not seen_updates, "Migrated student flickered back into Ch2!"
+    finally:
+        srv.stop()
+
+    # 3) TeacherMainWindow._move_students_to_channel moves ONLY chosen students, updates known_students & removes cards
+    win = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    win.channel = 2
+    win.cfg = {
+        "channel": 2,
+        "known_students": {
+            "AA:11:22:33:44:01": {"mac": "AA:11:22:33:44:01", "ip": "192.168.0.170", "name": "StuCh1", "channel": 2},
+            "AA:11:22:33:44:02": {"mac": "AA:11:22:33:44:02", "ip": "192.168.0.234", "name": "StuCh2", "channel": 2},
+        },
+    }
+    c1 = MagicMock(online=True, mac="AA:11:22:33:44:01", student_name="吴少玲")
+    c2 = MagicMock(online=True, mac="AA:11:22:33:44:02", student_name="薛子豪")
+    win.cards = {"192.168.0.170": c1, "192.168.0.234": c2}
+    win.selected_ips = {"192.168.0.170"}
+    win._raised_hands = {"192.168.0.170"}
+    win.http_srv = MagicMock(students={"192.168.0.170": {}, "192.168.0.234": {}})
+    win.ctrl_sender = MagicMock()
+    win._relayout_cards = MagicMock()
+    win._refresh_online_label = MagicMock()
+    win._log = MagicMock()
+
+    with patch.object(ta, "save_config", lambda _c: None):
+        ta.TeacherMainWindow._move_students_to_channel(win, ["192.168.0.170"], target_channel=1)
+
+    assert "192.168.0.170" not in win.cards and "192.168.0.234" in win.cards
+    assert win.cfg["known_students"]["AA:11:22:33:44:01"]["channel"] == 1
+    assert win.cfg["known_students"]["AA:11:22:33:44:02"]["channel"] == 2
+    win.http_srv.set_student_channel_redirect.assert_called_once_with(["192.168.0.170"], 2, 1, duration=10.0)
+    sent_cmds = [call.args[0] for call in win.ctrl_sender.send.call_args_list]
+    assert sent_cmds == ["STOP_CAST", "UNLOCK_SCREEN", "SET_CHANNEL"]
+    assert win.ctrl_sender.send.call_args_list[2].args[1] == ["192.168.0.170"]
+    assert win.ctrl_sender.send.call_args_list[2].kwargs.get("target_channel") == 1
+
+    # 4) StudentAgent._apply_channel cleanly kills active cast, unlocks hook & hides overlay before switching
+    stu = sa.StudentAgent.__new__(sa.StudentAgent)
+    stu.channel = 2
+    stu.cfg = {"channel": 2}
+    stu.casting = True
+    stu.teacher_casting = True
+    stu.cast_hidden_by_student = False
+    stu.cast_locked = True
+    stu.state_text = "收看投屏(锁屏)"
+    stu._last_cmd_seq = 99
+    stu._uninstall_cast_lock_hook = MagicMock()
+    stu._kill_mpv = MagicMock()
+    stu.overlay = MagicMock()
+    stu.dock_bar = MagicMock()
+    stu.listener = MagicMock()
+    stu._refresh_tray_labels = MagicMock()
+    stu._push_heartbeat_soon = MagicMock()
+    with patch.object(sa, "save_config", lambda _c: None), \
+         patch.object(sa, "save_student_boot_config", lambda _c: None), \
+         patch.object(sa.threading, "Thread", MagicMock()):
+        sa.StudentAgent._apply_channel(stu, 1)
+    assert stu.channel == 1 and stu.casting is False and stu.cast_locked is False and stu.state_text == "在线"
+    stu._kill_mpv.assert_called_once()
+    stu._uninstall_cast_lock_hook.assert_called_once()
+    stu.overlay.hide.assert_called_once()
+    stu.dock_bar.set_suppressed.assert_called_with(False)
+    stu.listener.switch_channel.assert_called_once_with(1)
+
+    print("[PASS 47] chk_sync_ch default OFF, per-IP HTTP channel redirect, selective Teacher migration & Student cast cleanup verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4325,7 +4440,8 @@ def main():
     test_44_canvas_ctrl_wheel_zoom_grid_and_free_layout()
     test_45_mpv_vulkan_dll_bundle_and_multi_stage_vo_fallback()
     test_46_channel_isolated_known_students_restart_switch_and_wol()
-    print("\n=== ALL 46 REGRESSION TESTS PASSED (v7.38 FULLY VERIFIED) ===")
+    test_47_channel_sync_default_off_and_per_student_channel_migration()
+    print("\n=== ALL 47 REGRESSION TESTS PASSED (v7.39 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

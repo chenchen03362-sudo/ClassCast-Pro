@@ -142,8 +142,12 @@ class UnifiedSettingsDialog(QDialog):
         self.cmb_channel.setCurrentIndex(cur_ch - 1)
         form.addRow("班级频道（防串台）：", self.cmb_channel)
 
-        self.chk_sync_ch = QCheckBox("切换频道时，同步把当前在线学生一起切到新频道")
-        self.chk_sync_ch.setChecked(True)
+        self.chk_sync_ch = QCheckBox("同时将当前在线学生一并迁移到新频道（切去管理其他班级请勿勾选）")
+        self.chk_sync_ch.setChecked(False)
+        self.chk_sync_ch.setToolTip(
+            "默认不勾选：仅切换教师端自身所在频道，不会改动任何学生机的频道。\n"
+            "仅当你确实要把当前频道的在线学生整班搬迁到新频道时再勾选。"
+        )
         form.addRow("", self.chk_sync_ch)
 
         # Default broadcast monitor
@@ -683,7 +687,21 @@ class UnifiedSettingsDialog(QDialog):
             return
 
         new_ch = int(self.cmb_channel.currentData())
-        self.sync_students_to_new_channel = (new_ch != self.orig_channel and self.chk_sync_ch.isChecked())
+        want_sync = (new_ch != self.orig_channel and self.chk_sync_ch.isChecked())
+        if want_sync:
+            n_on = len(self.online_students)
+            ans = QMessageBox.question(
+                self,
+                "确认迁移在线学生频道",
+                f"您已勾选「同时将当前在线学生一并迁移到新频道」。\n\n"
+                f"确定将【频道 {self.orig_channel}】当前在线的 {n_on} 台学生全部切到【频道 {new_ch}】吗？\n"
+                f"（如果只是想切去管理另一间教室，请点「否」并取消该勾选。）",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+        self.sync_students_to_new_channel = want_sync
         self.new_homework_dir = hw_dir
 
         self.cfg["channel"] = new_ch

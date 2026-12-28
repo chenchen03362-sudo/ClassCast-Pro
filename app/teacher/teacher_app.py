@@ -4651,12 +4651,15 @@ class TeacherMainWindow(QMainWindow):
     def _on_card_context_menu(self, ip: str, global_pos):
         card = self.cards.get(ip)
         name = card.student_name if card else ip
+        batch_keys = list(self.selected_ips) if (ip in self.selected_ips and len(self.selected_ips) > 1) else [ip]
+        move_lbl = f"将选中的 {len(batch_keys)} 台学生切到其他频道..." if len(batch_keys) > 1 else "将该学生切到其他频道..."
         menu = QMenu(self)
         menu.setStyleSheet(APPLE_MENU_STYLE)
         if card and not card.online:
             act_wol = menu.addAction(f"远程开机 (网络唤醒 {name})")
             act_chat = menu.addAction("消息会话 (保留 24 小时)...")
             act_rename = menu.addAction("重命名学生...")
+            act_move_ch = menu.addAction(move_lbl)
             act_reset_ord = None
             if self.cfg.get("student_order"):
                 menu.addSeparator()
@@ -4670,6 +4673,8 @@ class TeacherMainWindow(QMainWindow):
                 self._open_student_chat(ip)
             elif chosen == act_rename:
                 self._rename_student(ip)
+            elif chosen == act_move_ch:
+                self._move_students_to_channel(batch_keys)
             elif act_reset_ord is not None and chosen == act_reset_ord:
                 self._reset_student_order()
             elif chosen == act_del:
@@ -4695,6 +4700,7 @@ class TeacherMainWindow(QMainWindow):
         act_dist = menu.addAction("单独分发文件...")
         act_hw = menu.addAction("单独向其收作业")
         act_upd = menu.addAction(f"单独更新学生端 ({APP_VERSION})")
+        act_move_ch = menu.addAction(move_lbl)
         act_pwr = menu.addAction("单独关机/重启...")
         act_reset_ord = None
         if self.cfg.get("student_order"):
@@ -4732,10 +4738,79 @@ class TeacherMainWindow(QMainWindow):
             self._collect_homework([ip])
         elif chosen == act_upd:
             self._push_student_update([ip])
+        elif chosen == act_move_ch:
+            self._move_students_to_channel(batch_keys)
         elif chosen == act_pwr:
             self._power_menu([ip])
         elif act_reset_ord is not None and chosen == act_reset_ord:
             self._reset_student_order()
+
+    def _move_students_to_channel(self, keys: list[str], target_channel: int | None = None):
+        """Migrate specific student PC(s) to another channel (UDP multicast + HTTP heartbeat redirect)
+        and immediately remove them from the current channel's canvas & known_students view."""
+        valid_keys = [k for k in (keys or []) if k in self.cards]
+        if not valid_keys:
+            return
+        cur_ch = int(getattr(self, "channel", self.cfg.get("channel", 1)) or 1)
+        if target_channel is None:
+            default_ch = 1 if cur_ch != 1 else 2
+            prompt = (
+                f"将选中的 {len(valid_keys)} 台学生迁移至目标频道（1 ~ 32）：\n"
+                f"（在线学生会自动关闭当前频道投屏并切换，离线学生将同步修改归属频道）"
+            )
+            ch, ok = QInputDialog.getInt(self, "切换学生频道", prompt, default_ch, 1, 32, 1)
+            if not ok:
+                return
+            target_ch = int(ch)
+        else:
+            target_ch = max(1, min(32, int(target_channel)))
+        if target_ch == cur_ch:
+            return
+
+        online_ips: list[str] = []
+        moved_names: list[str] = []
+        known = self.cfg.setdefault("known_students", {})
+        cfg_dirty = False
+        for k in valid_keys:
+            card = self.cards.get(k)
+            if card is None:
+                continue
+            moved_names.append(card.student_name or k)
+            if card.online and not k.startswith("MAC:"):
+                online_ips.append(k)
+            mac = normalize_mac(card.mac) if card.mac else ""
+            if mac and mac in known and isinstance(known[mac], dict):
+                known[mac]["channel"] = target_ch
+                cfg_dirty = True
+            else:
+                for rec in known.values():
+                    if isinstance(rec, dict) and str(rec.get("ip") or "") == k:
+                        rec["channel"] = target_ch
+                        cfg_dirty = True
+
+        if online_ips:
+            if hasattr(self, "http_srv") and self.http_srv is not None:
+                self.http_srv.set_student_channel_redirect(online_ips, cur_ch, target_ch, duration=10.0)
+            if hasattr(self, "ctrl_sender") and self.ctrl_sender is not None:
+                self.ctrl_sender.send("STOP_CAST", online_ips, repeat=2)
+                self.ctrl_sender.send("UNLOCK_SCREEN", online_ips, repeat=1)
+                self.ctrl_sender.send("SET_CHANNEL", online_ips, repeat=3, target_channel=target_ch)
+
+        for k in valid_keys:
+            card = self.cards.pop(k, None)
+            self.selected_ips.discard(k)
+            self._raised_hands.discard(k)
+            if hasattr(self, "http_srv") and self.http_srv is not None and isinstance(getattr(self.http_srv, "students", None), dict):
+                self.http_srv.students.pop(k, None)
+            if card is not None:
+                card.deleteLater()
+
+        if cfg_dirty:
+            save_config(self.cfg)
+        self._relayout_cards()
+        self._refresh_online_label()
+        preview = "、".join(moved_names[:5]) + (" 等" if len(moved_names) > 5 else "")
+        self._log(f"[频道迁移] 已将 {len(valid_keys)} 台学生（{preview}）从【频道 {cur_ch}】切至【频道 {target_ch}】。")
 
     def _quick_snapshot_student(self, ip: str, name: str):
         port = int(self.cfg.get("remote_ctrl_port", 12346))

@@ -8768,6 +8768,31 @@ class StudentAgent:
         new_ch = max(1, min(32, int(new_ch)))
         if new_ch == self.channel:
             return
+        # Cleanly exit any active cast or black-screen lock from the old channel before switching
+        self.teacher_casting = False
+        self.cast_hidden_by_student = False
+        self.casting = False
+        self.cast_locked = False
+        try:
+            self._uninstall_cast_lock_hook()
+        except Exception:
+            pass
+        try:
+            self._kill_mpv()
+        except Exception:
+            pass
+        if getattr(self, "overlay", None) is not None:
+            try:
+                self.overlay.hide()
+            except Exception:
+                pass
+        if getattr(self, "dock_bar", None) is not None:
+            try:
+                self.dock_bar.set_suppressed(False)
+                self.dock_bar.set_cast_toggle_state(False, False)
+            except Exception:
+                pass
+        self.state_text = "在线"
         self.channel = new_ch
         self.cfg["channel"] = new_ch
         self.cfg["multicast_ip"] = channel_to_multicast_ip(new_ch)
