@@ -71,6 +71,8 @@ from common.chat_store import ChatHistoryStore
 from common.clipboard_sync import (
     CLIP_LEASE_TTL_SEC,
     MAX_CLIP_IMAGE_B64_LEN,
+    MAX_CLIP_REV_FILES_BYTES,
+    download_clip_files,
     normalize_clip_payload,
     read_qt_clipboard_payload,
     write_qt_clipboard_payload,
@@ -2517,6 +2519,48 @@ class RemoteControlServer:
                     self.wfile.write(body)
                     return
 
+                if self.path.startswith("/clipboard_file?"):
+                    handler = parent.clipboard_handler
+                    if not callable(handler) or not handler("allowed", None):
+                        body = b'{"ok":false,"error":"clipboard_sync_disabled"}'
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    tok = str(qs.get("token", [""])[0] or "").strip()
+                    try:
+                        eid = int(qs.get("id", ["-1"])[0])
+                    except Exception:
+                        eid = -1
+                    fpath = handler("get_file", {"token": tok, "id": eid})
+                    if fpath is None or not Path(fpath).is_file():
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    try:
+                        fsize = int(Path(fpath).stat().st_size)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(fsize))
+                        self.end_headers()
+                        with open(fpath, "rb") as fp:
+                            while True:
+                                if not handler("allowed", None):
+                                    break
+                                chunk = fp.read(1048576)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    except Exception:
+                        pass
+                    return
+
                 if self.path == "/clipboard" or self.path.startswith("/clipboard?"):
                     handler = parent.clipboard_handler
                     if not callable(handler) or not handler("allowed", None):
@@ -2784,6 +2828,48 @@ class RemoteControlServer:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     return
+                if self.path.startswith("/clipboard_file?"):
+                    handler = parent.clipboard_handler
+                    if not callable(handler) or not handler("allowed", None):
+                        body = b'{"ok":false,"error":"clipboard_sync_disabled"}'
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    tok = str(qs.get("token", [""])[0] or "").strip()
+                    try:
+                        eid = int(qs.get("id", ["-1"])[0])
+                    except Exception:
+                        eid = -1
+                    fpath = handler("get_file", {"token": tok, "id": eid})
+                    if fpath is None or not Path(fpath).is_file():
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    try:
+                        fsize = int(Path(fpath).stat().st_size)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(fsize))
+                        self.end_headers()
+                        with open(fpath, "rb") as fp:
+                            while True:
+                                if not handler("allowed", None):
+                                    break
+                                chunk = fp.read(1048576)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    except Exception:
+                        pass
+                    return
+
                 if self.path == "/clipboard" or self.path.startswith("/clipboard?"):
                     handler = parent.clipboard_handler
                     if not callable(handler) or not handler("allowed", None):
@@ -8434,6 +8520,8 @@ class StudentAgent:
         self._clip_last_teacher_hash: str = ""
         self._clip_last_teacher_write_ts: float = 0.0
         self._clip_suppress_echo: bool = False
+        self._clip_served_files: dict[str, dict[int, Path]] = {}
+        self._clip_dl_gen: int = 0
         self._excl_kb_hook_handle = None
         self._excl_kb_hook_proc = None
         self._excl_mouse_hook_handle = None
@@ -9377,6 +9465,50 @@ class StudentAgent:
             else:
                 self._clip_sync_active = False
                 self._clip_sync_until = 0.0
+                if hasattr(self, "_clip_served_files"):
+                    self._clip_served_files.clear()
+                self._clip_dl_gen = int(getattr(self, "_clip_dl_gen", 0)) + 1
+
+    def _receive_teacher_clip_files_async(self, norm: dict) -> None:
+        dl_base = str(norm.get("download_base") or "").strip()
+        tok = str(norm.get("token") or "").strip()
+        if not dl_base or not tok or not self.is_clipboard_sync_allowed():
+            return
+        with self._clip_state_lock:
+            self._clip_dl_gen = int(getattr(self, "_clip_dl_gen", 0)) + 1
+            my_gen = self._clip_dl_gen
+
+        def _is_ok() -> bool:
+            return self.is_clipboard_sync_allowed() and int(getattr(self, "_clip_dl_gen", 0)) == my_gen
+
+        def _fetch_entry(entry_id: int, dst: Path) -> bool:
+            if not _is_ok():
+                return False
+            sep = "&" if "?" in dl_base else "?"
+            url = f"{dl_base}{sep}token={urllib.parse.quote(tok)}&id={int(entry_id)}"
+            try:
+                with urllib.request.urlopen(url, timeout=15.0) as resp, open(dst, "wb") as fp:
+                    while True:
+                        if not _is_ok():
+                            return False
+                        chunk = resp.read(1048576)
+                        if not chunk:
+                            break
+                        fp.write(chunk)
+                return True
+            except Exception:
+                return False
+
+        def _worker():
+            roots = download_clip_files(norm, _fetch_entry, _is_ok, prefix="t2s")
+            if roots and _is_ok():
+                self._run_clip_op_on_ui(
+                    "write",
+                    payload={"_bundle": True, "payload": norm, "local_file_roots": roots},
+                    wait=False,
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_clip_sync_event(self, action: str, data: dict) -> None:
         if action == "lease":
@@ -9390,7 +9522,11 @@ class StudentAgent:
             if not self.is_clipboard_sync_allowed():
                 return
             norm = normalize_clip_payload(data)
-            if norm is not None:
+            if norm is None:
+                return
+            if norm["kind"] == "files":
+                self._receive_teacher_clip_files_async(norm)
+            else:
                 self._run_clip_op_on_ui("write", payload=norm, wait=False)
 
     def _on_student_clipboard_changed(self) -> None:
@@ -9429,7 +9565,19 @@ class StudentAgent:
                 if not self.is_clipboard_sync_allowed():
                     req["result"] = None
                 else:
-                    p = read_qt_clipboard_payload()
+                    p, fmap = read_qt_clipboard_payload(return_file_map=True)
+                    if isinstance(p, dict) and p.get("kind") == "files" and fmap:
+                        tok = str(p.get("token") or "")
+                        if tok:
+                            with self._clip_state_lock:
+                                served = getattr(self, "_clip_served_files", None)
+                                if served is None:
+                                    served = {}
+                                    self._clip_served_files = served
+                                if tok not in served and len(served) >= 2:
+                                    for old_k in list(served.keys())[:-1]:
+                                        served.pop(old_k, None)
+                                served[tok] = dict(fmap)
                     req["result"] = {
                         "payload": p,
                         "seq": int(getattr(self, "_clip_local_seq", 0)),
@@ -9439,11 +9587,16 @@ class StudentAgent:
                 if not self.is_clipboard_sync_allowed():
                     req["result"] = None
                 else:
-                    norm = normalize_clip_payload(req.get("payload"))
+                    raw_pl = req.get("payload")
+                    local_roots = None
+                    if isinstance(raw_pl, dict) and raw_pl.get("_bundle"):
+                        local_roots = raw_pl.get("local_file_roots")
+                        raw_pl = raw_pl.get("payload")
+                    norm = normalize_clip_payload(raw_pl)
                     if norm is not None:
                         self._clip_suppress_echo = True
                         try:
-                            written_h = write_qt_clipboard_payload(norm)
+                            written_h = write_qt_clipboard_payload(norm, local_file_roots=local_roots)
                         finally:
                             self._clip_suppress_echo = False
                         if written_h:
@@ -9460,6 +9613,17 @@ class StudentAgent:
     def _handle_remote_clipboard_http(self, action: str, arg=None):
         if action == "allowed":
             return self.is_clipboard_sync_allowed()
+        if action == "get_file":
+            if not self.is_clipboard_sync_allowed():
+                return None
+            tok = str((arg or {}).get("token") or "").strip()
+            try:
+                eid = int((arg or {}).get("id", -1))
+            except Exception:
+                return None
+            with self._clip_state_lock:
+                p = getattr(self, "_clip_served_files", {}).get(tok, {}).get(eid)
+            return p if (p is not None and Path(p).is_file()) else None
         if action == "read":
             if not self.is_clipboard_sync_allowed():
                 return None
@@ -9489,7 +9653,13 @@ class StudentAgent:
         if action == "write":
             if not self.is_clipboard_sync_allowed():
                 return {"ok": False, "error": "clipboard_sync_disabled"}
-            written_h = self._run_clip_op_on_ui("write", payload=arg, wait=True)
+            norm = normalize_clip_payload(arg)
+            if norm is None:
+                return {"ok": False, "error": "invalid_payload"}
+            if norm["kind"] == "files":
+                self._receive_teacher_clip_files_async(norm)
+                return {"ok": True, "hash": norm["hash"], "async": True}
+            written_h = self._run_clip_op_on_ui("write", payload=norm, wait=True)
             if written_h:
                 return {"ok": True, "hash": written_h}
             return {"ok": False, "error": "write_failed"}
@@ -10627,30 +10797,98 @@ class StudentAgent:
                     {"since": last_pushed_h, "since_seq": last_pushed_seq},
                 )
                 if isinstance(res, dict) and res.get("changed"):
-                    payload = {"kind": res.get("kind"), "hash": res.get("hash")}
-                    if res.get("kind") == "text":
+                    kind = res.get("kind")
+                    payload = {"kind": kind, "hash": res.get("hash")}
+                    upload_ok = True
+                    if kind == "text":
                         payload["text"] = res.get("text")
-                    elif res.get("kind") == "image":
+                    elif kind == "image":
                         payload["image_b64"] = res.get("image_b64")
-                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                    conn = http.client.HTTPConnection(host, port, timeout=3.0)
-                    try:
-                        conn.request(
-                            "POST",
-                            f"/api/rev_clipboard?ip={urllib.parse.quote(self.my_ip)}",
-                            body=body,
-                            headers={"Content-Type": "application/json", "Connection": "close"},
-                        )
-                        r = conn.getresponse()
-                        r.read()
-                        if r.status == 200:
-                            last_pushed_h = str(res.get("hash") or "")
-                            last_pushed_seq = int(res.get("seq", -1))
-                    finally:
+                    elif kind == "files":
+                        if int(res.get("total_size", 0) or 0) > MAX_CLIP_REV_FILES_BYTES:
+                            upload_ok = False
+                        else:
+                            tok = str(res.get("token") or "")
+                            payload.update(
+                                {
+                                    "token": tok,
+                                    "roots": res.get("roots"),
+                                    "entries": res.get("entries"),
+                                    "total_size": res.get("total_size"),
+                                    "file_count": res.get("file_count"),
+                                    "via_rev": True,
+                                }
+                            )
+                            for entry in (res.get("entries") or []):
+                                if entry.get("is_dir"):
+                                    continue
+                                if not self.is_clipboard_sync_allowed() or ev.is_set():
+                                    upload_ok = False
+                                    break
+                                eid = int(entry.get("id", -1))
+                                fpath = self._handle_remote_clipboard_http("get_file", {"token": tok, "id": eid})
+                                if fpath is None or not Path(fpath).is_file():
+                                    upload_ok = False
+                                    break
+                                u_conn = http.client.HTTPConnection(host, port, timeout=20.0)
+                                try:
+                                    fsize = int(Path(fpath).stat().st_size)
+                                    u_path = (
+                                        f"/api/rev_clipboard_file?ip={urllib.parse.quote(self.my_ip)}"
+                                        f"&token={urllib.parse.quote(tok)}&id={eid}"
+                                    )
+                                    u_conn.putrequest("POST", u_path)
+                                    u_conn.putheader("Content-Type", "application/octet-stream")
+                                    u_conn.putheader("Content-Length", str(fsize))
+                                    u_conn.putheader("Connection", "close")
+                                    u_conn.endheaders()
+                                    with open(fpath, "rb") as fp:
+                                        while True:
+                                            if not self.is_clipboard_sync_allowed() or ev.is_set():
+                                                upload_ok = False
+                                                break
+                                            chunk = fp.read(1048576)
+                                            if not chunk:
+                                                break
+                                            u_conn.send(chunk)
+                                    if not upload_ok:
+                                        break
+                                    ur = u_conn.getresponse()
+                                    ur.read()
+                                    if ur.status != 200:
+                                        upload_ok = False
+                                        break
+                                except Exception:
+                                    upload_ok = False
+                                    break
+                                finally:
+                                    try:
+                                        u_conn.close()
+                                    except Exception:
+                                        pass
+                    else:
+                        upload_ok = False
+
+                    if upload_ok and self.is_clipboard_sync_allowed():
+                        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                        conn = http.client.HTTPConnection(host, port, timeout=10.0)
                         try:
-                            conn.close()
-                        except Exception:
-                            pass
+                            conn.request(
+                                "POST",
+                                f"/api/rev_clipboard?ip={urllib.parse.quote(self.my_ip)}",
+                                body=body,
+                                headers={"Content-Type": "application/json", "Connection": "close"},
+                            )
+                            r = conn.getresponse()
+                            r.read()
+                            if r.status == 200:
+                                last_pushed_h = str(res.get("hash") or "")
+                                last_pushed_seq = int(res.get("seq", -1))
+                        finally:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
             except Exception:
                 pass
             ev.wait(0.35)

@@ -36,6 +36,8 @@ from PySide6.QtWidgets import (
 
 from common.clipboard_sync import (
     CLIP_LEASE_TTL_SEC,
+    download_clip_files,
+    format_clip_size,
     normalize_clip_payload,
     read_qt_clipboard_payload,
     write_qt_clipboard_payload,
@@ -590,12 +592,16 @@ class RemoteControlDialog(QDialog):
         teacher_http_port: int = 12345,
         on_reverse_toggle=None,
         initial_mode: str = "shared",
+        http_srv=None,
+        teacher_ip: str = "",
     ):
         super().__init__(parent)
         self.student_name = student_name
         self.student_ip = student_ip
         self.port = port
         self.teacher_http_port = teacher_http_port
+        self.http_srv = http_srv
+        self.teacher_ip = (teacher_ip or "").strip()
         self.on_demo_toggle = on_demo_toggle
         self.on_quality_change = on_quality_change
         self.on_reverse_toggle = on_reverse_toggle
@@ -718,13 +724,13 @@ class RemoteControlDialog(QDialog):
 
         self.btn_mode_shared = QPushButton("共同操作")
         self.btn_mode_shared.setFocusPolicy(Qt.NoFocus)
-        self.btn_mode_shared.setToolTip("老师与学生可同时键鼠操作，并自动双向共享剪贴板（文字/图片）")
+        self.btn_mode_shared.setToolTip("老师与学生可同时键鼠操作，并自动双向共享剪贴板（文字 / 截图图片 / 文件）")
         self.btn_mode_shared.clicked.connect(lambda: self.set_control_mode("shared"))
         seg_lay.addWidget(self.btn_mode_shared)
 
         self.btn_mode_exclusive = QPushButton("全权控制")
         self.btn_mode_exclusive.setFocusPolicy(Qt.NoFocus)
-        self.btn_mode_exclusive.setToolTip("老师独占操作并锁定学生键鼠，同时自动双向共享剪贴板（文字/图片）")
+        self.btn_mode_exclusive.setToolTip("老师独占操作并锁定学生键鼠，同时自动双向共享剪贴板（文字 / 截图图片 / 文件）")
         self.btn_mode_exclusive.clicked.connect(lambda: self.set_control_mode("exclusive"))
         seg_lay.addWidget(self.btn_mode_exclusive)
         bar.addWidget(self.mode_seg)
@@ -1212,19 +1218,31 @@ class RemoteControlDialog(QDialog):
             pass
         self._clip_wake_ev.set()
 
+    def _prepare_local_clipboard_payload(self, retries: int = 2) -> dict | None:
+        payload, fmap = read_qt_clipboard_payload(retries=retries, return_file_map=True)
+        if payload is None:
+            return None
+        if payload.get("kind") == "files":
+            if self.http_srv is None or not self.teacher_ip or not fmap:
+                return None
+            self.http_srv.register_teacher_clip_transfer(self.student_ip, str(payload["token"]), fmap)
+            payload = dict(payload)
+            payload["download_base"] = f"http://{self.teacher_ip}:{self.teacher_http_port}/api/clip_file"
+        return payload
+
     def _on_local_clipboard_changed(self):
         """Qt 主线程监听教师剪贴板变化；仅在共同操作/全权控制模式下同步给学生。"""
         if (not self.control_enabled) or self._closing or self._stop.is_set():
             return
         if self._clip_suppress_echo:
             return
-        payload = read_qt_clipboard_payload(retries=2)
+        payload = self._prepare_local_clipboard_payload(retries=2)
         if payload is None:
             return
         h = str(payload.get("hash") or "")
         if not h:
             return
-        if h == self._last_remote_clip_hash and (time.perf_counter() - self._last_remote_apply_ts) < 1.0:
+        if h == self._last_remote_clip_hash and (time.perf_counter() - self._last_remote_apply_ts) < 1.5:
             return
         self._last_local_clip_hash = h
         self._enqueue_clip_push(payload)
@@ -1250,12 +1268,17 @@ class RemoteControlDialog(QDialog):
             return
         if gen != self._clip_session_gen:
             return
-        norm = normalize_clip_payload(payload)
+        local_roots = None
+        raw_pl = payload
+        if isinstance(payload, dict) and payload.get("_bundle"):
+            local_roots = payload.get("local_roots")
+            raw_pl = payload.get("payload")
+        norm = normalize_clip_payload(raw_pl)
         if norm is None:
             return
         self._clip_suppress_echo = True
         try:
-            written_h = write_qt_clipboard_payload(norm)
+            written_h = write_qt_clipboard_payload(norm, local_file_roots=local_roots)
         finally:
             self._clip_suppress_echo = False
         if not written_h:
@@ -1263,10 +1286,15 @@ class RemoteControlDialog(QDialog):
         self._last_remote_clip_hash = written_h
         self._last_local_clip_hash = written_h
         self._last_remote_apply_ts = time.perf_counter()
-        kind_cn = "图片" if norm["kind"] == "image" else "文字"
         now = time.perf_counter()
-        if now >= self._temp_status_until:
-            self._temp_status_until = now + 2.0
+        if norm["kind"] == "files":
+            n_roots = len(norm.get("roots") or [])
+            sz_s = format_clip_size(int(norm.get("total_size", 0) or 0))
+            self._temp_status_until = now + 3.5
+            self._set_status_msg(f"已同步学生剪贴板文件（{n_roots}项，{sz_s}）· 可直接 Ctrl+V 粘贴", "#38bdf8")
+        elif now >= self._temp_status_until:
+            kind_cn = "图片/截图" if norm["kind"] == "image" else "文字"
+            self._temp_status_until = now + 2.2
             self._set_status_msg(f"已同步学生剪贴板（{kind_cn}）· 可直接粘贴", "#38bdf8")
 
     def _clip_http_post_to_student(self, payload: dict, use_rev: bool) -> int:
@@ -1277,7 +1305,7 @@ class RemoteControlDialog(QDialog):
                 evt = dict(payload)
                 evt["type"] = "clipboard_set"
                 body = json.dumps(evt, ensure_ascii=False).encode("utf-8")
-                conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=4.0)
+                conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=10.0)
                 conn.request(
                     "POST",
                     f"/api/rev_input?ip={urllib.parse.quote(self.student_ip)}",
@@ -1286,7 +1314,7 @@ class RemoteControlDialog(QDialog):
                 )
             else:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=3.5)
+                conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=10.0)
                 conn.request(
                     "POST",
                     "/clipboard",
@@ -1310,10 +1338,10 @@ class RemoteControlDialog(QDialog):
         try:
             q_params = urllib.parse.urlencode({"since": since_h, "since_seq": since_seq})
             if use_rev:
-                conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=3.0)
+                conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=8.0)
                 path = f"/api/rev_clipboard?ip={urllib.parse.quote(self.student_ip)}&{q_params}"
             else:
-                conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=2.5)
+                conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=8.0)
                 path = f"/clipboard?{q_params}"
             conn.request("GET", path, headers={"Connection": "close"})
             resp = conn.getresponse()
@@ -1331,6 +1359,58 @@ class RemoteControlDialog(QDialog):
                     conn.close()
                 except Exception:
                     pass
+
+    def _clip_download_student_files(self, manifest: dict, use_rev: bool, cur_gen: int) -> list[Path] | None:
+        tok = str(manifest.get("token") or "").strip()
+        if not tok:
+            return None
+        from_rev = bool(use_rev or manifest.get("via_rev"))
+
+        def _is_ok() -> bool:
+            return bool(self.control_enabled and not self._closing and not self._stop.is_set() and cur_gen == self._clip_session_gen)
+
+        def _fetch_entry(entry_id: int, dst: Path) -> bool:
+            if not _is_ok():
+                return False
+            conn = None
+            try:
+                if from_rev:
+                    conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=20.0)
+                    path = (
+                        f"/api/rev_clipboard_file?ip={urllib.parse.quote(self.student_ip)}"
+                        f"&token={urllib.parse.quote(tok)}&id={int(entry_id)}"
+                    )
+                else:
+                    conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=20.0)
+                    path = f"/clipboard_file?token={urllib.parse.quote(tok)}&id={int(entry_id)}"
+                conn.request("GET", path, headers={"Connection": "close"})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    resp.read()
+                    return False
+                with open(dst, "wb") as fp:
+                    while True:
+                        if not _is_ok():
+                            return False
+                        chunk = resp.read(1048576)
+                        if not chunk:
+                            break
+                        fp.write(chunk)
+                return True
+            except Exception:
+                return False
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        n_roots = len(manifest.get("roots") or [])
+        sz_s = format_clip_size(int(manifest.get("total_size", 0) or 0))
+        self._temp_status_until = time.perf_counter() + 8.0
+        self._vsig.status_msg.emit(f"正在接收学生剪贴板文件（{n_roots}项，{sz_s}）...", "#fbbf24")
+        return download_clip_files(manifest, _fetch_entry, _is_ok, prefix="s2t")
 
     def _clip_worker(self):
         """Background clipboard sync worker; completely idle whenever control_enabled is False (view mode / closing)."""
@@ -1373,11 +1453,17 @@ class RemoteControlDialog(QDialog):
                             break
                         st = self._clip_http_post_to_student(payload, use_rev=bool(self._reverse_mode))
                         if st == 200:
-                            kind_cn = "图片" if payload.get("kind") == "image" else "文字"
+                            k = payload.get("kind")
+                            if k == "files":
+                                n_r = len(payload.get("roots") or [])
+                                sz_s = format_clip_size(int(payload.get("total_size", 0) or 0))
+                                msg_s = f"已推送剪贴板文件到学生端（{n_r}项，{sz_s}）"
+                            else:
+                                msg_s = f"已同步剪贴板到学生端（{'图片/截图' if k == 'image' else '文字'}）"
                             t_now = time.perf_counter()
                             if t_now >= self._temp_status_until:
-                                self._temp_status_until = t_now + 1.8
-                                self._vsig.status_msg.emit(f"已同步剪贴板到学生端（{kind_cn}）", "#34C759")
+                                self._temp_status_until = t_now + 2.2
+                                self._vsig.status_msg.emit(msg_s, "#34C759")
                             break
                         if st == 404:
                             self._clip_remote_unsupported_until = time.perf_counter() + 15.0
@@ -1426,7 +1512,15 @@ class RemoteControlDialog(QDialog):
                             self._clip_need_baseline = False
                         elif h_val and h_val != self._last_local_clip_hash:
                             self._last_remote_clip_hash = h_val
-                            self._vsig.remote_clip_received.emit(data, cur_gen)
+                            if data.get("kind") == "files":
+                                roots = self._clip_download_student_files(data, use_rev=bool(self._reverse_mode), cur_gen=cur_gen)
+                                if roots and cur_gen == self._clip_session_gen and self.control_enabled and not self._closing:
+                                    self._vsig.remote_clip_received.emit(
+                                        {"_bundle": True, "payload": data, "local_roots": [str(p) for p in roots]},
+                                        cur_gen,
+                                    )
+                            else:
+                                self._vsig.remote_clip_received.emit(data, cur_gen)
                         else:
                             self._last_remote_clip_hash = h_val
                     else:
@@ -1487,6 +1581,11 @@ class RemoteControlDialog(QDialog):
             if self._clip_sync_timer.isActive():
                 self._clip_sync_timer.stop()
             self._drain_clip_push_queue()
+            if self.http_srv is not None:
+                try:
+                    self.http_srv.clear_teacher_clip_transfers(self.student_ip)
+                except Exception:
+                    pass
             self._clip_need_baseline = True
             self._last_remote_clip_hash = ""
             self._last_remote_clip_seq = -1
@@ -1508,7 +1607,7 @@ class RemoteControlDialog(QDialog):
             if _initial:
                 # On opening remote control directly in shared/exclusive mode, sync Teacher's current
                 # clipboard so Teacher can immediately paste what they copied before clicking Remote Control.
-                cur_local = read_qt_clipboard_payload(retries=1)
+                cur_local = self._prepare_local_clipboard_payload(retries=1)
                 if cur_local is not None:
                     self._last_local_clip_hash = str(cur_local.get("hash") or "")
                     self._enqueue_clip_push(cur_local)
@@ -1832,6 +1931,11 @@ class RemoteControlDialog(QDialog):
             self._clip_sync_timer.stop()
         if hasattr(self, "_clip_push_q"):
             self._drain_clip_push_queue()
+        if getattr(self, "http_srv", None) is not None:
+            try:
+                self.http_srv.clear_teacher_clip_transfers(self.student_ip)
+            except Exception:
+                pass
         if hasattr(self, "_clip_wake_ev"):
             self._clip_wake_ev.set()
         self._uninstall_kb_hook()

@@ -4569,6 +4569,8 @@ class TeacherMainWindow(QMainWindow):
             teacher_http_port=int(self.cfg.get("http_port", 12345)),
             on_reverse_toggle=self._handle_reverse_rc_toggle,
             initial_mode=initial_mode,
+            http_srv=getattr(self, "http_srv", None),
+            teacher_ip=self.cfg.get("teacher_ip", ""),
         )
         dlg.setWindowIcon(self.windowIcon())
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)

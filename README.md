@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.44-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
+[![Version](https://img.shields.io/badge/Version-v7.45-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
@@ -41,7 +41,7 @@
 - **Wi-Fi 防火墙/AP 隔离自动穿透**：直连学生 `:12346` 超时时自动切换单连接流式反向穿透（视频、键鼠、音频全出站穿透）。
 - **学生声音实时监听**：学生端多路并发 WASAPI 音频回采混音 `StudentPcmHub`（同时覆盖耳机/HDMI/默认扬声器，插拔自动重采）+ 教师端原生 `winmm WAVE_MAPPER` 零冲突播放（自动跟随蓝牙音箱/耳机热切换与 44.1kHz/48kHz 硬件重采样）。
 - **课堂限时签到 & 智麻浏览器插件自动联动提交**：教师端支持一键发起默认 1 分钟（可自定义 10–600 秒）课堂签到，全班学生机弹出置顶签到窗口；配套升级的浏览器插件 [`browser_extension/zhima-attendance`](browser_extension/zhima-attendance) 自动回传智麻考勤名单、实时勾选「已到」、严格保留系统锁定「请假」，并在倒计时结束后将未签到学生默认标为「迟到」（可改选「旷课」「早退」「留空」）后自动点击网页「确认提交」。
-- **控屏双向剪贴板共享（严格按控屏时段生效）**：仅在教师开启「共同操作」或「全权控制」期间自动启用师生双向剪贴板同步（支持纯文本与 PNG 截图/图片，同时兼容局域网直连与 Wi-Fi 反向穿透通道）；切换至「观看模式」或关闭控屏窗口后，学生端即刻收回租约并硬拒绝（HTTP 403）一切剪贴板读写，非控屏时段绝不生效。
+- **控屏双向剪贴板共享（文字 / 截图图片 / 文件与文件夹，严格按控屏时段生效）**：仅在教师开启「共同操作」或「全权控制」期间自动启用师生双向剪贴板同步——支持纯文本、任意 Windows 截图与复制图片（自动兼容 `image/png`/`CF_DIB`/`PIL` 兜底，最高 15 MB）以及真实文件与文件夹跨机复制粘贴（流式分块传输，最高 1 GB / 500 项，直连与 Wi-Fi 穿透双通道全兼容）；切换至「观看模式」或关闭控屏窗口后，学生端即刻收回租约并硬拒绝（HTTP 403）一切剪贴板与文件接口，非控屏时段绝不生效。
 - **投屏学生画面给全班看**：教师机 GPU 硬编转播被控学生画面与声音至全班（同时覆盖有线与 Wi-Fi 学生，被演示学生机 0% 视频编码负担）。
 
 ### 3. 独立硬件录屏（暂停/继续 + 随时启停 + 700MB 自动分段 + 时长补全）

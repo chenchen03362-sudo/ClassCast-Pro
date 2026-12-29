@@ -5255,6 +5255,276 @@ def test_52_multi_loopback_audio_and_live_cast_toggles():
     print("[PASS 52] Multi-endpoint WASAPI loopback, paFloat32 resampler, hot-plug topology sig & zero-interrupt live audio toggles verified")
 
 
+def test_53_clipboard_files_folders_and_screenshot_formats():
+    """Verify v7.45 bidirectional clipboard sync for real files/folders (CF_HDROP streaming, both LAN & Wi-Fi relay),
+    all-format Windows screenshots/images (image/png + CF_DIB + URL coexistence), path-traversal guards,
+    and strict HTTP 403 lease enforcement on /clipboard_file & /api/clip_file."""
+    import http.client
+    import socket
+    import tempfile
+    import threading
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QMimeData, QUrl
+    from PySide6.QtGui import QColor, QImage
+    import student.student_app as sa
+    from common.clipboard_sync import (
+        build_files_clip_payload,
+        download_clip_files,
+        normalize_clip_payload,
+        read_qt_clipboard_payload,
+        sanitize_clip_rel_path,
+        write_qt_clipboard_payload,
+    )
+    from teacher.http_server import TeacherHttpServer
+
+    app = QApplication.instance() or QApplication([])
+    cb = app.clipboard()
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _make_png_bytes(r: int, g: int, b: int) -> bytes:
+        img = QImage(32, 24, QImage.Format_ARGB32)
+        img.fill(QColor(r, g, b, 220))
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        assert img.save(buf, "PNG")
+        raw = bytes(buf.data())
+        buf.close()
+        return raw
+
+    # 1) Path traversal security checks
+    assert sanitize_clip_rel_path("../evil.exe") is None
+    assert sanitize_clip_rel_path("a/../../b.txt") is None
+    assert sanitize_clip_rel_path("C:/Windows/win.ini") is None
+    assert sanitize_clip_rel_path("/etc/passwd") is None
+    assert sanitize_clip_rel_path("素材文件夹/海报.png").as_posix() == "素材文件夹/海报.png"
+
+    # 2) Image/screenshot formats: raw image/png + URL text must sync as image (NOT URL text!); Office RTF stays text!
+    png_bytes = _make_png_bytes(20, 140, 255)
+    md_img = QMimeData()
+    md_img.setData("image/png", QByteArray(png_bytes))
+    md_img.setText("https://example.com/pic.png")
+    cb.setMimeData(md_img)
+    p_img = read_qt_clipboard_payload()
+    assert p_img is not None and p_img["kind"] == "image" and p_img["size"] == len(png_bytes)
+
+    # Writing image back populates BOTH QImage and image/png MIME
+    assert write_qt_clipboard_payload(p_img) == p_img["hash"]
+    md_back = cb.mimeData()
+    assert md_back.hasImage() and md_back.hasFormat("image/png")
+
+    # Office RTF copy (text + Rich Text Format + thumbnail image) still prefers text!
+    md_rtf = QMimeData()
+    md_rtf.setText("课堂笔记段落")
+    md_rtf.setData("Rich Text Format", QByteArray(b"{\\rtf1 test}"))
+    q_thumb = QImage()
+    q_thumb.loadFromData(png_bytes, "PNG")
+    md_rtf.setImageData(q_thumb)
+    cb.setMimeData(md_rtf)
+    p_rtf = read_qt_clipboard_payload()
+    assert p_rtf is not None and p_rtf["kind"] == "text" and p_rtf["text"] == "课堂笔记段落"
+
+    # 3) End-to-end Bidirectional File & Folder Transfer + strict HTTP 403 gating
+    with tempfile.TemporaryDirectory(prefix="cc_clip_t53_") as td:
+        old_env = os.environ.get("CLASSCAST_CLIP_CACHE_DIR")
+        os.environ["CLASSCAST_CLIP_CACHE_DIR"] = str(Path(td) / "clip_cache")
+        try:
+            src_stu = Path(td) / "student_files"
+            (src_stu / "素材包").mkdir(parents=True)
+            f_bin = src_stu / "作业演示.bin"
+            f_bin.write_bytes(b"CLASSCAST_FILE_PAYLOAD_" * 4000)
+            f_sub = src_stu / "素材包" / "说明.txt"
+            f_sub.write_text("学生端嵌套目录文件测试", encoding="utf-8")
+            f_poster = src_stu / "海报.png"
+            f_poster.write_bytes(png_bytes)
+
+            src_tea = Path(td) / "teacher_files"
+            src_tea.mkdir(parents=True)
+            f_t = src_tea / "老师下发素材.txt"
+            f_t.write_text("TEACHER_TO_STUDENT_CLIP_FILE_OK", encoding="utf-8")
+
+            # Wire Student server + agent
+            agent = sa.StudentAgent.__new__(sa.StudentAgent)
+            agent.app = app
+            agent._clip_state_lock = threading.Lock()
+            agent._clip_sync_active = False
+            agent._clip_sync_until = 0.0
+            agent._clip_local_seq = 0
+            agent._clip_last_teacher_hash = ""
+            agent._clip_last_teacher_write_ts = 0.0
+            agent._clip_suppress_echo = False
+            agent._clip_served_files = {}
+            agent._clip_dl_gen = 0
+            agent._exclusive_ctrl_active = False
+            agent._exclusive_ctrl_until = 0.0
+            agent._excl_kb_hook_handle = None
+            agent._excl_mouse_hook_handle = None
+            agent._excl_banner = None
+            agent._install_exclusive_input_hooks = MagicMock()
+            agent._uninstall_exclusive_input_hooks = MagicMock()
+            agent.bridge = sa._CmdBridge()
+            agent.bridge.clip_op.connect(agent._handle_clip_op_ui)
+            agent.bridge.remote_ctrl_mode.connect(agent._on_remote_ctrl_mode)
+
+            stu_port = _free_port()
+            srv = sa.RemoteControlServer(stu_port, "127.0.0.1", clipboard_handler=agent._handle_remote_clipboard_http)
+            sa.set_remote_control_mode_callback(lambda m: agent._on_remote_ctrl_mode(m))
+            sa.set_clipboard_sync_callback(agent._on_clip_sync_event)
+            srv.start()
+
+            t_port = _free_port()
+            hsrv = TeacherHttpServer(port=t_port, channel=2)
+            hsrv.start()
+
+            def _http_req(port: int, method: str, path: str, body_obj=None, raw_bytes: bytes | None = None) -> tuple[int, bytes]:
+                box = {}
+                ev = threading.Event()
+
+                def _do():
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    try:
+                        if raw_bytes is not None:
+                            conn.request(method, path, body=raw_bytes, headers={"Content-Type": "application/octet-stream", "Connection": "close"})
+                        elif body_obj is not None:
+                            raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                            conn.request(method, path, body=raw, headers={"Content-Type": "application/json", "Connection": "close"})
+                        else:
+                            conn.request(method, path, headers={"Connection": "close"})
+                        resp = conn.getresponse()
+                        box["status"] = int(resp.status)
+                        box["body"] = resp.read()
+                    finally:
+                        conn.close()
+                        ev.set()
+
+                threading.Thread(target=_do, daemon=True).start()
+                deadline = time.perf_counter() + 5.0
+                while not ev.is_set() and time.perf_counter() < deadline:
+                    app.processEvents()
+                    time.sleep(0.01)
+                assert ev.is_set(), f"HTTP {method} {path} timed out"
+                return box["status"], box["body"]
+
+            try:
+                # 3a) Idle: /clipboard_file MUST return HTTP 403!
+                st, _ = _http_req(stu_port, "GET", "/clipboard_file?token=any&id=0")
+                assert st == 403, f"Idle /clipboard_file must return 403, got {st}"
+
+                # 3b) Grant shared control lease -> Student copies file + folder -> Teacher downloads & writes CF_HDROP!
+                st, _ = _http_req(stu_port, "POST", "/input", {"type": "clipboard_lease", "enabled": True, "mode": "shared"})
+                assert st == 200
+
+                md_files = QMimeData()
+                md_files.setUrls([QUrl.fromLocalFile(str(f_bin)), QUrl.fromLocalFile(str(src_stu / "素材包"))])
+                cb.setMimeData(md_files)
+                agent._on_student_clipboard_changed()
+
+                st, raw = _http_req(stu_port, "GET", "/clipboard")
+                assert st == 200
+                manifest = json.loads(raw.decode("utf-8"))
+                assert manifest.get("changed") is True and manifest.get("kind") == "files"
+                assert set(manifest["roots"]) == {"作业演示.bin", "素材包"}
+                tok = manifest["token"]
+
+                def _fetch_from_stu(eid: int, dst: Path) -> bool:
+                    s_c, b_c = _http_req(stu_port, "GET", f"/clipboard_file?token={tok}&id={eid}")
+                    if s_c != 200:
+                        return False
+                    dst.write_bytes(b_c)
+                    return True
+
+                dl_roots = download_clip_files(manifest, _fetch_from_stu, lambda: True, prefix="s2t_test")
+                assert dl_roots is not None and len(dl_roots) == 2
+                dl_bin = next(p for p in dl_roots if p.name == "作业演示.bin")
+                dl_dir = next(p for p in dl_roots if p.name == "素材包")
+                assert dl_bin.read_bytes() == f_bin.read_bytes()
+                assert (dl_dir / "说明.txt").read_text(encoding="utf-8") == "学生端嵌套目录文件测试"
+
+                # Hash of downloaded copies MUST match source manifest hash identically (zero echo loop!)
+                rebuilt, _ = build_files_clip_payload(dl_roots)
+                assert rebuilt is not None and rebuilt["hash"] == manifest["hash"]
+
+                # Writing to Qt clipboard sets CF_HDROP URLs + DROPEFFECT_COPY
+                assert write_qt_clipboard_payload(manifest, local_file_roots=dl_roots) == manifest["hash"]
+                md_out = cb.mimeData()
+                assert md_out.hasUrls() and len(md_out.urls()) == 2
+                assert bytes(md_out.data("Preferred DropEffect")) == b"\x01\x00\x00\x00"
+
+                # Single image file also attaches CF_DIB image data for Paint/Word/WeChat pasting!
+                p_one_img, _ = build_files_clip_payload([f_poster])
+                assert write_qt_clipboard_payload(p_one_img, local_file_roots=[f_poster]) == p_one_img["hash"]
+                assert cb.mimeData().hasUrls() and cb.mimeData().hasImage()
+
+                # 3c) Teacher -> Student file copy via TeacherHttpServer /api/clip_file
+                t_manifest, t_fmap = build_files_clip_payload([f_t])
+                assert t_manifest is not None
+                hsrv.register_teacher_clip_transfer("127.0.0.1", t_manifest["token"], t_fmap)
+                t_manifest["download_base"] = f"http://127.0.0.1:{t_port}/api/clip_file"
+
+                st, _ = _http_req(stu_port, "POST", "/clipboard", t_manifest)
+                assert st == 200
+                # Wait briefly for Student background downloader to write Qt clipboard
+                t_end = time.perf_counter() + 4.0
+                got_t_file = False
+                while time.perf_counter() < t_end:
+                    app.processEvents()
+                    cur_md = cb.mimeData()
+                    if cur_md and cur_md.hasUrls():
+                        urls = [Path(u.toLocalFile()) for u in cur_md.urls() if u.isLocalFile()]
+                        if len(urls) == 1 and urls[0].name == "老师下发素材.txt" and urls[0].is_file():
+                            if urls[0].read_text(encoding="utf-8") == "TEACHER_TO_STUDENT_CLIP_FILE_OK":
+                                got_t_file = True
+                                break
+                    time.sleep(0.02)
+                assert got_t_file, "Teacher -> Student clipboard file download must populate Student clipboard!"
+
+                # Revoking Teacher transfer immediately blocks /api/clip_file with 403!
+                hsrv.clear_teacher_clip_transfers("127.0.0.1")
+                st, _ = _http_req(t_port, "GET", f"/api/clip_file?token={t_manifest['token']}&id=0")
+                assert st == 403, f"Revoked Teacher /api/clip_file must return 403, got {st}"
+
+                # Switching Student to view mode immediately revokes /clipboard_file with 403 & wipes served map!
+                st, _ = _http_req(stu_port, "POST", "/input", {"type": "control_mode", "mode": "view"})
+                assert st == 200 and not agent._clip_served_files
+                st, _ = _http_req(stu_port, "GET", f"/clipboard_file?token={tok}&id=0")
+                assert st == 403, f"View mode /clipboard_file must return 403, got {st}"
+
+                # 3d) Wi-Fi Reverse-Tunnel file relay (/api/rev_clipboard_file) + cleanup
+                rev_data = b"WIFI_REV_CLIP_FILE_DATA_123456"
+                st, _ = _http_req(t_port, "POST", "/api/rev_clipboard_file?ip=192.168.0.234&token=rtok1&id=0", raw_bytes=rev_data)
+                assert st == 200
+                st, rb = _http_req(t_port, "GET", "/api/rev_clipboard_file?ip=192.168.0.234&token=rtok1&id=0")
+                assert st == 200 and rb == rev_data
+                hsrv.clear_rev_clipboard("192.168.0.234")
+                st, _ = _http_req(t_port, "GET", "/api/rev_clipboard_file?ip=192.168.0.234&token=rtok1&id=0")
+                assert st == 404
+            finally:
+                try:
+                    cb.clear()
+                    app.processEvents()
+                except Exception:
+                    pass
+                srv.stop()
+                hsrv.stop()
+                sa.set_remote_control_mode_callback(None)
+                sa.set_clipboard_sync_callback(None)
+                try:
+                    agent.bridge.clip_op.disconnect()
+                    agent.bridge.remote_ctrl_mode.disconnect()
+                except Exception:
+                    pass
+        finally:
+            if old_env is None:
+                os.environ.pop("CLASSCAST_CLIP_CACHE_DIR", None)
+            else:
+                os.environ["CLASSCAST_CLIP_CACHE_DIR"] = old_env
+
+    print("[PASS 53] Bidirectional clipboard files/folders (CF_HDROP streaming LAN+Wi-Fi), all-format screenshots & strict 403 lease enforcement verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -5309,7 +5579,8 @@ def main():
     test_50_controlled_bidirectional_clipboard_sync_and_view_block()
     test_51_classroom_checkin_and_zhima_extension_bridge()
     test_52_multi_loopback_audio_and_live_cast_toggles()
-    print("\n=== ALL 52 REGRESSION TESTS PASSED (v7.44 FULLY VERIFIED) ===")
+    test_53_clipboard_files_folders_and_screenshot_formats()
+    print("\n=== ALL 53 REGRESSION TESTS PASSED (v7.45 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,12 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from common.clipboard_sync import MAX_CLIP_IMAGE_B64_LEN, normalize_clip_payload
+from common.clipboard_sync import (
+    MAX_CLIP_IMAGE_B64_LEN,
+    MAX_CLIP_REV_FILES_BYTES,
+    get_clip_cache_root,
+    normalize_clip_payload,
+)
 from common.protocol import get_app_root, get_config_path
 
 
@@ -162,6 +167,8 @@ class TeacherHttpServer:
         self._rev_input_qs: dict[str, queue.Queue] = {}  # ip -> Queue of input event dicts
         self._rev_audio_qs: dict[str, set[queue.Queue]] = {}  # ip -> set of PCM subscriber queues
         self._rev_clipboards: dict[str, tuple[int, dict]] = {}  # ip -> (seq, normalized clip payload)
+        self._rev_clip_files: dict[str, dict[str, dict[int, Path]]] = {}  # ip -> {token -> {id -> Path}}
+        self._teacher_clip_files: dict[str, tuple[str, dict[int, Path]]] = {}  # token -> (student_ip, {id -> Path})
         self._server: Optional[ThreadingHTTPServer] = None
 
     def _get_mcp_engine(self):
@@ -328,6 +335,62 @@ class TeacherHttpServer:
             return
         with self._rev_lock:
             self._rev_clipboards.pop(ip, None)
+            old_toks = self._rev_clip_files.pop(ip, None)
+        if old_toks:
+            for fmap in old_toks.values():
+                for p in fmap.values():
+                    try:
+                        p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+    def register_teacher_clip_transfer(self, student_ip: str, token: str, id_to_path: dict[int, Path]) -> None:
+        """Register Teacher -> Student clipboard files strictly scoped to the actively controlled student_ip."""
+        if not student_ip or not token or not id_to_path:
+            return
+        with self._rev_lock:
+            stale = [t for t, (sip, _) in self._teacher_clip_files.items() if sip == student_ip]
+            for t in stale:
+                self._teacher_clip_files.pop(t, None)
+            self._teacher_clip_files[token] = (student_ip, {int(k): Path(v) for k, v in id_to_path.items()})
+
+    def clear_teacher_clip_transfers(self, student_ip: str) -> None:
+        """Immediately revoke all Teacher -> Student clipboard file downloads when control ends or enters view mode."""
+        if not student_ip:
+            return
+        with self._rev_lock:
+            stale = [t for t, (sip, _) in self._teacher_clip_files.items() if sip == student_ip]
+            for t in stale:
+                self._teacher_clip_files.pop(t, None)
+
+    def resolve_teacher_clip_file(self, client_ip: str, token: str, entry_id: int) -> Optional[Path]:
+        with self._rev_lock:
+            rec = self._teacher_clip_files.get(str(token or ""))
+        if rec is None:
+            return None
+        allowed_ip, fmap = rec
+        if client_ip not in (allowed_ip, "127.0.0.1"):
+            return None
+        p = fmap.get(int(entry_id))
+        return p if (p is not None and p.is_file()) else None
+
+    def store_rev_clip_file(self, student_ip: str, token: str, entry_id: int, dst_path: Path) -> None:
+        with self._rev_lock:
+            tok_map = self._rev_clip_files.setdefault(student_ip, {})
+            if token not in tok_map and len(tok_map) >= 2:
+                for old_t in list(tok_map.keys())[:-1]:
+                    old_f = tok_map.pop(old_t, {})
+                    for op in old_f.values():
+                        try:
+                            op.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+            tok_map.setdefault(token, {})[int(entry_id)] = dst_path
+
+    def resolve_rev_clip_file(self, student_ip: str, token: str, entry_id: int) -> Optional[Path]:
+        with self._rev_lock:
+            p = self._rev_clip_files.get(student_ip, {}).get(str(token or ""), {}).get(int(entry_id))
+        return p if (p is not None and p.is_file()) else None
 
     def clear_stale_cast_commands(self, target_ip: Optional[str] = None) -> None:
         """Purge older START_CAST entries from the TCP command log so stopped/demoed students never replay stale casts."""
@@ -967,6 +1030,72 @@ class TeacherHttpServer:
                                 line = b"\n"  # keep-alive heartbeat
                             self.wfile.write(line)
                             self.wfile.flush()
+                    except Exception:
+                        pass
+                    return
+
+                if parsed.path == "/api/clip_file":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    tok = str(qs.get("token", [""])[0] or "").strip()
+                    try:
+                        eid = int(qs.get("id", ["-1"])[0])
+                    except Exception:
+                        eid = -1
+                    fpath = parent.resolve_teacher_clip_file(self.client_address[0], tok, eid)
+                    if fpath is None:
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    try:
+                        fsize = int(fpath.stat().st_size)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(fsize))
+                        self.end_headers()
+                        with open(fpath, "rb") as fp:
+                            while True:
+                                chunk = fp.read(1048576)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                    except Exception:
+                        pass
+                    return
+
+                if parsed.path == "/api/rev_clipboard_file":
+                    if self.client_address[0] != "127.0.0.1":
+                        self.send_response(403)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = str(qs.get("ip", [""])[0] or "").strip()
+                    tok = str(qs.get("token", [""])[0] or "").strip()
+                    try:
+                        eid = int(qs.get("id", ["-1"])[0])
+                    except Exception:
+                        eid = -1
+                    fpath = parent.resolve_rev_clip_file(sip, tok, eid)
+                    if fpath is None:
+                        self.send_response(404)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    try:
+                        fsize = int(fpath.stat().st_size)
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/octet-stream")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(fsize))
+                        self.end_headers()
+                        with open(fpath, "rb") as fp:
+                            while True:
+                                chunk = fp.read(1048576)
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
                     except Exception:
                         pass
                     return
@@ -1664,6 +1793,55 @@ class TeacherHttpServer:
                     self.send_header("Content-Length", str(len(ok_b)))
                     self.end_headers()
                     self.wfile.write(ok_b)
+                    return
+
+                if parsed.path == "/api/rev_clipboard_file":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = str(qs.get("ip", [self.client_address[0]])[0] or "").strip()
+                    tok = str(qs.get("token", [""])[0] or "").strip()
+                    try:
+                        eid = int(qs.get("id", ["-1"])[0])
+                    except Exception:
+                        eid = -1
+                    if not sip or not tok or eid < 0 or length < 0 or length > MAX_CLIP_REV_FILES_BYTES:
+                        self.send_response(413 if length > MAX_CLIP_REV_FILES_BYTES else 400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    safe_tok = "".join(c for c in tok if c.isalnum() or c in "_-")[:24] or "rev"
+                    dst_dir = get_clip_cache_root() / f"rev_stage_{safe_tok}"
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    dst = dst_dir / f"{eid}.bin"
+                    try:
+                        rem = length
+                        with open(dst, "wb") as fp:
+                            while rem > 0:
+                                chunk = self.rfile.read(min(1048576, rem))
+                                if not chunk:
+                                    break
+                                fp.write(chunk)
+                                rem -= len(chunk)
+                        if rem != 0:
+                            dst.unlink(missing_ok=True)
+                            self.send_response(400)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        parent.store_rev_clip_file(sip, tok, eid, dst)
+                        ok_b = b'{"ok":true}'
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(ok_b)))
+                        self.end_headers()
+                        self.wfile.write(ok_b)
+                    except Exception:
+                        try:
+                            dst.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        self.send_response(500)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
                     return
 
                 if parsed.path == "/api/rev_clipboard":
