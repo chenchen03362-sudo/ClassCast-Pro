@@ -1198,14 +1198,23 @@ class TeacherMainWindow(QMainWindow):
         self.chk_sync_rec.setChecked(bool(self.cfg.get("sync_record", False)))
         bar2.addWidget(self.chk_sync_rec)
 
-        lbl_aud = QLabel("声音源")
-        lbl_aud.setObjectName("MutedLabel")
-        bar2.addWidget(lbl_aud)
-        self.cmb_audio = QComboBox()
-        self.cmb_audio.addItems(["系统声音 (电脑播放)", "电脑声音 + 麦克风 (混音)", "教师麦克风", "静音 (仅画面)"])
-        mode_map = {"loopback": 0, "both": 1, "mic": 2, "none": 3}
-        self.cmb_audio.setCurrentIndex(mode_map.get(self.cfg.get("audio_mode", "loopback"), 0))
-        bar2.addWidget(self.cmb_audio)
+        init_aud_mode = str(self.cfg.get("audio_mode", "loopback") or "loopback").strip().lower()
+        self.btn_cast_sys_audio = QPushButton()
+        self.btn_cast_sys_audio.setCheckable(True)
+        self.btn_cast_sys_audio.setCursor(Qt.PointingHandCursor)
+        self.btn_cast_sys_audio.setChecked(init_aud_mode in ("loopback", "both"))
+        self.btn_cast_sys_audio.setToolTip("投屏时实时开启或关闭电脑系统声音（不中断投屏画面）")
+        self.btn_cast_sys_audio.toggled.connect(self._on_cast_audio_toggle)
+        bar2.addWidget(self.btn_cast_sys_audio)
+
+        self.btn_cast_mic_audio = QPushButton()
+        self.btn_cast_mic_audio.setCheckable(True)
+        self.btn_cast_mic_audio.setCursor(Qt.PointingHandCursor)
+        self.btn_cast_mic_audio.setChecked(init_aud_mode in ("mic", "both"))
+        self.btn_cast_mic_audio.setToolTip("投屏时实时开启或关闭教师麦克风声音（不中断投屏画面）")
+        self.btn_cast_mic_audio.toggled.connect(self._on_cast_audio_toggle)
+        bar2.addWidget(self.btn_cast_mic_audio)
+        self._refresh_cast_audio_buttons()
 
         lbl_q = QLabel("画质")
         lbl_q.setObjectName("MutedLabel")
@@ -1811,9 +1820,39 @@ class TeacherMainWindow(QMainWindow):
     def _clear_capture_region(self, target: str = "both"):
         self._apply_capture_region(target, None)
 
+    def _current_audio_mode_from_buttons(self) -> str:
+        sys_on = bool(self.btn_cast_sys_audio.isChecked())
+        mic_on = bool(self.btn_cast_mic_audio.isChecked())
+        if sys_on and mic_on:
+            return "both"
+        if sys_on:
+            return "loopback"
+        if mic_on:
+            return "mic"
+        return "none"
+
+    def _refresh_cast_audio_buttons(self):
+        sys_on = bool(self.btn_cast_sys_audio.isChecked())
+        mic_on = bool(self.btn_cast_mic_audio.isChecked())
+        self.btn_cast_sys_audio.setText("电脑声音：开" if sys_on else "电脑声音：关")
+        self.btn_cast_sys_audio.setStyleSheet(
+            "QPushButton { background: #EBF5FF; color: #0066CC; border: 1px solid #99CCFF; border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #D9ECFF; }"
+            if sys_on
+            else "QPushButton { background: #F2F2F7; color: #6E6E73; border: 1px solid #E5E5EA; border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: #E5E5EA; color: #1D1D1F; }"
+        )
+        self.btn_cast_mic_audio.setText("麦克风：开" if mic_on else "麦克风：关")
+        self.btn_cast_mic_audio.setStyleSheet(
+            "QPushButton { background: #EAF9EE; color: #188038; border: 1px solid #9CE0B0; border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #D7F4DF; }"
+            if mic_on
+            else "QPushButton { background: #F2F2F7; color: #6E6E73; border: 1px solid #E5E5EA; border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: #E5E5EA; color: #1D1D1F; }"
+        )
+
     def _sync_cfg_from_ui(self):
-        idx_a = self.cmb_audio.currentIndex()
-        self.cfg["audio_mode"] = ["loopback", "both", "mic", "none"][idx_a]
+        self.cfg["audio_mode"] = self._current_audio_mode_from_buttons()
         idx_q = self.cmb_quality.currentIndex()
         hw_codec = "h264_videotoolbox" if IS_MAC else "h264_nvenc"
         mon_idx = self.cmb_monitor.currentData()
@@ -1921,15 +1960,35 @@ class TeacherMainWindow(QMainWindow):
         )
         return resolved
 
+    def _on_cast_audio_toggle(self, _checked: bool = False):
+        self._refresh_cast_audio_buttons()
+        new_mode = self._current_audio_mode_from_buttons()
+        self.cfg["audio_mode"] = new_mode
+        save_config(self.cfg)
+        if self.media.is_casting and self._demo_student_ip is None:
+            switched = self.media.set_live_cast_audio_mode(
+                new_mode,
+                loopback_device=self.cfg.get("loopback_device", ""),
+                mic_device=self.cfg.get("mic_device", ""),
+                mic_denoise=bool(self.cfg.get("mic_denoise_boost", True)),
+            )
+            if switched:
+                desc = {
+                    "both": "电脑声音开 + 麦克风开",
+                    "loopback": "电脑声音开 · 麦克风关",
+                    "mic": "电脑声音关 · 麦克风开",
+                    "none": "已静音（电脑声音与麦克风均关）",
+                }[new_mode]
+                self._log(f"投屏音频已实时切换：{desc}（未中断画面）")
+
     def _on_force_fs_toggled(self, checked: bool):
         self.cfg["force_fullscreen"] = bool(checked)
         save_config(self.cfg)
         if self.media.is_casting and self._active_cast_targets:
-            with_audio = True if self._demo_student_ip else (self.cfg.get("audio_mode", "loopback") != "none")
             self._send_start_cast(
                 list(self._active_cast_targets),
                 force_fullscreen=bool(checked),
-                with_audio=with_audio,
+                with_audio=True,
                 repeat=3,
             )
             mode_txt = "强制全屏防切屏" if checked else "自由小窗模式"
@@ -2174,7 +2233,14 @@ class TeacherMainWindow(QMainWindow):
             except Exception as e:
                 self._log(f"[警告] 同步录屏启动失败：{e}")
 
-        with_audio = self.cfg["audio_mode"] != "none"
+        # Always enable decoupled PCM channel on students (muted mode sends ~2.5KB/s keepalive)
+        # so Teacher can toggle Computer Audio or Microphone ON/OFF instantaneously with ZERO video blink!
+        aud_desc = {
+            "both": "电脑声音+麦克风",
+            "loopback": "电脑声音",
+            "mic": "仅麦克风",
+            "none": "初始静音(可随时开启)",
+        }.get(str(self.cfg.get("audio_mode", "loopback")), "含声音")
         targets = self._get_targets()
         self._active_cast_targets = list(targets)
         self._active_lock_targets = None
@@ -2182,7 +2248,7 @@ class TeacherMainWindow(QMainWindow):
         self._send_start_cast(
             targets,
             force_fullscreen=self.cfg["force_fullscreen"],
-            with_audio=with_audio,
+            with_audio=True,
             repeat=3,
         )
         if ex_ips:
@@ -2196,7 +2262,7 @@ class TeacherMainWindow(QMainWindow):
         extra = f" + 同步录屏({r_scope}, {rec_path.name})" if rec_path else ""
         mode = "强制全屏" if self.cfg["force_fullscreen"] else "小窗模式"
         enc_tag = f", 编码 {self.media.active_encoder}" if self.media.active_encoder else ""
-        self._log(f"开始 60FPS 高清投屏 ({c_scope}, {mode}, {'含声音' if with_audio else '静音'}{enc_tag}){extra}")
+        self._log(f"开始 60FPS 高清投屏 ({c_scope}, {mode}, {aud_desc}{enc_tag}){extra}")
 
     def _toggle_record(self):
         if self.recorder.is_recording or self._rec_paused:
@@ -2246,6 +2312,13 @@ class TeacherMainWindow(QMainWindow):
             self.homework_dir = dlg.new_homework_dir
             self.http_srv.upload_dir = self.homework_dir
         self.http_srv.mcp_enabled = bool(self.cfg.get("mcp_enabled", True))
+        if self.media.is_casting and self._demo_student_ip is None:
+            self.media.set_live_cast_audio_mode(
+                str(self.cfg.get("audio_mode", "loopback")),
+                loopback_device=self.cfg.get("loopback_device", ""),
+                mic_device=self.cfg.get("mic_device", ""),
+                mic_denoise=bool(self.cfg.get("mic_denoise_boost", True)),
+            )
 
         # Apply default monitor selection
         mon_idx = int(self.cfg.get("monitor_index", 0))
@@ -4508,11 +4581,10 @@ class TeacherMainWindow(QMainWindow):
         if not self._open_remote_dialogs:
             self.http_srv.stop_student_relay()
         if paused_cast_for_student and self.media.is_casting and self._demo_student_ip is None and ip not in self._open_remote_dialogs:
-            with_audio = self.cfg["audio_mode"] != "none"
             self._send_start_cast(
                 [ip],
                 force_fullscreen=self.cfg["force_fullscreen"],
-                with_audio=with_audio,
+                with_audio=True,
                 repeat=2,
             )
 
@@ -5985,11 +6057,10 @@ class TeacherMainWindow(QMainWindow):
                 and st != "在线(已关投屏)"
             ):
                 self._resync_ts[ip] = now
-                with_aud = True if self._demo_student_ip else (self.cfg["audio_mode"] != "none")
                 self._send_start_cast(
                     [ip],
                     force_fullscreen=self.cfg["force_fullscreen"],
-                    with_audio=with_aud,
+                    with_audio=True,
                     repeat=2,
                 )
             elif (

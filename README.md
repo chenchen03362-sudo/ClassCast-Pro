@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%2012%2B-0078D6.svg)](#系统要求与端口说明)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](#开发者从源码运行与打包)
-[![Version](https://img.shields.io/badge/Version-v7.43-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
+[![Version](https://img.shields.io/badge/Version-v7.44-34C759.svg)](https://github.com/chenchen03362-sudo/ClassCast-Pro/releases)
 
 **ClassCast Pro** 是一款面向机房、AI 设计教室与多媒体教室的 **跨平台（Windows + macOS）60FPS 高清超低延迟电子教室与屏幕广播系统**（基于 Python / PySide6 / FFmpeg NVENC & Apple VideoToolbox / mpv / WASAPI & CoreAudio），支持 **Windows 台式机 + macOS (Apple Silicon M1–M4 / Intel) + 校园 Wi-Fi 笔记本** 混合教室无缝互联。
 
@@ -32,7 +32,7 @@
   - **macOS (Apple Silicon / Intel)**：AVFoundation 原生采屏 + Apple **VideoToolbox**（`h264_videotoolbox` / `hevc_videotoolbox`）硬件编解码与 `mpv` VideoToolbox 硬解，与 Windows 教室完全协议互通。
 - **音画解耦直通架构**：
   - 视频通道（`/live.ts`）：纯视频 MPEG-TS，内置 PAT/PMT + IDR 关键帧秒开缓存与 `2.4 MB` 突发防丢帧队列，学生端 `mpv` 以真正无缓冲 `--untimed=yes` 硬解上屏，稳态端到端延迟 **~30–50 ms**。
-  - 声音通道（`/live_audio.pcm`）：教师端 10ms 无损 48kHz 立体声 PCM（Windows WASAPI / macOS CoreAudio + BlackHole 2ch）直传学生端非阻塞回调播放，绕过 AAC 编解码延迟，无爆音、无卡顿。
+  - 声音通道（`/live_audio.pcm`）：教师端多通道 WASAPI 全覆盖回采（自动同时捕获蓝牙音箱、HDMI、板载声卡与虚拟音频，支持热插拔自动刷新与 `paFloat32` 回退）+ 独立「电脑声音 / 麦克风」实时热开关，投屏中随时一键开关声音且零中断画面。
 - **有线 + Wi-Fi 硬件双流并发**：同一块 GPU 并发输出 **有线 1080p60（8–24M）** 与 **Wi-Fi 720p30（1.8M + 24kHz 单声道 48KB/s）**，学生端自动识别 `802.11` 无线网卡并支持笔记本双显卡自动安全回退；全程强制绕过 Clash Verge 等系统代理。
 - **强制全屏防切屏 & 自由小窗**：支持低级键盘钩子拦截 `Win` / `Alt+Tab` / `Alt+F4`（保留 `Ctrl+Alt+Shift+U` 教师紧急解锁），投屏中可随时一键切换全屏/小窗。
 

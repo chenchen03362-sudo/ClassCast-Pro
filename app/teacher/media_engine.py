@@ -144,13 +144,118 @@ def find_ffmpeg() -> str:
 
 _PA_LOCK = threading.Lock()
 _SHARED_PA = None
+_PA_ACTIVE_USERS = 0
+_SHARED_PA_SIG: Optional[tuple] = None
 
 
-def _get_shared_pa():
-    global _SHARED_PA
+def _get_win_audio_topology_sig() -> tuple[int, str]:
+    """Return live Windows audio topology signature (waveOut_count, default_render_endpoint_id).
+
+    Bypasses PortAudio's frozen initialization cache so Bluetooth speakers (e.g. SRS-XB22 Stereo),
+    HDMI monitors, or USB headphones connected/switched after app startup are detected immediately!
+    """
+    if not IS_WIN:
+        return (-1, "")
+    n_out = -1
+    try:
+        n_out = int(ctypes.windll.winmm.waveOutGetNumDevs())
+    except Exception:
+        n_out = -1
+    dev_id_str = ""
+    try:
+        import uuid as _uuid
+
+        ole32 = ctypes.windll.ole32
+        hr_co = ole32.CoInitializeEx(None, 0x0)
+        did_co = hr_co in (0, 1)  # S_OK or S_FALSE
+        try:
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_ulong),
+                    ("Data2", ctypes.c_ushort),
+                    ("Data3", ctypes.c_ushort),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            def _mk_guid(s: str) -> _GUID:
+                u = _uuid.UUID(s)
+                return _GUID(u.time_low, u.time_mid, u.time_hi_version, (ctypes.c_ubyte * 8)(*u.bytes[8:]))
+
+            def _vt(obj, idx, restype, *argtypes):
+                v = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+                return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(v[idx])
+
+            clsid = _mk_guid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+            iid = _mk_guid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            enum_p = ctypes.c_void_p()
+            if ole32.CoCreateInstance(ctypes.byref(clsid), None, 23, ctypes.byref(iid), ctypes.byref(enum_p)) == 0 and enum_p:
+                try:
+                    dev_p = ctypes.c_void_p()
+                    if _vt(enum_p, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))(enum_p, 0, 0, ctypes.byref(dev_p)) == 0 and dev_p:
+                        try:
+                            wid = ctypes.c_wchar_p()
+                            if _vt(dev_p, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_wchar_p))(dev_p, ctypes.byref(wid)) == 0 and wid.value:
+                                dev_id_str = str(wid.value)
+                                ole32.CoTaskMemFree(wid)
+                        finally:
+                            _vt(dev_p, 2, ctypes.c_ulong)(dev_p)
+                finally:
+                    _vt(enum_p, 2, ctypes.c_ulong)(enum_p)
+        finally:
+            if did_co:
+                try:
+                    ole32.CoUninitialize()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return (n_out, dev_id_str)
+
+
+def _get_shared_pa(force_refresh_if_idle: bool = False):
+    global _SHARED_PA, _SHARED_PA_SIG
     import pyaudiowpatch as pyaudio
+
+    cur_sig = _get_win_audio_topology_sig()
+    if _SHARED_PA is not None and _PA_ACTIVE_USERS == 0 and (force_refresh_if_idle or cur_sig != _SHARED_PA_SIG):
+        try:
+            _SHARED_PA.terminate()
+        except Exception:
+            pass
+        _SHARED_PA = None
     if _SHARED_PA is None:
         _SHARED_PA = pyaudio.PyAudio()
+        _SHARED_PA_SIG = cur_sig
+    return _SHARED_PA
+
+
+def _acquire_shared_pa():
+    global _PA_ACTIVE_USERS
+    p = _get_shared_pa()
+    _PA_ACTIVE_USERS += 1
+    return p
+
+
+def _release_shared_pa() -> None:
+    global _PA_ACTIVE_USERS
+    _PA_ACTIVE_USERS = max(0, _PA_ACTIVE_USERS - 1)
+
+
+def _refresh_shared_pa_if_sole():
+    """Safely recycle PortAudio when THIS feeder is the sole active user (refreshes newly plugged Bluetooth/USB devices)."""
+    global _SHARED_PA, _SHARED_PA_SIG
+    import pyaudiowpatch as pyaudio
+
+    cur_sig = _get_win_audio_topology_sig()
+    if _PA_ACTIVE_USERS <= 1:
+        if _SHARED_PA is not None:
+            try:
+                _SHARED_PA.terminate()
+            except Exception:
+                pass
+            _SHARED_PA = None
+        _SHARED_PA = pyaudio.PyAudio()
+        _SHARED_PA_SIG = cur_sig
     return _SHARED_PA
 
 
@@ -158,13 +263,13 @@ def list_audio_devices() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     """Return (loopback_devices, mic_devices) as [(device_name_key, display_label), ...]."""
     if IS_MAC or not IS_WIN:
         return list_mac_audio_devices()
-    loopbacks: list[tuple[str, str]] = [("", "自动跟随系统默认扬声器")]
+    loopbacks: list[tuple[str, str]] = [("", "自动跟随系统默认扬声器（多通道全覆盖）")]
     mics: list[tuple[str, str]] = [("", "自动跟随系统默认麦克风")]
     try:
         import pyaudiowpatch as pyaudio
 
         with _PA_LOCK:
-            p = _get_shared_pa()
+            p = _get_shared_pa(force_refresh_if_idle=True)
             wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
             seen_lb: set[str] = set()
             for dev in p.get_loopback_device_info_generator():
@@ -651,8 +756,21 @@ class WasapiDualAudioFeeder:
         self.sample_rate = target_rate
         self.channels = 2
         self.mic_denoise = bool(mic_denoise)
+        self._mode_lock = threading.Lock()
+        self._mode_dirty = threading.Event()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    def set_mode(self, new_mode: str) -> None:
+        """Atomically switch primary audio mode ('both'|'loopback'|'mic'|'none') live without breaking the pipe."""
+        m = str(new_mode or "none").strip().lower()
+        if m not in ("both", "loopback", "mic", "none"):
+            m = "none"
+        with self._mode_lock:
+            if self.mode == m:
+                return
+            self.mode = m
+        self._mode_dirty.set()
 
     def start(self) -> bool:
         if IS_WIN:
@@ -681,15 +799,30 @@ class WasapiDualAudioFeeder:
                     pass
 
     @staticmethod
-    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int, prev_tail=None):
-        arr = np.frombuffer(raw, dtype=np.int16)
-        if in_ch <= 1:
-            stereo = np.repeat(arr[:, None], 2, axis=1)
+    def _to_stereo_48k(raw: bytes, in_ch: int, in_rate: int, target_rate: int, prev_tail=None, is_float32: bool = False):
+        if is_float32:
+            arr_f = np.frombuffer(raw, dtype=np.float32)
+            if in_ch <= 1:
+                if len(arr_f) <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo_f = np.repeat(arr_f[:, None], 2, axis=1)
+            else:
+                frames = len(arr_f) // in_ch
+                if frames <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo_f = arr_f[: frames * in_ch].reshape(frames, in_ch)[:, :2]
+            stereo = np.clip(stereo_f * 32767.0, -32768.0, 32767.0).astype(np.int16)
         else:
-            frames = len(arr) // in_ch
-            if frames <= 0:
-                return np.empty((0, 2), dtype=np.int16)
-            stereo = arr[: frames * in_ch].reshape(frames, in_ch)[:, :2]
+            arr = np.frombuffer(raw, dtype=np.int16)
+            if in_ch <= 1:
+                if len(arr) <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo = np.repeat(arr[:, None], 2, axis=1)
+            else:
+                frames = len(arr) // in_ch
+                if frames <= 0:
+                    return np.empty((0, 2), dtype=np.int16)
+                stereo = arr[: frames * in_ch].reshape(frames, in_ch)[:, :2]
         if in_rate != target_rate and len(stereo) > 0:
             n_in = len(stereo)
             n_out = max(1, int(round(n_in * target_rate / float(in_rate))))
@@ -712,22 +845,56 @@ class WasapiDualAudioFeeder:
             stereo = np.stack([left, right], axis=1).clip(-32768, 32767).astype(np.int16)
         return stereo
 
-    def _pick_loopback(self, p, wasapi):
+    def _pick_loopbacks(self, p, wasapi) -> list[dict]:
+        """Select loopback capture endpoint(s).
+        - If loopback_name is explicitly pinned in Settings, open that endpoint (with default fallback).
+        - If auto (''), open ALL active wideband (>=16kHz, non-Hands-Free) loopback endpoints simultaneously
+          with Windows' actual default playback endpoint FIRST! Idle WASAPI loopback endpoints fire 0 callbacks
+          (0% CPU), while audio playing on Bluetooth speaker, HDMI monitor, Realtek, or virtual audio is ALWAYS captured!
+        """
         all_lbs = list(p.get_loopback_device_info_generator())
         if not all_lbs:
-            return None
+            return []
         if self.loopback_name:
             for d in all_lbs:
                 if d["name"] == self.loopback_name or self.loopback_name in d["name"]:
-                    return d
+                    return [d]
+        def_lb = None
         try:
-            default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
-            for d in all_lbs:
-                if default_spk["name"] in d["name"]:
-                    return d
+            def_lb = p.get_default_wasapi_loopback()
         except Exception:
-            pass
-        return all_lbs[0]
+            try:
+                default_spk = p.get_device_info_by_index(wasapi["defaultOutputDevice"])
+                for d in all_lbs:
+                    if default_spk["name"] in d["name"]:
+                        def_lb = d
+                        break
+            except Exception:
+                def_lb = None
+
+        wideband = [
+            d for d in all_lbs
+            if int(d.get("defaultSampleRate", 0)) >= 16000
+            and "hands-free" not in str(d.get("name", "")).lower()
+        ]
+        pool = wideband if wideband else all_lbs
+        ordered: list[dict] = []
+        seen_idx: set[int] = set()
+        if def_lb is not None:
+            di = int(def_lb.get("index", -1))
+            if di >= 0:
+                ordered.append(def_lb)
+                seen_idx.add(di)
+        for d in pool:
+            di = int(d.get("index", -1))
+            if di >= 0 and di not in seen_idx:
+                ordered.append(d)
+                seen_idx.add(di)
+        return ordered[:6]
+
+    def _pick_loopback(self, p, wasapi):
+        lbs = self._pick_loopbacks(p, wasapi)
+        return lbs[0] if lbs else None
 
     def _pick_mic(self, p, wasapi):
         all_mics = []
@@ -764,40 +931,50 @@ class WasapiDualAudioFeeder:
             import sounddevice as sd
 
         p = None
+        pa_acquired = False
+        lb_slots: list[dict] = []  # [{"buf": deque, "len": [0], "primed": [False], "tail": [None], "stream": obj, "idx": int}]
+        mic_stream_ref = [None]
         streams = []
         try:
-            active_modes = {self.mode}
-            if self.secondary_pipe is not None and self.secondary_mode != "none":
-                active_modes.add(self.secondary_mode)
-            want_lb = ("loopback" in active_modes) or ("both" in active_modes)
-            want_mic = ("mic" in active_modes) or ("both" in active_modes)
+            def _active_wants() -> tuple[str, bool, bool]:
+                with self._mode_lock:
+                    cur_m = self.mode
+                modes_now = {cur_m}
+                if self.secondary_pipe is not None and self.secondary_mode != "none":
+                    modes_now.add(self.secondary_mode)
+                return cur_m, (("loopback" in modes_now) or ("both" in modes_now)), (("mic" in modes_now) or ("both" in modes_now))
+
+            cur_mode, want_lb, want_mic = _active_wants()
             target_rate = self.sample_rate
             tick_frames = 480  # 10ms @ 48kHz for minimal muxer audio/video interleave latency
             prime_frames = tick_frames * 2  # 20ms jitter cushion absorbs 13ms WASAPI callback jitter with ZERO underrun zeros!
             max_buf_frames = target_rate // 10  # cap drift at 100ms
 
-            lb_buf: collections.deque = collections.deque()
             lb_lock = threading.Lock()
-            lb_len = [0]
-            lb_primed = [False]
-            lb_prev_tail = [None]
-
             mic_buf: collections.deque = collections.deque()
             mic_lock = threading.Lock()
             mic_len = [0]
             mic_primed = [False]
             mic_prev_tail = [None]
 
-            def _push_pcm(buf, lock, cur_len, prev_tail_ref, raw: bytes, in_ch: int, in_rate: int):
+            def _push_pcm(buf, lock, cur_len, prev_tail_ref, raw: bytes, in_ch: int, in_rate: int, is_float32: bool = False):
                 try:
                     # Capture exact pre-resampling raw tail sample for boundary-free 44.1k->48k interpolation
-                    arr_raw = np.frombuffer(raw, dtype=np.int16)
-                    if in_ch <= 1:
-                        next_tail = np.repeat(arr_raw[-1:, None], 2, axis=1).copy() if len(arr_raw) > 0 else None
+                    if is_float32:
+                        arr_f = np.frombuffer(raw, dtype=np.float32)
+                        if in_ch <= 1:
+                            next_tail = np.clip(np.repeat(arr_f[-1:, None], 2, axis=1) * 32767.0, -32768.0, 32767.0).astype(np.int16).copy() if len(arr_f) > 0 else None
+                        else:
+                            fr = len(arr_f) // in_ch
+                            next_tail = np.clip(arr_f[(fr - 1) * in_ch : fr * in_ch][:2].reshape(1, 2) * 32767.0, -32768.0, 32767.0).astype(np.int16).copy() if fr > 0 else None
                     else:
-                        fr = len(arr_raw) // in_ch
-                        next_tail = arr_raw[(fr - 1) * in_ch : fr * in_ch][:2].reshape(1, 2).copy() if fr > 0 else None
-                    st = self._to_stereo_48k(raw, in_ch, in_rate, target_rate, prev_tail=prev_tail_ref[0])
+                        arr_raw = np.frombuffer(raw, dtype=np.int16)
+                        if in_ch <= 1:
+                            next_tail = np.repeat(arr_raw[-1:, None], 2, axis=1).copy() if len(arr_raw) > 0 else None
+                        else:
+                            fr = len(arr_raw) // in_ch
+                            next_tail = arr_raw[(fr - 1) * in_ch : fr * in_ch][:2].reshape(1, 2).copy() if fr > 0 else None
+                    st = self._to_stereo_48k(raw, in_ch, in_rate, target_rate, prev_tail=prev_tail_ref[0], is_float32=is_float32)
                     if next_tail is not None:
                         prev_tail_ref[0] = next_tail
                     if len(st) > 0:
@@ -810,15 +987,15 @@ class WasapiDualAudioFeeder:
                 except Exception:
                     pass
 
-            def _make_cb(buf, lock, cur_len, prev_tail_ref, in_ch, in_rate):
+            def _make_cb(buf, lock, cur_len, prev_tail_ref, in_ch, in_rate, is_float32: bool = False):
                 def _cb(in_data, frame_count, time_info, status):
-                    _push_pcm(buf, lock, cur_len, prev_tail_ref, in_data, in_ch, in_rate)
+                    _push_pcm(buf, lock, cur_len, prev_tail_ref, in_data, in_ch, in_rate, is_float32=is_float32)
                     return (None, pyaudio.paContinue)
                 return _cb
 
             def _make_sd_cb(buf, lock, cur_len, prev_tail_ref, in_ch, in_rate):
                 def _cb(indata, frames, time_info, status):
-                    _push_pcm(buf, lock, cur_len, prev_tail_ref, bytes(indata), in_ch, in_rate)
+                    _push_pcm(buf, lock, cur_len, prev_tail_ref, bytes(indata), in_ch, in_rate, is_float32=False)
                 return _cb
 
             def _pull(buf, lock, cur_len, primed_ref, n: int):
@@ -855,9 +1032,23 @@ class WasapiDualAudioFeeder:
                     out = np.concatenate([out, pad], axis=0)
                 return out
 
-            # Helper to (re-)open audio input devices safely; NEVER aborts feeder if a device briefly hiccups!
-            lb_stream_ref = [None]
-            mic_stream_ref = [None]
+            def _pull_all_loopbacks(n: int):
+                with lb_lock:
+                    slots_snap = list(lb_slots)
+                active_arrays = []
+                for sl in slots_snap:
+                    arr = _pull(sl["buf"], lb_lock, sl["len"], sl["primed"], n)
+                    if arr is not None:
+                        active_arrays.append(arr)
+                if not active_arrays:
+                    return None
+                if len(active_arrays) == 1:
+                    return active_arrays[0]
+                acc = np.zeros((n, 2), dtype=np.float32)
+                for arr in active_arrays:
+                    acc += arr.astype(np.float32)
+                acc = 31000.0 * np.tanh(acc / 31000.0)
+                return np.clip(acc, -32768.0, 32767.0).astype(np.int16)
 
             def _close_stream_safe(st_obj):
                 if st_obj is None:
@@ -884,62 +1075,109 @@ class WasapiDualAudioFeeder:
                 except Exception:
                     return False
 
-            def _open_audio_streams() -> None:
-                nonlocal p
+            def _close_all_lb_slots() -> None:
+                with lb_lock:
+                    old = list(lb_slots)
+                    lb_slots.clear()
+                for sl in old:
+                    _close_stream_safe(sl.get("stream"))
+
+            def _has_alive_lb() -> bool:
+                with lb_lock:
+                    return any(_is_stream_alive(sl.get("stream")) for sl in lb_slots)
+
+            opened_topo_sig = [None]
+
+            def _open_audio_streams(reinit_pa: bool = False) -> None:
+                nonlocal p, pa_acquired, cur_mode, want_lb, want_mic
+                cur_mode, want_lb, want_mic = _active_wants()
+                if not want_lb:
+                    _close_all_lb_slots()
+                if not want_mic and mic_stream_ref[0] is not None:
+                    _close_stream_safe(mic_stream_ref[0])
+                    mic_stream_ref[0] = None
+                    with mic_lock:
+                        mic_buf.clear()
+                        mic_len[0] = 0
+                        mic_primed[0] = False
+                        mic_prev_tail[0] = None
+                if not want_lb and not want_mic:
+                    return
                 if use_pa and pyaudio is not None:
                     try:
                         with _PA_LOCK:
-                            p = _get_shared_pa()
+                            if not pa_acquired:
+                                p = _acquire_shared_pa()
+                                pa_acquired = True
+                            elif reinit_pa:
+                                _close_all_lb_slots()
+                                _close_stream_safe(mic_stream_ref[0])
+                                mic_stream_ref[0] = None
+                                p = _refresh_shared_pa_if_sole()
+                            opened_topo_sig[0] = _get_win_audio_topology_sig()
                             wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-                            if want_lb and not _is_stream_alive(lb_stream_ref[0]):
-                                _close_stream_safe(lb_stream_ref[0])
-                                lb_stream_ref[0] = None
-                                lb = self._pick_loopback(p, wasapi)
-                                lb_cands = [lb] if lb is not None else []
-                                if not self.loopback_name:
-                                    for d in p.get_loopback_device_info_generator():
-                                        if all(int(d["index"]) != int(x["index"]) for x in lb_cands):
-                                            lb_cands.append(d)
+                            if want_lb and (reinit_pa or not _has_alive_lb()):
+                                _close_all_lb_slots()
+                                lb_cands = self._pick_loopbacks(p, wasapi)
+                                new_slots = []
                                 for cand in lb_cands:
-                                    try:
-                                        lb_ch = int(cand["maxInputChannels"])
-                                        lb_rate = int(cand["defaultSampleRate"])
-                                        s_lb = p.open(
-                                            format=pyaudio.paInt16,
-                                            channels=lb_ch,
-                                            rate=lb_rate,
-                                            input=True,
-                                            input_device_index=int(cand["index"]),
-                                            frames_per_buffer=max(128, int(lb_rate * 0.01)),
-                                            stream_callback=_make_cb(lb_buf, lb_lock, lb_len, lb_prev_tail, lb_ch, lb_rate),
-                                        )
-                                        s_lb.start_stream()
-                                        lb_stream_ref[0] = s_lb
-                                        break
-                                    except Exception:
-                                        continue
+                                    lb_ch = max(1, int(cand.get("maxInputChannels") or 2))
+                                    lb_rate = int(cand.get("defaultSampleRate") or 48000)
+                                    slot = {
+                                        "buf": collections.deque(),
+                                        "len": [0],
+                                        "primed": [False],
+                                        "tail": [None],
+                                        "stream": None,
+                                        "idx": int(cand["index"]),
+                                    }
+                                    for fmt, is_f32 in ((pyaudio.paInt16, False), (pyaudio.paFloat32, True)):
+                                        try:
+                                            s_lb = p.open(
+                                                format=fmt,
+                                                channels=lb_ch,
+                                                rate=lb_rate,
+                                                input=True,
+                                                input_device_index=int(cand["index"]),
+                                                frames_per_buffer=max(128, int(lb_rate * 0.01)),
+                                                stream_callback=_make_cb(
+                                                    slot["buf"], lb_lock, slot["len"], slot["tail"], lb_ch, lb_rate, is_float32=is_f32
+                                                ),
+                                            )
+                                            s_lb.start_stream()
+                                            slot["stream"] = s_lb
+                                            new_slots.append(slot)
+                                            break
+                                        except Exception:
+                                            continue
+                                with lb_lock:
+                                    lb_slots.extend(new_slots)
 
                             if want_mic and not _is_stream_alive(mic_stream_ref[0]):
                                 _close_stream_safe(mic_stream_ref[0])
                                 mic_stream_ref[0] = None
                                 mic = self._pick_mic(p, wasapi)
                                 if mic is not None:
-                                    try:
-                                        mic_ch = int(mic["maxInputChannels"])
-                                        mic_rate = int(mic["defaultSampleRate"])
-                                        s_mic = p.open(
-                                            format=pyaudio.paInt16,
-                                            channels=mic_ch,
-                                            rate=mic_rate,
-                                            input=True,
-                                            input_device_index=int(mic["index"]),
-                                            frames_per_buffer=max(128, int(mic_rate * 0.01)),
-                                            stream_callback=_make_cb(mic_buf, mic_lock, mic_len, mic_prev_tail, mic_ch, mic_rate),
-                                        )
-                                        s_mic.start_stream()
-                                        mic_stream_ref[0] = s_mic
-                                    except Exception:
-                                        pass
+                                    mic_ch = max(1, int(mic.get("maxInputChannels") or 1))
+                                    mic_rate = int(mic.get("defaultSampleRate") or 48000)
+                                    for fmt, is_f32 in ((pyaudio.paInt16, False), (pyaudio.paFloat32, True)):
+                                        try:
+                                            s_mic = p.open(
+                                                format=fmt,
+                                                channels=mic_ch,
+                                                rate=mic_rate,
+                                                input=True,
+                                                input_device_index=int(mic["index"]),
+                                                frames_per_buffer=max(128, int(mic_rate * 0.01)),
+                                                stream_callback=_make_cb(
+                                                    mic_buf, mic_lock, mic_len, mic_prev_tail, mic_ch, mic_rate, is_float32=is_f32
+                                                ),
+                                            )
+                                            s_mic.start_stream()
+                                            mic_stream_ref[0] = s_mic
+                                            break
+                                        except Exception:
+                                            continue
                     except Exception:
                         pass
                 elif sd is not None:
@@ -965,22 +1203,31 @@ class WasapiDualAudioFeeder:
                                 pass
                             return cands[0] if cands else None
 
-                        if want_lb and not _is_stream_alive(lb_stream_ref[0]):
-                            _close_stream_safe(lb_stream_ref[0])
-                            lb_stream_ref[0] = None
+                        if want_lb and not _has_alive_lb():
+                            _close_all_lb_slots()
                             picked = _pick_sd_dev(self.loopback_name, True)
                             if picked is not None:
                                 idx, d = picked
                                 try:
                                     in_ch = min(2, max(1, int(d.get("max_input_channels", 2))))
                                     in_rate = int(d.get("default_samplerate", 48000))
+                                    slot = {
+                                        "buf": collections.deque(),
+                                        "len": [0],
+                                        "primed": [False],
+                                        "tail": [None],
+                                        "stream": None,
+                                        "idx": int(idx),
+                                    }
                                     s_lb = sd.RawInputStream(
                                         samplerate=in_rate, channels=in_ch, dtype="int16",
                                         device=idx, blocksize=max(128, int(in_rate * 0.01)),
-                                        callback=_make_sd_cb(lb_buf, lb_lock, lb_len, lb_prev_tail, in_ch, in_rate),
+                                        callback=_make_sd_cb(slot["buf"], lb_lock, slot["len"], slot["tail"], in_ch, in_rate),
                                     )
                                     s_lb.start()
-                                    lb_stream_ref[0] = s_lb
+                                    slot["stream"] = s_lb
+                                    with lb_lock:
+                                        lb_slots.append(slot)
                                 except Exception:
                                     pass
                         if want_mic and not _is_stream_alive(mic_stream_ref[0]):
@@ -1038,7 +1285,8 @@ class WasapiDualAudioFeeder:
                         self.secondary_pipe = None
 
             silence = b"\x00" * (tick_frames * 2 * 2)
-            mic_proc = MicVoiceProcessor(sample_rate=target_rate, hop=tick_frames) if (want_mic and self.mic_denoise) else None
+            keepalive_silence = b"\x00" * (tick_frames * 2 * 2 * 2)  # 20ms silent keepalive (3840B) for muted cast
+            mic_proc = MicVoiceProcessor(sample_rate=target_rate, hop=tick_frames) if self.mic_denoise else None
 
             def _mix_for(mode_key: str, lb_pcm, mic_pcm) -> bytes:
                 if mode_key == "both":
@@ -1070,9 +1318,28 @@ class WasapiDualAudioFeeder:
             tick_sec = tick_frames / float(target_rate)
             next_t = time.perf_counter()
             last_health_chk = next_t
+            last_mute_ka = next_t
+            is_cb_pipe = isinstance(self.target_pipe, _CallbackPipe) and self.secondary_pipe is None
             try:
                 while not self._stop.is_set():
+                    if self._mode_dirty.is_set():
+                        self._mode_dirty.clear()
+                        _open_audio_streams(reinit_pa=False)
+                        next_t = time.perf_counter()
+
                     now = time.perf_counter()
+                    # When live-casting in muted ('none') mode over _CallbackPipe, stay completely idle
+                    # (0% audio CPU, ~2.5 KB/s silent keepalive every 1.5s) until Teacher clicks Unmute!
+                    if is_cb_pipe and cur_mode == "none":
+                        if (now - last_mute_ka) >= 1.5:
+                            last_mute_ka = now
+                            try:
+                                self.target_pipe.write(keepalive_silence)
+                            except (BrokenPipeError, OSError, ValueError):
+                                break
+                        self._mode_dirty.wait(timeout=0.05)
+                        continue
+
                     if now < next_t:
                         rem = next_t - now
                         if rem > 0.002:
@@ -1084,18 +1351,21 @@ class WasapiDualAudioFeeder:
                     if now - next_t > 0.2:
                         next_t = now
 
-                    # Periodically heal disconnected/sleep-reset WASAPI loopback/mic devices without breaking FFmpeg pipe!
+                    # Periodically heal disconnected/hot-plugged WASAPI loopback/mic devices (incl. Bluetooth speaker!)
                     if (now - last_health_chk) >= 2.5:
                         last_health_chk = now
-                        if (want_lb and not _is_stream_alive(lb_stream_ref[0])) or (want_mic and not _is_stream_alive(mic_stream_ref[0])):
-                            _open_audio_streams()
+                        topo_changed = bool(use_pa and opened_topo_sig[0] is not None and _get_win_audio_topology_sig() != opened_topo_sig[0])
+                        if topo_changed:
+                            _open_audio_streams(reinit_pa=True)
+                        elif (want_lb and not _has_alive_lb()) or (want_mic and not _is_stream_alive(mic_stream_ref[0])):
+                            _open_audio_streams(reinit_pa=False)
 
                     try:
-                        lb_pcm = _pull(lb_buf, lb_lock, lb_len, lb_primed, tick_frames) if want_lb else None
+                        lb_pcm = _pull_all_loopbacks(tick_frames) if want_lb else None
                         mic_pcm = _pull(mic_buf, mic_lock, mic_len, mic_primed, tick_frames) if want_mic else None
                         if mic_pcm is not None and mic_proc is not None:
                             mic_pcm = mic_proc.process_stereo_i16(mic_pcm)
-                        out_primary = _mix_for(self.mode, lb_pcm, mic_pcm)
+                        out_primary = _mix_for(cur_mode, lb_pcm, mic_pcm)
                         out_secondary = _mix_for(self.secondary_mode, lb_pcm, mic_pcm) if self.secondary_pipe is not None else None
                     except Exception:
                         out_primary = silence
@@ -1124,8 +1394,12 @@ class WasapiDualAudioFeeder:
                         pipe.close()
                     except Exception:
                         pass
-            for st in (lb_stream_ref[0], mic_stream_ref[0], *streams):
+            _close_all_lb_slots()
+            for st in (mic_stream_ref[0], *streams):
                 _close_stream_safe(st)
+            if pa_acquired:
+                with _PA_LOCK:
+                    _release_shared_pa()
 
 
 # Backwards compatibility alias
@@ -2051,6 +2325,77 @@ class MediaEngine:
     def is_running(self) -> bool:
         return (self._proc is not None and self._proc.poll() is None) or self._recovering
 
+    def set_live_cast_audio_mode(
+        self,
+        audio_mode: str,
+        loopback_device: str = "",
+        mic_device: str = "",
+        mic_denoise: bool = True,
+    ) -> bool:
+        """Zero-flicker live hot-switch of decoupled cast audio source (loopback / both / mic / none).
+
+        Swaps ONLY the WasapiDualAudioFeeder feeding /live_audio.pcm without touching the running
+        60FPS video FFmpeg process!
+        """
+        mode = str(audio_mode or "none").strip().lower()
+        if mode not in ("loopback", "both", "mic", "none"):
+            mode = "loopback"
+        lb_clean = (loopback_device or "").strip()
+        mic_clean = (mic_device or "").strip()
+        denoise_b = bool(mic_denoise)
+        with self._lock:
+            if not (self.is_casting and not self.is_recording and self.on_pcm_chunk is not None):
+                return False
+            if self._last_start_spec is not None and self._last_start_spec[0] == "local":
+                kind, s_cfg, s_cast, s_rec, s_rdir = self._last_start_spec
+                upd_cfg = dict(s_cfg)
+                upd_cfg["audio_mode"] = mode
+                upd_cfg["loopback_device"] = lb_clean
+                upd_cfg["mic_device"] = mic_clean
+                upd_cfg["mic_denoise_boost"] = denoise_b
+                self._last_start_spec = (kind, upd_cfg, s_cast, s_rec, s_rdir)
+            # Fast-path in-place switch (<1ms, zero socket break, zero click!) when feeder is alive & devices unchanged
+            if (
+                len(self._audio_feeders) == 1
+                and self._audio_feeders[0]._thread is not None
+                and self._audio_feeders[0]._thread.is_alive()
+                and self._audio_feeders[0].loopback_name == lb_clean
+                and self._audio_feeders[0].mic_name == mic_clean
+                and self._audio_feeders[0].mic_denoise == denoise_b
+            ):
+                self._audio_feeders[0].set_mode(mode)
+                return True
+            old_feeders = list(self._audio_feeders)
+            self._audio_feeders = []
+
+        for f in old_feeders:
+            try:
+                f.stop()
+            except Exception:
+                pass
+            t = getattr(f, "_thread", None)
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                try:
+                    t.join(timeout=0.35)
+                except Exception:
+                    pass
+
+        f_pcm = WasapiDualAudioFeeder(
+            _CallbackPipe(self.on_pcm_chunk),
+            mode=mode,
+            loopback_name=lb_clean,
+            mic_name=mic_clean,
+            mic_denoise=denoise_b,
+        )
+        f_pcm.start()
+        with self._lock:
+            if self.is_casting and not self.is_recording:
+                self._audio_feeders = [f_pcm]
+            else:
+                f_pcm.stop()
+                return False
+        return True
+
     def start(self, cfg: dict, cast: bool = True, record: bool = False, record_dir: Optional[Path] = None) -> Optional[Path]:
         self._force_gdigrab = False
         self._recover_times.clear()
@@ -2113,10 +2458,10 @@ class MediaEngine:
         lb_dev = cfg.get("loopback_device", "")
         mic_dev = cfg.get("mic_device", "")
 
-        # True zero-latency mode: when casting with on_pcm_chunk available, decouple audio completely
-        # from video FFmpeg! Video /live.ts runs 100% video-only (zero AAC delay, zero A/V sync hold),
-        # while 10ms raw 48kHz stereo PCM streams in parallel over /live_audio.pcm (~25ms latency)!
-        decoupled_cast_audio = bool(cast and not record and cast_audio_mode != "none" and self.on_pcm_chunk is not None)
+        # True zero-latency mode: when casting with on_pcm_chunk available, ALWAYS decouple audio
+        # into a live-switchable WasapiDualAudioFeeder (even in 'none' muted mode, where it idles at
+        # 0% CPU + ~2.5KB/s keepalive so Teacher can unmute computer audio or mic mid-cast in <30ms!).
+        decoupled_cast_audio = bool(cast and not record and self.on_pcm_chunk is not None)
         ff_cast_audio_mode = "none" if decoupled_cast_audio else cast_audio_mode
 
         rec_path: Optional[Path] = None
@@ -2767,14 +3112,6 @@ class MediaEngine:
             threading.Thread(target=self._pump_stdout_ts, args=(proc,), daemon=True).start()
         if src_audio and self.on_pcm_chunk is not None:
             threading.Thread(target=self._relay_student_pcm, args=(src_audio, demo_aud_ev), daemon=True).start()
-        if rec_stage_path is not None and IS_WIN:
-            def _hide_staging_soon(sp: Path):
-                for _ in range(15):
-                    if sp.exists():
-                        _set_win_hidden_attr(sp, True)
-                        return
-                    time.sleep(0.1)
-            threading.Thread(target=_hide_staging_soon, args=(rec_stage_path,), daemon=True).start()
 
         threading.Thread(target=self._watch_stderr, args=(proc,), daemon=True).start()
 

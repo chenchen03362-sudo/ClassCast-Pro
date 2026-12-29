@@ -5120,6 +5120,141 @@ def test_51_classroom_checkin_and_zhima_extension_bridge():
     print("[PASS 51] Timed classroom check-in (60s, unsigned->迟到), Zhima extension v2.0 HTTP bridge, leave preservation & auto-submit verified")
 
 
+def test_52_multi_loopback_audio_and_live_cast_toggles():
+    """Verify v7.44 multi-endpoint WASAPI loopback selection, paFloat32 resampling, live audio topology query,
+    in-place WasapiDualAudioFeeder.set_mode() / MediaEngine.set_live_cast_audio_mode() zero-flicker hot-switch,
+    and TeacherWindow independent 电脑声音 / 麦克风 live toggle buttons."""
+    from unittest.mock import MagicMock, patch
+    import numpy as np
+    import teacher.media_engine as me
+    import teacher.teacher_app as ta
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1) Multi-endpoint loopback selection: default first, skips 8kHz Bluetooth Hands-Free AG, keeps all wideband endpoints
+    fake_lbs = [
+        {"index": 28, "name": "扬声器 (UU远程虚拟音频设备) [Loopback]", "defaultSampleRate": 48000.0, "maxInputChannels": 2},
+        {"index": 29, "name": "ASUS VA229 (NVIDIA High Definition Audio) [Loopback]", "defaultSampleRate": 48000.0, "maxInputChannels": 2},
+        {"index": 30, "name": "头戴式耳机 (SRS-XB22 Hands-Free AG Audio) [Loopback]", "defaultSampleRate": 8000.0, "maxInputChannels": 1},
+        {"index": 31, "name": "扬声器 (SRS-XB22 Stereo) [Loopback]", "defaultSampleRate": 44100.0, "maxInputChannels": 2},
+        {"index": 32, "name": "Realtek Digital Output [Loopback]", "defaultSampleRate": 48000.0, "maxInputChannels": 2},
+    ]
+
+    class _FakePa:
+        def get_loopback_device_info_generator(self):
+            return iter(fake_lbs)
+
+        def get_default_wasapi_loopback(self):
+            return fake_lbs[3]  # SRS-XB22 Stereo (44.1kHz)
+
+    f_auto = me.WasapiDualAudioFeeder(None, mode="loopback", loopback_name="")
+    picked = f_auto._pick_loopbacks(_FakePa(), {"defaultOutputDevice": 23})
+    picked_idxs = [d["index"] for d in picked]
+    assert picked_idxs == [31, 28, 29, 32], f"Expected default first + all wideband endpoints, got {picked_idxs}"
+    assert 30 not in picked_idxs, "8kHz Hands-Free AG must be skipped when wideband speakers exist!"
+
+    f_pin = me.WasapiDualAudioFeeder(None, mode="loopback", loopback_name="ASUS VA229")
+    picked_pin = f_pin._pick_loopbacks(_FakePa(), {"defaultOutputDevice": 23})
+    assert [d["index"] for d in picked_pin] == [29]
+
+    # 2) paFloat32 -> 48kHz stereo int16 boundary-continuous conversion
+    t = np.arange(441, dtype=np.float32) / 44100.0
+    sig = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    f32_stereo = np.stack([sig, -sig], axis=1).tobytes()
+    out_i16 = me.WasapiDualAudioFeeder._to_stereo_48k(f32_stereo, in_ch=2, in_rate=44100, target_rate=48000, is_float32=True)
+    assert out_i16.shape == (480, 2) and out_i16.dtype == np.int16
+    assert int(np.max(np.abs(out_i16))) > 12000
+
+    # 3) Live Windows audio topology fingerprint returns valid tuple
+    sig_now = me._get_win_audio_topology_sig()
+    assert isinstance(sig_now, tuple) and len(sig_now) == 2
+
+    # 4) In-place WasapiDualAudioFeeder.set_mode() & MediaEngine.set_live_cast_audio_mode() hot-switch without restarting FFmpeg!
+    pcm_out = []
+    eng = me.MediaEngine(on_pcm_chunk=lambda b: pcm_out.append(b))
+    eng.is_casting = True
+    eng.is_recording = False
+    eng._last_start_spec = ("local", {"audio_mode": "none"}, True, False, None)
+    assert eng.set_live_cast_audio_mode("none") is True
+    assert len(eng._audio_feeders) == 1
+    feeder0 = eng._audio_feeders[0]
+    time.sleep(0.08)
+    # Switching none -> loopback -> both -> mic -> none reuses the EXACT same feeder in-place (zero video/socket disruption!)
+    for m in ("loopback", "both", "mic", "none"):
+        assert eng.set_live_cast_audio_mode(m) is True
+        assert eng._audio_feeders[0] is feeder0, f"In-place mode switch to {m} must reuse running feeder!"
+        assert feeder0.mode == m
+        assert eng._last_start_spec[1]["audio_mode"] == m
+    feeder0.stop()
+    if feeder0._thread:
+        feeder0._thread.join(timeout=1.5)
+
+    # 5) TeacherMainWindow independent 电脑声音 / 麦克风 toggle buttons live-switch without interrupting cast
+    from PySide6.QtWidgets import QMainWindow
+    import common.protocol as proto
+
+    win = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    QMainWindow.__init__(win)
+    win.cfg = dict(proto.DEFAULT_CONFIG)
+    win.cfg["teacher_ip"] = "192.168.1.0"
+    win.cfg["audio_mode"] = "loopback"
+    win.channel = 2
+    win._canvas_zoom = 1.0
+    win._sidebar_visible = True
+    win._subbar_visible = True
+    win._sidebar_mode = "activity"
+    win._cc_unread_count = 0
+    win._class_chat_requests = {}
+    win._class_chat_seen_ids = set()
+    win.class_chat_store = MagicMock(get_messages=lambda *_a, **_kw: [])
+    win.cards = {}
+    win.selected_ips = set()
+    win._raised_hands = set()
+    win._last_cast_stat = {}
+    win._last_rec_stat = {}
+    win._rec_paused = False
+    win._rec_paused_bytes = 0
+    win._rec_seg_index = 1
+    win._active_rec_mon_idx = 0
+    win._demo_student_ip = None
+    sw_calls = []
+    win.media = MagicMock(
+        is_casting=True,
+        set_live_cast_audio_mode=lambda m, **kw: (sw_calls.append(m), True)[1],
+    )
+    win.recorder = MagicMock(is_recording=False, current_record_bytes=0)
+    win.http_srv = MagicMock(get_cast_net_stats=lambda: {"wired": 0, "wifi": 0, "mbps": 0.0})
+    win._quitting = True
+
+    with patch.object(ta, "save_config", lambda _c: None):
+        ta.TeacherMainWindow._build_ui(win)
+        try:
+            assert win.cfg["audio_mode"] == "loopback"
+            assert win.btn_cast_sys_audio.isChecked() is True
+            assert win.btn_cast_mic_audio.isChecked() is False
+            assert win.btn_cast_sys_audio.text() == "电脑声音：开"
+            assert win.btn_cast_mic_audio.text() == "麦克风：关"
+
+            win.btn_cast_mic_audio.setChecked(True)
+            assert win.cfg["audio_mode"] == "both"
+            assert win.btn_cast_mic_audio.text() == "麦克风：开"
+            assert sw_calls[-1] == "both"
+
+            win.btn_cast_sys_audio.setChecked(False)
+            assert win.cfg["audio_mode"] == "mic"
+            assert win.btn_cast_sys_audio.text() == "电脑声音：关"
+            assert sw_calls[-1] == "mic"
+
+            win.btn_cast_mic_audio.setChecked(False)
+            assert win.cfg["audio_mode"] == "none"
+            assert sw_calls[-1] == "none"
+        finally:
+            win.hide()
+            win.deleteLater()
+
+    print("[PASS 52] Multi-endpoint WASAPI loopback, paFloat32 resampler, hot-plug topology sig & zero-interrupt live audio toggles verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -5173,7 +5308,8 @@ def main():
     test_49_compact_window_min_size_and_collapsible_sidebar()
     test_50_controlled_bidirectional_clipboard_sync_and_view_block()
     test_51_classroom_checkin_and_zhima_extension_bridge()
-    print("\n=== ALL 51 REGRESSION TESTS PASSED (v7.43 FULLY VERIFIED) ===")
+    test_52_multi_loopback_audio_and_live_cast_toggles()
+    print("\n=== ALL 52 REGRESSION TESTS PASSED (v7.44 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

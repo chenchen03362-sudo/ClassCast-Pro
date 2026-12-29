@@ -9977,6 +9977,8 @@ class StudentAgent:
             self.overlay.hide()
             self._mpv_fail_times.clear()
             was_teacher_casting = self.teacher_casting
+            old_locked = self.cast_locked
+            old_params = dict(self.cast_params) if isinstance(self.cast_params, dict) else {}
             new_locked = bool(msg.get("force_fullscreen", True))
             self.teacher_casting = True
             self.cast_locked = new_locked
@@ -9987,7 +9989,43 @@ class StudentAgent:
                 self.state_text = "收看投屏(锁屏)" if self.cast_locked else "收看投屏(小窗)"
                 if getattr(self, "dock_bar", None) is not None:
                     self.dock_bar.set_suppressed(self.cast_locked)
-                self._launch_mpv()
+                # Glitch-free audio-only hot toggle: if mpv is already playing the exact same video stream
+                # and lock mode didn't change, only start/stop PcmAudioPlayer without blinking video!
+                same_video = (
+                    was_teacher_casting
+                    and self.mpv_proc is not None
+                    and self.mpv_proc.poll() is None
+                    and old_locked == new_locked
+                    and str(old_params.get("stream_url") or "") == str(msg.get("stream_url") or "")
+                    and str(old_params.get("wifi_stream_url") or "") == str(msg.get("wifi_stream_url") or "")
+                )
+                if same_video:
+                    want_aud = bool(msg.get("with_audio", True))
+                    use_wifi_m = bool(self.is_wifi or self._force_wifi_stream)
+                    w_aud = str(msg.get("wifi_audio_url") or "").strip()
+                    l_aud = str(msg.get("audio_url") or "").strip()
+                    aud_url = w_aud if (use_wifi_m and w_aud) else l_aud
+                    if not want_aud:
+                        if self.pcm_player is not None:
+                            try:
+                                self.pcm_player.stop()
+                            except Exception:
+                                pass
+                            self.pcm_player = None
+                    elif aud_url:
+                        if self.pcm_player is None or getattr(self.pcm_player, "url", "") != aud_url:
+                            if self.pcm_player is not None:
+                                try:
+                                    self.pcm_player.stop()
+                                except Exception:
+                                    pass
+                            if use_wifi_m and w_aud:
+                                self.pcm_player = PcmAudioPlayer(aud_url, sample_rate=24000, channels=1, max_ms=140, trim_ms=40)
+                            else:
+                                self.pcm_player = PcmAudioPlayer(aud_url, sample_rate=48000, channels=2, max_ms=60, trim_ms=20)
+                            self.pcm_player.start()
+                else:
+                    self._launch_mpv()
             else:
                 self.casting = False
                 self.state_text = "在线(已关投屏)"
