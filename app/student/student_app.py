@@ -31,7 +31,7 @@ if str(APP_DIR) not in sys.path:
 import mss
 import numpy as np
 from PIL import Image, ImageDraw, ImageGrab
-from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import QAbstractNativeEventFilter, QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal, QObject
 
 # Bypass Windows system proxy (e.g. Clash Verge) for all LAN HTTP traffic!
 urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
@@ -67,6 +67,13 @@ from PySide6.QtWidgets import (
 )
 
 from common.chat_store import ChatHistoryStore
+from common.clipboard_sync import (
+    CLIP_LEASE_TTL_SEC,
+    MAX_CLIP_IMAGE_B64_LEN,
+    normalize_clip_payload,
+    read_qt_clipboard_payload,
+    write_qt_clipboard_payload,
+)
 from common.flip_card import FlipCardWidget
 from common.platform_utils import (
     IS_MAC,
@@ -1076,6 +1083,7 @@ def capture_jpeg(max_width: int = 0, quality: int = 60, sct=None) -> bytes:
 
 
 _REMOTE_CTRL_MODE_CB = None
+_CLIP_SYNC_CB = None
 _INPUT_LOCK = threading.Lock()
 _INPUT_MOUSE = 0
 _INPUT_KEYBOARD = 1
@@ -1096,6 +1104,11 @@ _FALLBACK_SCAN_CODES = {
 def set_remote_control_mode_callback(cb) -> None:
     global _REMOTE_CTRL_MODE_CB
     _REMOTE_CTRL_MODE_CB = cb
+
+
+def set_clipboard_sync_callback(cb) -> None:
+    global _CLIP_SYNC_CB
+    _CLIP_SYNC_CB = cb
 
 
 def _normalize_win_vk(vk: int) -> int:
@@ -1846,12 +1859,50 @@ def exec_input_event(evt: dict) -> int:
     Returns number of injected Win32 input events (0 indicates UIPI/OS rejection; -1 for non-input/control events).
     """
     t = evt.get("type")
+    if t == "clipboard_lease":
+        cb_clip = _CLIP_SYNC_CB
+        if cb_clip is not None:
+            try:
+                cb_clip(
+                    "lease",
+                    {
+                        "enabled": bool(evt.get("enabled")),
+                        "mode": str(evt.get("mode") or "").strip().lower(),
+                        "ttl": float(evt.get("ttl") or CLIP_LEASE_TTL_SEC),
+                    },
+                )
+            except Exception:
+                pass
+        return -1
+    if t == "clipboard_set":
+        cb_clip = _CLIP_SYNC_CB
+        if cb_clip is not None:
+            try:
+                cb_clip("write", evt)
+            except Exception:
+                pass
+        return -1
     if t in ("control_mode", "control_keepalive"):
         mode = str(evt.get("mode") or "shared").strip().lower()
         cb = _REMOTE_CTRL_MODE_CB
         if cb is not None:
             try:
                 cb(mode)
+            except Exception:
+                pass
+        cb_clip = _CLIP_SYNC_CB
+        if cb_clip is not None:
+            try:
+                if mode in ("view", "none"):
+                    cb_clip("lease", {"enabled": False, "mode": mode})
+                elif "clip_sync" in evt:
+                    cb_clip(
+                        "lease",
+                        {
+                            "enabled": bool(evt.get("clip_sync")) and mode in ("shared", "exclusive"),
+                            "mode": mode,
+                        },
+                    )
             except Exception:
                 pass
         return -1
@@ -2402,10 +2453,11 @@ class StudentPcmHub:
 class RemoteControlServer:
     """Lightweight HTTP server on Student PC allowing Teacher to view screen & send mouse/keyboard input."""
 
-    def __init__(self, port: int, allowed_teacher_ip: str, diag_provider=None):
+    def __init__(self, port: int, allowed_teacher_ip: str, diag_provider=None, clipboard_handler=None):
         self.port = port
         self.allowed_teacher_ip = allowed_teacher_ip
         self.diag_provider = diag_provider
+        self.clipboard_handler = clipboard_handler
         self.nvenc_streamer = StudentNvencStreamer(include_audio=True)
         self.video_streamer = StudentNvencStreamer(include_audio=False)
         self.audio_streamer = StudentAudioStreamer(self.nvenc_streamer)
@@ -2462,6 +2514,47 @@ class RemoteControlServer:
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
+                    return
+
+                if self.path == "/clipboard" or self.path.startswith("/clipboard?"):
+                    handler = parent.clipboard_handler
+                    if not callable(handler) or not handler("allowed", None):
+                        body = b'{"ok":false,"error":"clipboard_sync_disabled"}'
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    since_h = str(qs.get("since", [""])[0] or "").strip()
+                    try:
+                        since_seq = int(qs.get("since_seq", ["-1"])[0])
+                    except Exception:
+                        since_seq = -1
+                    try:
+                        res = handler("read", {"since": since_h, "since_seq": since_seq})
+                        if not isinstance(res, dict):
+                            body = b'{"ok":false,"error":"clipboard_sync_disabled"}'
+                            self.send_response(403)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_response(500)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
                     return
 
                 if self.path == "/screen_info":
@@ -2690,6 +2783,56 @@ class RemoteControlServer:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     return
+                if self.path == "/clipboard" or self.path.startswith("/clipboard?"):
+                    handler = parent.clipboard_handler
+                    if not callable(handler) or not handler("allowed", None):
+                        body = b'{"ok":false,"error":"clipboard_sync_disabled"}'
+                        self.send_response(403)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if length <= 0 or length > (MAX_CLIP_IMAGE_B64_LEN + 65536):
+                        self.send_response(413 if length > 0 else 400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    try:
+                        raw = json.loads(self.rfile.read(length).decode("utf-8"))
+                        norm = normalize_clip_payload(raw)
+                        if norm is None:
+                            self.send_response(400)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        res = handler("write", norm)
+                        if isinstance(res, dict) and res.get("ok"):
+                            body = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Cache-Control", "no-store")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                        elif isinstance(res, dict) and res.get("error") == "clipboard_sync_disabled":
+                            body = b'{"ok":false,"error":"clipboard_sync_disabled"}'
+                            self.send_response(403)
+                            self.send_header("Content-Type", "application/json; charset=utf-8")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                        else:
+                            self.send_response(500)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    return
                 if self.path == "/input":
                     length = int(self.headers.get("Content-Length", "0"))
                     try:
@@ -2697,7 +2840,7 @@ class RemoteControlServer:
                         sent = self._exec_input(evt)
                         self.send_response(200)
                         self.send_header("X-SendInput", str(sent))
-                        if evt.get("type") not in ("control_mode", "control_keepalive"):
+                        if evt.get("type") not in ("control_mode", "control_keepalive", "clipboard_lease", "clipboard_set"):
                             with _INPUT_LOCK:
                                 d = dict(_LAST_INPUT_DIAG)
                             stage_s = str(d.get("last_stage", ""))
@@ -7746,6 +7889,7 @@ class _CmdBridge(QObject):
     notify = Signal(str, str)
     team_action_result = Signal(dict)
     remote_ctrl_mode = Signal(str)
+    clip_op = Signal(object)
 
 
 class PcmAudioPlayer:
@@ -7999,6 +8143,13 @@ class StudentAgent:
         self._lock_hook_proc = None
         self._exclusive_ctrl_active: bool = False
         self._exclusive_ctrl_until: float = 0.0
+        self._clip_state_lock = threading.Lock()
+        self._clip_sync_active: bool = False
+        self._clip_sync_until: float = 0.0
+        self._clip_local_seq: int = 0
+        self._clip_last_teacher_hash: str = ""
+        self._clip_last_teacher_write_ts: float = 0.0
+        self._clip_suppress_echo: bool = False
         self._excl_kb_hook_handle = None
         self._excl_kb_hook_proc = None
         self._excl_mouse_hook_handle = None
@@ -8043,7 +8194,15 @@ class StudentAgent:
         self.bridge.notify.connect(self._show_toast)
         self.bridge.team_action_result.connect(self._on_popup_team_action_result)
         self.bridge.remote_ctrl_mode.connect(self._on_remote_ctrl_mode)
+        self.bridge.clip_op.connect(self._handle_clip_op_ui)
         set_remote_control_mode_callback(lambda m: self.bridge.remote_ctrl_mode.emit(m))
+        set_clipboard_sync_callback(self._on_clip_sync_event)
+        try:
+            cb_inst = QApplication.clipboard()
+            if cb_inst is not None:
+                cb_inst.dataChanged.connect(self._on_student_clipboard_changed)
+        except Exception:
+            pass
 
         self._ensure_mpv_configs()
         self._build_dock_bar()
@@ -8057,6 +8216,7 @@ class StudentAgent:
                 "excl_kb_hook": bool(self._excl_kb_hook_handle),
                 "excl_mouse_hook": bool(self._excl_mouse_hook_handle),
                 "lock_kb_hook": bool(self._lock_hook_handle),
+                "clip_sync_active": bool(self.is_clipboard_sync_allowed()),
                 "casting": bool(self.casting),
                 "teacher_casting": bool(self.teacher_casting),
                 "cast_locked": bool(self.cast_locked),
@@ -8064,6 +8224,7 @@ class StudentAgent:
                 "mpv_fallback_stage": int(self._mpv_fallback_stage),
                 "mpv_last_err": str(self._mpv_last_err),
             },
+            clipboard_handler=self._handle_remote_clipboard_http,
         )
         self.remote_srv.start()
 
@@ -8896,6 +9057,156 @@ class StudentAgent:
         else:
             if self._exclusive_ctrl_active:
                 self._set_exclusive_control(False)
+            if m in ("view", "none"):
+                self._set_clipboard_lease(False, m)
+
+    def is_clipboard_sync_allowed(self) -> bool:
+        """仅在教师处于主动控屏（共同操作 / 全权控制）且未过期租约期内返回 True。"""
+        lock = getattr(self, "_clip_state_lock", None)
+        if lock is None:
+            return False
+        with lock:
+            if not getattr(self, "_clip_sync_active", False):
+                return False
+            if time.monotonic() > getattr(self, "_clip_sync_until", 0.0):
+                self._clip_sync_active = False
+                self._clip_sync_until = 0.0
+                return False
+            return True
+
+    def _set_clipboard_lease(self, enabled: bool, mode: str = "", ttl: float = CLIP_LEASE_TTL_SEC) -> None:
+        lock = getattr(self, "_clip_state_lock", None)
+        if lock is None:
+            return
+        m = str(mode or "").strip().lower()
+        try:
+            ttl_s = max(1.0, min(float(ttl or CLIP_LEASE_TTL_SEC), CLIP_LEASE_TTL_SEC))
+        except Exception:
+            ttl_s = CLIP_LEASE_TTL_SEC
+        with lock:
+            if enabled and m in ("shared", "exclusive"):
+                self._clip_sync_active = True
+                self._clip_sync_until = time.monotonic() + ttl_s
+            else:
+                self._clip_sync_active = False
+                self._clip_sync_until = 0.0
+
+    def _on_clip_sync_event(self, action: str, data: dict) -> None:
+        if action == "lease":
+            self._set_clipboard_lease(
+                bool((data or {}).get("enabled")),
+                str((data or {}).get("mode") or ""),
+                float((data or {}).get("ttl") or CLIP_LEASE_TTL_SEC),
+            )
+            return
+        if action == "write":
+            if not self.is_clipboard_sync_allowed():
+                return
+            norm = normalize_clip_payload(data)
+            if norm is not None:
+                self._run_clip_op_on_ui("write", payload=norm, wait=False)
+
+    def _on_student_clipboard_changed(self) -> None:
+        """Qt 主线程监听学生剪贴板变化；仅在控屏租约生效时更新序号，其余时段零读取。"""
+        if not self.is_clipboard_sync_allowed():
+            return
+        if getattr(self, "_clip_suppress_echo", False):
+            return
+        if (time.monotonic() - getattr(self, "_clip_last_teacher_write_ts", 0.0)) < 0.45:
+            p = read_qt_clipboard_payload(retries=1)
+            if p and p.get("hash") == getattr(self, "_clip_last_teacher_hash", ""):
+                return
+        self._clip_local_seq = int(getattr(self, "_clip_local_seq", 0)) + 1
+        self._clip_last_teacher_hash = ""
+
+    def _run_clip_op_on_ui(self, op: str, payload=None, wait: bool = True):
+        ev = threading.Event() if wait else None
+        req = {"op": op, "payload": payload, "ev": ev, "result": None}
+        app_inst = getattr(self, "app", None) or QApplication.instance()
+        on_ui_thread = app_inst is not None and QThread.currentThread() == app_inst.thread()
+        if on_ui_thread:
+            self._handle_clip_op_ui(req)
+            return req["result"]
+        bridge = getattr(self, "bridge", None)
+        if bridge is None:
+            return None
+        bridge.clip_op.emit(req)
+        if ev is not None:
+            ev.wait(timeout=1.5)
+        return req["result"]
+
+    def _handle_clip_op_ui(self, req: dict) -> None:
+        try:
+            op = req.get("op")
+            if op == "read":
+                if not self.is_clipboard_sync_allowed():
+                    req["result"] = None
+                else:
+                    p = read_qt_clipboard_payload()
+                    req["result"] = {
+                        "payload": p,
+                        "seq": int(getattr(self, "_clip_local_seq", 0)),
+                        "last_teacher_hash": str(getattr(self, "_clip_last_teacher_hash", "") or ""),
+                    }
+            elif op == "write":
+                if not self.is_clipboard_sync_allowed():
+                    req["result"] = None
+                else:
+                    norm = normalize_clip_payload(req.get("payload"))
+                    if norm is not None:
+                        self._clip_suppress_echo = True
+                        try:
+                            written_h = write_qt_clipboard_payload(norm)
+                        finally:
+                            self._clip_suppress_echo = False
+                        if written_h:
+                            self._clip_last_teacher_hash = written_h
+                            self._clip_last_teacher_write_ts = time.monotonic()
+                        req["result"] = written_h
+        except Exception:
+            req["result"] = None
+        finally:
+            ev = req.get("ev")
+            if ev is not None:
+                ev.set()
+
+    def _handle_remote_clipboard_http(self, action: str, arg=None):
+        if action == "allowed":
+            return self.is_clipboard_sync_allowed()
+        if action == "read":
+            if not self.is_clipboard_sync_allowed():
+                return None
+            since_h = str((arg or {}).get("since") or "").strip()
+            try:
+                since_seq = int((arg or {}).get("since_seq", -1))
+            except Exception:
+                since_seq = -1
+            snap = self._run_clip_op_on_ui("read", wait=True)
+            if not isinstance(snap, dict):
+                return None
+            cur_seq = int(snap.get("seq", 0))
+            p = snap.get("payload")
+            if not isinstance(p, dict):
+                return {"ok": True, "changed": False, "seq": cur_seq, "hash": ""}
+            cur_h = str(p.get("hash") or "")
+            last_th = str(snap.get("last_teacher_hash") or "")
+            if last_th and cur_h == last_th:
+                return {"ok": True, "changed": False, "seq": cur_seq, "hash": cur_h}
+            if since_h and cur_h == since_h and (since_seq < 0 or cur_seq == since_seq):
+                return {"ok": True, "changed": False, "seq": cur_seq, "hash": cur_h}
+            out = dict(p)
+            out["ok"] = True
+            out["changed"] = True
+            out["seq"] = cur_seq
+            return out
+        if action == "write":
+            if not self.is_clipboard_sync_allowed():
+                return {"ok": False, "error": "clipboard_sync_disabled"}
+            written_h = self._run_clip_op_on_ui("write", payload=arg, wait=True)
+            if written_h:
+                return {"ok": True, "hash": written_h}
+            return {"ok": False, "error": "write_failed"}
+        return None
 
     def _set_exclusive_control(self, enabled: bool):
         if enabled:
@@ -9216,6 +9527,10 @@ class StudentAgent:
         # Dead-man's switch for Teacher Exclusive Control: auto-unlock student input if Teacher closes/disconnects (>5.5s without keepalive)
         if getattr(self, "_exclusive_ctrl_active", False) and time.monotonic() > getattr(self, "_exclusive_ctrl_until", 0.0):
             self._set_exclusive_control(False)
+
+        # Dead-man's switch for remote clipboard sync lease (auto-revokes within <= 6s if Teacher disconnects)
+        if getattr(self, "_clip_sync_active", False):
+            self.is_clipboard_sync_allowed()
 
         # Safety net: if teacher PC crashed/went offline for >18 heartbeats (~20s), release cast state cleanly
         if (self.casting or getattr(self, "teacher_casting", False)) and self._hb_fail_count >= 18:
@@ -9900,6 +10215,7 @@ class StudentAgent:
         self._rev_rc_stop = None
         if ev is not None:
             ev.set()
+        self._set_clipboard_lease(False, "none")
 
     def _start_reverse_rc(self, base_url: str, quality: str = "fast"):
         self._stop_reverse_rc()
@@ -9908,6 +10224,54 @@ class StudentAgent:
         threading.Thread(target=self._rev_frame_pusher, args=(base_url, quality, ev), daemon=True).start()
         threading.Thread(target=self._rev_input_poller, args=(base_url, ev), daemon=True).start()
         threading.Thread(target=self._rev_audio_pusher, args=(base_url, ev), daemon=True).start()
+        threading.Thread(target=self._rev_clip_pusher, args=(base_url, ev), daemon=True).start()
+
+    def _rev_clip_pusher(self, base_url: str, ev: threading.Event):
+        """Outbound Student -> Teacher clipboard relay for Wi-Fi firewalled laptops (strictly gated by active control lease)."""
+        parsed = urllib.parse.urlparse(base_url)
+        host = parsed.hostname or self.cfg.get("teacher_ip", "192.168.1.0")
+        port = parsed.port or 12345
+        last_pushed_h = ""
+        last_pushed_seq = -1
+        while not ev.is_set() and not self._stop.is_set():
+            if not self.is_clipboard_sync_allowed():
+                last_pushed_h = ""
+                last_pushed_seq = -1
+                ev.wait(0.35)
+                continue
+            try:
+                res = self._handle_remote_clipboard_http(
+                    "read",
+                    {"since": last_pushed_h, "since_seq": last_pushed_seq},
+                )
+                if isinstance(res, dict) and res.get("changed"):
+                    payload = {"kind": res.get("kind"), "hash": res.get("hash")}
+                    if res.get("kind") == "text":
+                        payload["text"] = res.get("text")
+                    elif res.get("kind") == "image":
+                        payload["image_b64"] = res.get("image_b64")
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    conn = http.client.HTTPConnection(host, port, timeout=3.0)
+                    try:
+                        conn.request(
+                            "POST",
+                            f"/api/rev_clipboard?ip={urllib.parse.quote(self.my_ip)}",
+                            body=body,
+                            headers={"Content-Type": "application/json", "Connection": "close"},
+                        )
+                        r = conn.getresponse()
+                        r.read()
+                        if r.status == 200:
+                            last_pushed_h = str(res.get("hash") or "")
+                            last_pushed_seq = int(res.get("seq", -1))
+                    finally:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            ev.wait(0.35)
 
     def _rev_audio_pusher(self, base_url: str, ev: threading.Event):
         """Outbound 48kHz stereo PCM audio tunnel for Wi-Fi firewalled laptops."""

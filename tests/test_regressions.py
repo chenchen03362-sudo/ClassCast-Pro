@@ -4609,6 +4609,280 @@ def test_49_compact_window_min_size_and_collapsible_sidebar():
     print("[PASS 49] Ultra-compact Teacher window (320x240), zero-min-width toolbars, collapsible right sidebar & unread badge verified")
 
 
+def test_50_controlled_bidirectional_clipboard_sync_and_view_block():
+    """Verify v7.42 bidirectional clipboard sharing strictly during active control (shared/exclusive),
+    with hard HTTP 403 blocking outside control & in view mode, anti-loop suppression, PNG image support,
+    and Wi-Fi reverse-tunnel /api/rev_clipboard relay."""
+    import base64
+    import http.client
+    import socket
+    import threading
+    from unittest.mock import MagicMock
+    from PySide6.QtCore import QBuffer, QIODevice
+    from PySide6.QtGui import QColor, QImage
+    import student.student_app as sa
+    from common.clipboard_sync import (
+        CLIP_LEASE_TTL_SEC,
+        normalize_clip_payload,
+        read_qt_clipboard_payload,
+        write_qt_clipboard_payload,
+    )
+    from teacher.http_server import TeacherHttpServer
+    from teacher.remote_viewer import RemoteControlDialog
+
+    app = QApplication.instance() or QApplication([])
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _make_png_b64(r: int, g: int, b: int) -> str:
+        img = QImage(24, 18, QImage.Format_ARGB32)
+        img.fill(QColor(r, g, b))
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        assert img.save(buf, "PNG")
+        raw = bytes(buf.data())
+        buf.close()
+        return base64.b64encode(raw).decode("ascii")
+
+    # 1) Shared payload validator & Qt clipboard roundtrip (text + PNG image)
+    assert normalize_clip_payload({"kind": "text", "text": ""}) is None
+    assert normalize_clip_payload({"kind": "image", "image_b64": base64.b64encode(b"NOT_A_PNG").decode("ascii")}) is None
+    t_norm = normalize_clip_payload({"kind": "text", "text": "课堂剪贴板测试_v742"})
+    assert t_norm is not None and t_norm["kind"] == "text" and len(t_norm["hash"]) == 24
+    assert write_qt_clipboard_payload(t_norm) == t_norm["hash"]
+    t_read = read_qt_clipboard_payload()
+    assert t_read is not None and t_read["kind"] == "text" and t_read["text"] == "课堂剪贴板测试_v742"
+    assert t_read["hash"] == t_norm["hash"]
+
+    img_b64_a = _make_png_b64(16, 128, 255)
+    img_b64_b = _make_png_b64(255, 64, 32)
+    i_norm_a = normalize_clip_payload({"kind": "image", "image_b64": img_b64_a})
+    assert i_norm_a is not None and i_norm_a["kind"] == "image"
+    assert write_qt_clipboard_payload(i_norm_a) == i_norm_a["hash"]
+    i_read = read_qt_clipboard_payload()
+    assert i_read is not None and i_read["kind"] == "image" and len(i_read["image_b64"]) > 20
+
+    # 2) Student-side RemoteControlServer + lease enforcement (403 when idle / view / expired, 200 when shared / exclusive)
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent.app = app
+    agent._clip_state_lock = threading.Lock()
+    agent._clip_sync_active = False
+    agent._clip_sync_until = 0.0
+    agent._clip_local_seq = 0
+    agent._clip_last_teacher_hash = ""
+    agent._clip_last_teacher_write_ts = 0.0
+    agent._clip_suppress_echo = False
+    agent._exclusive_ctrl_active = False
+    agent._exclusive_ctrl_until = 0.0
+    agent._excl_kb_hook_handle = None
+    agent._excl_mouse_hook_handle = None
+    agent._excl_banner = None
+    agent._install_exclusive_input_hooks = MagicMock()
+    agent._uninstall_exclusive_input_hooks = MagicMock()
+    agent.casting = False
+    agent.teacher_casting = False
+    agent._hb_fail_count = 0
+    agent.overlay = MagicMock()
+    agent.overlay.isVisible.return_value = False
+    agent.bridge = sa._CmdBridge()
+    agent.bridge.clip_op.connect(agent._handle_clip_op_ui)
+    agent.bridge.remote_ctrl_mode.connect(agent._on_remote_ctrl_mode)
+
+    stu_port = _free_port()
+    srv = sa.RemoteControlServer(
+        stu_port,
+        "127.0.0.1",
+        diag_provider=lambda: {"clip_sync_active": bool(agent.is_clipboard_sync_allowed())},
+        clipboard_handler=agent._handle_remote_clipboard_http,
+    )
+    sa.set_remote_control_mode_callback(lambda m: agent._on_remote_ctrl_mode(m))
+    sa.set_clipboard_sync_callback(agent._on_clip_sync_event)
+    srv.start()
+
+    def _http_req(port: int, method: str, path: str, body_obj=None) -> tuple[int, bytes]:
+        # Run HTTP client on worker thread while Qt main thread processes bridge.clip_op signals!
+        box = {}
+        ev = threading.Event()
+
+        def _do():
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+            try:
+                if body_obj is not None:
+                    raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                    conn.request(method, path, body=raw, headers={"Content-Type": "application/json", "Connection": "close"})
+                else:
+                    conn.request(method, path, headers={"Connection": "close"})
+                resp = conn.getresponse()
+                box["status"] = int(resp.status)
+                box["body"] = resp.read()
+            finally:
+                conn.close()
+                ev.set()
+
+        threading.Thread(target=_do, daemon=True).start()
+        deadline = time.perf_counter() + 3.0
+        while not ev.is_set() and time.perf_counter() < deadline:
+            app.processEvents()
+            time.sleep(0.01)
+        assert ev.is_set(), f"HTTP {method} {path} timed out"
+        return box["status"], box["body"]
+
+    try:
+        # 2a) Idle (no control active): MUST reject GET & POST /clipboard with 403!
+        st, _ = _http_req(stu_port, "GET", "/clipboard")
+        assert st == 403, f"Idle GET /clipboard must be 403, got {st}"
+        st, _ = _http_req(stu_port, "POST", "/clipboard", {"kind": "text", "text": "BLOCKED_IDLE"})
+        assert st == 403, f"Idle POST /clipboard must be 403, got {st}"
+        write_qt_clipboard_payload({"kind": "text", "text": "STU_PRIVATE_BEFORE"})
+        sa.exec_input_event({"type": "clipboard_set", "kind": "text", "text": "SHOULD_BE_IGNORED"})
+        app.processEvents()
+        assert read_qt_clipboard_payload()["text"] == "STU_PRIVATE_BEFORE"
+
+        # 2b) Grant lease in shared mode -> Teacher -> Student text + echo suppression + Student -> Teacher text + image
+        st, _ = _http_req(stu_port, "POST", "/input", {"type": "clipboard_lease", "enabled": True, "mode": "shared"})
+        assert st == 200 and agent.is_clipboard_sync_allowed() is True
+        st, diag_b = _http_req(stu_port, "GET", "/input_diag")
+        assert st == 200 and json.loads(diag_b.decode("utf-8")).get("clip_sync_active") is True
+
+        # Teacher -> Student text
+        st, post_b = _http_req(stu_port, "POST", "/clipboard", {"kind": "text", "text": "老师推送文字_ABC"})
+        assert st == 200 and json.loads(post_b.decode("utf-8")).get("ok") is True
+        assert read_qt_clipboard_payload()["text"] == "老师推送文字_ABC"
+
+        # Anti-loop echo suppression: Student must NOT bounce Teacher's own write back as changed=True!
+        st, get_b = _http_req(stu_port, "GET", "/clipboard")
+        assert st == 200
+        g_echo = json.loads(get_b.decode("utf-8"))
+        assert g_echo.get("ok") is True and g_echo.get("changed") is False, f"Teacher echo must not bounce back: {g_echo}"
+
+        # Student copies new text -> GET /clipboard returns changed=True, then unchanged when queried with since+seq
+        write_qt_clipboard_payload({"kind": "text", "text": "学生新复制内容_999"})
+        agent._on_student_clipboard_changed()
+        st, get_b = _http_req(stu_port, "GET", "/clipboard")
+        assert st == 200
+        g_stu = json.loads(get_b.decode("utf-8"))
+        assert g_stu.get("changed") is True and g_stu.get("text") == "学生新复制内容_999"
+        st, get_b2 = _http_req(
+            stu_port,
+            "GET",
+            f"/clipboard?since={g_stu['hash']}&since_seq={g_stu['seq']}",
+        )
+        assert st == 200 and json.loads(get_b2.decode("utf-8")).get("changed") is False
+
+        # Teacher -> Student PNG image, then Student -> Teacher PNG image
+        st, _ = _http_req(stu_port, "POST", "/clipboard", {"kind": "image", "image_b64": img_b64_a})
+        assert st == 200
+        assert read_qt_clipboard_payload()["kind"] == "image"
+        write_qt_clipboard_payload({"kind": "image", "image_b64": img_b64_b})
+        agent._on_student_clipboard_changed()
+        st, get_img_b = _http_req(stu_port, "GET", "/clipboard")
+        g_img = json.loads(get_img_b.decode("utf-8"))
+        assert st == 200 and g_img.get("changed") is True and g_img.get("kind") == "image"
+
+        # 2c) Switch to view mode -> IMMEDIATELY revokes lease and returns HTTP 403!
+        st, _ = _http_req(stu_port, "POST", "/input", {"type": "control_mode", "mode": "view"})
+        assert st == 200 and agent.is_clipboard_sync_allowed() is False
+        st, _ = _http_req(stu_port, "GET", "/clipboard")
+        assert st == 403, f"View mode GET /clipboard must be 403, got {st}"
+        st, _ = _http_req(stu_port, "POST", "/clipboard", {"kind": "text", "text": "BLOCKED_VIEW"})
+        assert st == 403, f"View mode POST /clipboard must be 403, got {st}"
+
+        # 2d) Exclusive mode grants lease; expired TTL automatically revokes lease -> HTTP 403!
+        st, _ = _http_req(stu_port, "POST", "/input", {"type": "clipboard_lease", "enabled": True, "mode": "exclusive"})
+        assert st == 200 and agent.is_clipboard_sync_allowed() is True
+        agent._clip_sync_until = time.monotonic() - 0.1
+        st, _ = _http_req(stu_port, "GET", "/clipboard")
+        assert st == 403, f"Expired lease GET /clipboard must be 403, got {st}"
+        agent._cast_watchdog()
+        assert agent._clip_sync_active is False
+    finally:
+        srv.stop()
+        sa.set_remote_control_mode_callback(None)
+        sa.set_clipboard_sync_callback(None)
+
+    # 3) Teacher RemoteControlDialog mode gating (shared/exclusive active, view/close hard-blocked, no view->shared leak)
+    write_qt_clipboard_payload({"kind": "text", "text": "INITIAL_TEACHER_CLIP"})
+    sent_events = []
+    dlg = RemoteControlDialog("剪贴板测试生", "127.0.0.1", port=_free_port(), initial_mode="shared")
+    dlg.audio_enabled = False
+    dlg._stop_audio_player()
+    dlg._send_input = lambda payload, force=False: sent_events.append((payload, force)) if (dlg.control_enabled or force) else None
+    try:
+        assert dlg.control_mode == "shared" and dlg.control_enabled is True
+        assert dlg._clip_sync_timer.isActive() is True
+        assert dlg._exclusive_keepalive_timer.isActive() is False
+        assert "剪贴板共享" in dlg.status_lbl.text()
+
+        # Copying on Teacher PC during shared mode queues a push item
+        dlg._drain_clip_push_queue()
+        write_qt_clipboard_payload({"kind": "text", "text": "TEACHER_SHARED_COPY"})
+        dlg._on_local_clipboard_changed()
+        assert not dlg._clip_push_q.empty(), "Copying in shared mode must enqueue clipboard push!"
+        _, queued_item = dlg._clip_push_q.get_nowait()
+        assert queued_item["text"] == "TEACHER_SHARED_COPY"
+
+        # Switch to view mode -> stops clip timer, sends lease revoke, ignores local copies AND drops incoming student payloads!
+        sent_events.clear()
+        dlg.btn_mode_view.click()
+        assert dlg.control_mode == "view" and dlg.control_enabled is False
+        assert dlg._clip_sync_timer.isActive() is False
+        assert any(p.get("type") == "clipboard_lease" and p.get("enabled") is False for p, f in sent_events if f)
+        assert any(p.get("type") == "control_mode" and p.get("mode") == "view" and p.get("clip_sync") is False for p, f in sent_events if f)
+
+        write_qt_clipboard_payload({"kind": "text", "text": "PRIVATE_COPIED_IN_VIEW"})
+        dlg._on_local_clipboard_changed()
+        assert dlg._clip_push_q.empty(), "View mode MUST NOT queue Teacher clipboard pushes!"
+
+        dlg._apply_remote_clipboard_ui({"kind": "text", "text": "STUDENT_CLIP_DURING_VIEW"}, dlg._clip_session_gen)
+        assert read_qt_clipboard_payload()["text"] == "PRIVATE_COPIED_IN_VIEW", "View mode MUST NOT apply Student clipboard!"
+
+        # Switching back view -> shared MUST NOT retroactively push text copied during view mode!
+        sent_events.clear()
+        dlg.btn_mode_shared.click()
+        assert dlg._clip_sync_timer.isActive() is True
+        assert dlg._clip_push_q.empty(), "Switching view -> shared must NOT leak text copied during view mode!"
+        assert any(p.get("type") == "clipboard_lease" and p.get("enabled") is True and p.get("mode") == "shared" for p, f in sent_events if f)
+
+        # Fresh copy in shared mode DOES enqueue, and incoming student clipboard DOES apply!
+        write_qt_clipboard_payload({"kind": "text", "text": "FRESH_AFTER_SHARED"})
+        dlg._on_local_clipboard_changed()
+        assert not dlg._clip_push_q.empty()
+        dlg._drain_clip_push_queue()
+        dlg._apply_remote_clipboard_ui({"kind": "text", "text": "STUDENT_COPY_ACTIVE"}, dlg._clip_session_gen)
+        assert read_qt_clipboard_payload()["text"] == "STUDENT_COPY_ACTIVE"
+    finally:
+        sent_events.clear()
+        dlg.close()
+
+    assert dlg._clip_sync_timer.isActive() is False
+    assert any(p.get("type") == "clipboard_lease" and p.get("enabled") is False for p, f in sent_events if f)
+    assert any(p.get("type") == "control_mode" and p.get("mode") == "shared" and p.get("clip_sync") is False for p, f in sent_events if f)
+
+    # 4) Wi-Fi Reverse-Tunnel /api/rev_clipboard relay & cleanup
+    t_port = _free_port()
+    hsrv = TeacherHttpServer(port=t_port, channel=2)
+    hsrv.start()
+    try:
+        st, rb = _http_req(t_port, "POST", "/api/rev_clipboard?ip=192.168.0.234", {"kind": "text", "text": "WIFI_STUDENT_CLIP"})
+        assert st == 200 and json.loads(rb.decode("utf-8")).get("ok") is True
+        st, gb = _http_req(t_port, "GET", "/api/rev_clipboard?ip=192.168.0.234")
+        gd = json.loads(gb.decode("utf-8"))
+        assert st == 200 and gd.get("changed") is True and gd.get("text") == "WIFI_STUDENT_CLIP"
+        st, gb2 = _http_req(t_port, "GET", f"/api/rev_clipboard?ip=192.168.0.234&since={gd['hash']}&since_seq={gd['seq']}")
+        assert st == 200 and json.loads(gb2.decode("utf-8")).get("changed") is False
+        hsrv.clear_rev_clipboard("192.168.0.234")
+        st, gb3 = _http_req(t_port, "GET", "/api/rev_clipboard?ip=192.168.0.234")
+        assert st == 200 and json.loads(gb3.decode("utf-8")).get("changed") is False
+    finally:
+        hsrv.stop()
+
+    assert CLIP_LEASE_TTL_SEC <= 6.0
+    print("[PASS 50] Bidirectional clipboard sync strictly during active control (text+PNG, 403 in view/idle/expired, Wi-Fi relay) verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4660,7 +4934,8 @@ def main():
     test_47_channel_sync_default_off_and_per_student_channel_migration()
     test_48_hybrid_mp4_hidden_staging_timescale1000_and_explorer_duration()
     test_49_compact_window_min_size_and_collapsible_sidebar()
-    print("\n=== ALL 49 REGRESSION TESTS PASSED (v7.41 FULLY VERIFIED) ===")
+    test_50_controlled_bidirectional_clipboard_sync_and_view_block()
+    print("\n=== ALL 50 REGRESSION TESTS PASSED (v7.42 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

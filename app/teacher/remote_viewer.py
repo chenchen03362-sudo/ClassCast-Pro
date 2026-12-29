@@ -22,6 +22,7 @@ urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHa
 from PySide6.QtCore import QEvent, QRect, Qt, QTimer, Signal, QObject
 from PySide6.QtGui import QImage, QPainter
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFrame,
@@ -33,6 +34,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from common.clipboard_sync import (
+    CLIP_LEASE_TTL_SEC,
+    normalize_clip_payload,
+    read_qt_clipboard_payload,
+    write_qt_clipboard_payload,
+)
 from common.platform_utils import IS_WIN, WinWaveOutPlayer, find_mpv_bin
 from common.protocol import get_app_root
 
@@ -514,6 +521,7 @@ class _ViewerSignals(QObject):
     status_msg = Signal(str, str)
     frame_ready = Signal()
     restart_audio = Signal()
+    remote_clip_received = Signal(dict, int)
 
 
 class LiveScreenCanvas(QWidget):
@@ -598,6 +606,7 @@ class RemoteControlDialog(QDialog):
         self._vsig = _ViewerSignals()
         self._vsig.status_msg.connect(self._set_status_msg)
         self._vsig.restart_audio.connect(self._restart_audio_if_enabled)
+        self._vsig.remote_clip_received.connect(self._apply_remote_clipboard_ui)
         self.control_mode: str = initial_mode if initial_mode in ("view", "shared", "exclusive") else "shared"
         self.control_enabled = self.control_mode != "view"
         self.audio_enabled = True
@@ -703,19 +712,19 @@ class RemoteControlDialog(QDialog):
 
         self.btn_mode_view = QPushButton("观看模式")
         self.btn_mode_view.setFocusPolicy(Qt.NoFocus)
-        self.btn_mode_view.setToolTip("仅观看学生画面，不向学生发送键鼠操作")
+        self.btn_mode_view.setToolTip("仅观看学生画面，不发送键鼠操作，也不共享剪贴板")
         self.btn_mode_view.clicked.connect(lambda: self.set_control_mode("view"))
         seg_lay.addWidget(self.btn_mode_view)
 
         self.btn_mode_shared = QPushButton("共同操作")
         self.btn_mode_shared.setFocusPolicy(Qt.NoFocus)
-        self.btn_mode_shared.setToolTip("老师与学生可同时使用键鼠操作")
+        self.btn_mode_shared.setToolTip("老师与学生可同时键鼠操作，并自动双向共享剪贴板（文字/图片）")
         self.btn_mode_shared.clicked.connect(lambda: self.set_control_mode("shared"))
         seg_lay.addWidget(self.btn_mode_shared)
 
         self.btn_mode_exclusive = QPushButton("全权控制")
         self.btn_mode_exclusive.setFocusPolicy(Qt.NoFocus)
-        self.btn_mode_exclusive.setToolTip("老师独占操作，自动锁定学生本地鼠标与键盘")
+        self.btn_mode_exclusive.setToolTip("老师独占操作并锁定学生键鼠，同时自动双向共享剪贴板（文字/图片）")
         self.btn_mode_exclusive.clicked.connect(lambda: self.set_control_mode("exclusive"))
         seg_lay.addWidget(self.btn_mode_exclusive)
         bar.addWidget(self.mode_seg)
@@ -748,6 +757,31 @@ class RemoteControlDialog(QDialog):
         self._exclusive_keepalive_timer.setInterval(1500)
         self._exclusive_keepalive_timer.timeout.connect(self._send_exclusive_keepalive)
 
+        # Controlled bidirectional clipboard sync state (STRICTLY active ONLY in shared/exclusive modes)
+        self._clip_push_q: queue.Queue = queue.Queue(maxsize=4)
+        self._clip_wake_ev = threading.Event()
+        self._clip_session_gen: int = 0
+        self._clip_need_baseline: bool = True
+        self._last_local_clip_hash: str = ""
+        self._last_remote_clip_hash: str = ""
+        self._last_remote_clip_seq: int = -1
+        self._last_remote_apply_ts: float = 0.0
+        self._clip_suppress_echo: bool = False
+        self._clip_last_lease_ts: float = 0.0
+        self._clip_fast_poll_until: float = 0.0
+        self._clip_remote_unsupported_until: float = 0.0
+        self._clip_connected_signal: bool = False
+        self._clip_sync_timer = QTimer(self)
+        self._clip_sync_timer.setInterval(350)
+        self._clip_sync_timer.timeout.connect(self._on_clip_sync_tick)
+        try:
+            cb_inst = QApplication.clipboard()
+            if cb_inst is not None:
+                cb_inst.dataChanged.connect(self._on_local_clipboard_changed)
+                self._clip_connected_signal = True
+        except Exception:
+            pass
+
         self._my_hwnd: int = 0
         self._win_visible: bool = False
         self._closing: bool = False
@@ -761,8 +795,9 @@ class RemoteControlDialog(QDialog):
         threading.Thread(target=self._fetch_screen_info, daemon=True).start()
         threading.Thread(target=self._input_worker, daemon=True).start()
         threading.Thread(target=self._mjpeg_worker, daemon=True).start()
+        threading.Thread(target=self._clip_worker, daemon=True).start()
 
-        self.set_control_mode(self.control_mode, notify_student=(self.control_mode == "exclusive"))
+        self.set_control_mode(self.control_mode, notify_student=(self.control_mode == "exclusive"), _initial=True)
 
         if self.audio_enabled:
             QTimer.singleShot(80, self._start_audio_player)
@@ -773,10 +808,10 @@ class RemoteControlDialog(QDialog):
 
     def _mode_badge_info(self) -> tuple[str, str]:
         if self.control_mode == "exclusive":
-            return "全权控制 · 学生已锁定", "#FF9F0A"
+            return "全权控制 · 学生已锁定 · 剪贴板共享", "#FF9F0A"
         if self.control_mode == "view":
             return "观看模式 · 仅查看", "#64D2FF"
-        return "共同操作", "#34C759"
+        return "共同操作 · 剪贴板共享", "#34C759"
 
     def _default_status_text(self) -> str:
         fps_str = f"{self._live_fps:.0f}FPS" if self._live_fps > 0.5 else "连接中"
@@ -1029,6 +1064,9 @@ class RemoteControlDialog(QDialog):
                             return 1
                         mods = self._current_mods_state()
                         self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
+                        if mods.get("ctrl") and vk in (0x43, 0x58):
+                            self._clip_fast_poll_until = time.perf_counter() + 1.2
+                            self._clip_wake_ev.set()
                         return 1
                     elif wParam in (WM_KEYUP, WM_SYSKEYUP):
                         self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
@@ -1116,6 +1154,9 @@ class RemoteControlDialog(QDialog):
             if is_down:
                 mods = self._current_mods_state(qt_mods=event.modifiers())
                 self._send_input({"type": "key_down", "vk": vk, "scan": scan, "ext": ext, "mods": mods})
+                if mods.get("ctrl") and vk in (0x43, 0x58):
+                    self._clip_fast_poll_until = time.perf_counter() + 1.2
+                    self._clip_wake_ev.set()
             else:
                 self._send_input({"type": "key_up", "vk": vk, "scan": scan, "ext": ext})
         # If a Windows key reached Qt while window is active, WH_KEYBOARD_LL was detached -> self-heal it!
@@ -1151,9 +1192,259 @@ class RemoteControlDialog(QDialog):
         if self.control_mode == "exclusive" and not self._stop.is_set():
             self._send_input({"type": "control_keepalive", "mode": "exclusive"}, force=True)
 
-    def set_control_mode(self, mode: str, notify_student: bool = True):
+    def _drain_clip_push_queue(self):
+        while True:
+            try:
+                self._clip_push_q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _enqueue_clip_push(self, payload: dict):
+        if not self.control_enabled or self._closing or self._stop.is_set():
+            return
+        norm = normalize_clip_payload(payload)
+        if norm is None:
+            return
+        self._drain_clip_push_queue()
+        try:
+            self._clip_push_q.put_nowait((self._clip_session_gen, norm))
+        except queue.Full:
+            pass
+        self._clip_wake_ev.set()
+
+    def _on_local_clipboard_changed(self):
+        """Qt 主线程监听教师剪贴板变化；仅在共同操作/全权控制模式下同步给学生。"""
+        if (not self.control_enabled) or self._closing or self._stop.is_set():
+            return
+        if self._clip_suppress_echo:
+            return
+        payload = read_qt_clipboard_payload(retries=2)
+        if payload is None:
+            return
+        h = str(payload.get("hash") or "")
+        if not h:
+            return
+        if h == self._last_remote_clip_hash and (time.perf_counter() - self._last_remote_apply_ts) < 1.0:
+            return
+        self._last_local_clip_hash = h
+        self._enqueue_clip_push(payload)
+
+    def _on_clip_sync_tick(self):
+        """仅在主动控屏模式下运行：定时续期学生端剪贴板租约并唤醒后台拉取。"""
+        if (not self.control_enabled) or self._closing or self._stop.is_set():
+            if self._clip_sync_timer.isActive():
+                self._clip_sync_timer.stop()
+            return
+        now = time.perf_counter()
+        if now - self._clip_last_lease_ts >= 1.5:
+            self._clip_last_lease_ts = now
+            self._send_input(
+                {"type": "clipboard_lease", "enabled": True, "mode": self.control_mode, "ttl": CLIP_LEASE_TTL_SEC},
+                force=True,
+            )
+        self._clip_wake_ev.set()
+
+    def _apply_remote_clipboard_ui(self, payload: dict, gen: int):
+        """Qt 主线程将学生剪贴板写入教师本机；若已切回观看模式或已关闭则直接丢弃。"""
+        if (not self.control_enabled) or self._closing or self._stop.is_set():
+            return
+        if gen != self._clip_session_gen:
+            return
+        norm = normalize_clip_payload(payload)
+        if norm is None:
+            return
+        self._clip_suppress_echo = True
+        try:
+            written_h = write_qt_clipboard_payload(norm)
+        finally:
+            self._clip_suppress_echo = False
+        if not written_h:
+            return
+        self._last_remote_clip_hash = written_h
+        self._last_local_clip_hash = written_h
+        self._last_remote_apply_ts = time.perf_counter()
+        kind_cn = "图片" if norm["kind"] == "image" else "文字"
+        now = time.perf_counter()
+        if now >= self._temp_status_until:
+            self._temp_status_until = now + 2.0
+            self._set_status_msg(f"已同步学生剪贴板（{kind_cn}）· 可直接粘贴", "#38bdf8")
+
+    def _clip_http_post_to_student(self, payload: dict, use_rev: bool) -> int:
+        """Send Teacher -> Student clipboard payload via dedicated HTTP connection (never blocks mouse/keyboard socket)."""
+        conn = None
+        try:
+            if use_rev:
+                evt = dict(payload)
+                evt["type"] = "clipboard_set"
+                body = json.dumps(evt, ensure_ascii=False).encode("utf-8")
+                conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=4.0)
+                conn.request(
+                    "POST",
+                    f"/api/rev_input?ip={urllib.parse.quote(self.student_ip)}",
+                    body=body,
+                    headers={"Content-Type": "application/json", "Connection": "close"},
+                )
+            else:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=3.5)
+                conn.request(
+                    "POST",
+                    "/clipboard",
+                    body=body,
+                    headers={"Content-Type": "application/json", "Connection": "close"},
+                )
+            resp = conn.getresponse()
+            resp.read()
+            return int(resp.status)
+        except Exception:
+            return 0
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _clip_http_get_from_student(self, use_rev: bool, since_h: str, since_seq: int) -> tuple[int, dict | None]:
+        conn = None
+        try:
+            q_params = urllib.parse.urlencode({"since": since_h, "since_seq": since_seq})
+            if use_rev:
+                conn = http.client.HTTPConnection("127.0.0.1", self.teacher_http_port, timeout=3.0)
+                path = f"/api/rev_clipboard?ip={urllib.parse.quote(self.student_ip)}&{q_params}"
+            else:
+                conn = http.client.HTTPConnection(self.student_ip, self.port, timeout=2.5)
+                path = f"/clipboard?{q_params}"
+            conn.request("GET", path, headers={"Connection": "close"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = int(resp.status)
+            if status != 200 or not raw:
+                return status, None
+            data = json.loads(raw.decode("utf-8"))
+            return status, data if isinstance(data, dict) else None
+        except Exception:
+            return 0, None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _clip_worker(self):
+        """Background clipboard sync worker; completely idle whenever control_enabled is False (view mode / closing)."""
+        last_poll_ts = 0.0
+        last_rev_flag = self._reverse_mode
+        while not self._stop.is_set():
+            if (not self.control_enabled) or self._closing:
+                self._clip_wake_ev.wait(timeout=0.35)
+                self._clip_wake_ev.clear()
+                continue
+
+            now = time.perf_counter()
+            use_rev = bool(self._reverse_mode)
+            if use_rev != last_rev_flag:
+                last_rev_flag = use_rev
+                self._clip_remote_unsupported_until = 0.0
+                if self.control_enabled and not self._closing:
+                    self._send_input(
+                        {"type": "clipboard_lease", "enabled": True, "mode": self.control_mode, "ttl": CLIP_LEASE_TTL_SEC},
+                        force=True,
+                    )
+
+            # 1) Push pending Teacher -> Student clipboard item first
+            item = None
+            try:
+                item = self._clip_push_q.get_nowait()
+            except queue.Empty:
+                item = None
+
+            if item is not None:
+                item_gen, payload = item
+                if (
+                    self.control_enabled
+                    and not self._closing
+                    and item_gen == self._clip_session_gen
+                    and now >= self._clip_remote_unsupported_until
+                ):
+                    for attempt in range(3):
+                        if (not self.control_enabled) or self._closing or item_gen != self._clip_session_gen:
+                            break
+                        st = self._clip_http_post_to_student(payload, use_rev=bool(self._reverse_mode))
+                        if st == 200:
+                            kind_cn = "图片" if payload.get("kind") == "image" else "文字"
+                            t_now = time.perf_counter()
+                            if t_now >= self._temp_status_until:
+                                self._temp_status_until = t_now + 1.8
+                                self._vsig.status_msg.emit(f"已同步剪贴板到学生端（{kind_cn}）", "#34C759")
+                            break
+                        if st == 404:
+                            self._clip_remote_unsupported_until = time.perf_counter() + 15.0
+                            break
+                        if st == 403 and self.control_enabled and not self._closing:
+                            self._send_input(
+                                {"type": "clipboard_lease", "enabled": True, "mode": self.control_mode, "ttl": CLIP_LEASE_TTL_SEC},
+                                force=True,
+                            )
+                            time.sleep(0.12)
+                            continue
+                        break
+
+            # 2) Poll Student -> Teacher clipboard when due (120ms burst right after Ctrl+C/X, 350ms steady)
+            now = time.perf_counter()
+            poll_interval = 0.12 if now < self._clip_fast_poll_until else 0.35
+            if (
+                self.control_enabled
+                and not self._closing
+                and now >= self._clip_remote_unsupported_until
+                and (now - last_poll_ts) >= poll_interval
+            ):
+                last_poll_ts = now
+                cur_gen = self._clip_session_gen
+                st, data = self._clip_http_get_from_student(
+                    use_rev=bool(self._reverse_mode),
+                    since_h=self._last_remote_clip_hash,
+                    since_seq=self._last_remote_clip_seq,
+                )
+                if st == 404:
+                    self._clip_remote_unsupported_until = time.perf_counter() + 15.0
+                elif st == 403 and self.control_enabled and not self._closing:
+                    self._send_input(
+                        {"type": "clipboard_lease", "enabled": True, "mode": self.control_mode, "ttl": CLIP_LEASE_TTL_SEC},
+                        force=True,
+                    )
+                elif st == 200 and isinstance(data, dict) and cur_gen == self._clip_session_gen and self.control_enabled:
+                    seq_val = int(data.get("seq", self._last_remote_clip_seq))
+                    if data.get("changed"):
+                        h_val = str(data.get("hash") or "")
+                        self._last_remote_clip_seq = seq_val
+                        if self._clip_need_baseline:
+                            # First poll on entering control mode records Student's pre-existing clipboard
+                            # as baseline so we never overwrite Teacher's clipboard with stale student data!
+                            self._last_remote_clip_hash = h_val
+                            self._clip_need_baseline = False
+                        elif h_val and h_val != self._last_local_clip_hash:
+                            self._last_remote_clip_hash = h_val
+                            self._vsig.remote_clip_received.emit(data, cur_gen)
+                        else:
+                            self._last_remote_clip_hash = h_val
+                    else:
+                        if self._clip_need_baseline:
+                            self._last_remote_clip_seq = seq_val
+                            h_val = str(data.get("hash") or "")
+                            if h_val:
+                                self._last_remote_clip_hash = h_val
+                            self._clip_need_baseline = False
+
+            wait_s = 0.08 if time.perf_counter() < self._clip_fast_poll_until else 0.18
+            self._clip_wake_ev.wait(timeout=wait_s)
+            self._clip_wake_ev.clear()
+
+    def set_control_mode(self, mode: str, notify_student: bool = True, _initial: bool = False):
         if mode not in ("view", "shared", "exclusive"):
             mode = "shared"
+        prev_enabled = bool(self.control_enabled)
         self.control_mode = mode
         self.control_enabled = mode != "view"
 
@@ -1191,12 +1482,53 @@ class RemoteControlDialog(QDialog):
             if self._exclusive_keepalive_timer.isActive():
                 self._exclusive_keepalive_timer.stop()
 
+        if mode == "view":
+            self._clip_session_gen += 1
+            if self._clip_sync_timer.isActive():
+                self._clip_sync_timer.stop()
+            self._drain_clip_push_queue()
+            self._clip_need_baseline = True
+            self._last_remote_clip_hash = ""
+            self._last_remote_clip_seq = -1
+            if notify_student or _initial:
+                self._send_input({"type": "clipboard_lease", "enabled": False, "mode": "view"}, force=True)
+        else:
+            entering_control = _initial or (not prev_enabled)
+            if entering_control:
+                self._clip_session_gen += 1
+                self._drain_clip_push_queue()
+                self._clip_need_baseline = True
+                self._last_remote_clip_hash = ""
+                self._last_remote_clip_seq = -1
+            self._clip_last_lease_ts = time.perf_counter()
+            self._send_input(
+                {"type": "clipboard_lease", "enabled": True, "mode": mode, "ttl": CLIP_LEASE_TTL_SEC},
+                force=True,
+            )
+            if _initial:
+                # On opening remote control directly in shared/exclusive mode, sync Teacher's current
+                # clipboard so Teacher can immediately paste what they copied before clicking Remote Control.
+                cur_local = read_qt_clipboard_payload(retries=1)
+                if cur_local is not None:
+                    self._last_local_clip_hash = str(cur_local.get("hash") or "")
+                    self._enqueue_clip_push(cur_local)
+            elif not prev_enabled:
+                # Returning from view -> control mode: record baseline without leaking anything copied in view mode!
+                cur_local = read_qt_clipboard_payload(retries=1)
+                self._last_local_clip_hash = str(cur_local.get("hash") or "") if cur_local is not None else ""
+            if not self._clip_sync_timer.isActive():
+                self._clip_sync_timer.start()
+            self._clip_wake_ev.set()
+
         if notify_student:
             if mode == "view":
                 self._release_all_mouse_btns()
                 self._held_mods.clear()
                 self._send_input({"type": "release_all_mods"}, force=True)
-            self._send_input({"type": "control_mode", "mode": mode}, force=True)
+            self._send_input(
+                {"type": "control_mode", "mode": mode, "clip_sync": (mode != "view")},
+                force=True,
+            )
         if mode != "view":
             self.video_box.setFocus()
 
@@ -1486,6 +1818,22 @@ class RemoteControlDialog(QDialog):
         self._cleaned_up = True
         self._closing = True
         self._win_visible = False
+        self.control_enabled = False
+        self._clip_session_gen += 1
+        if getattr(self, "_clip_connected_signal", False):
+            self._clip_connected_signal = False
+            try:
+                cb_inst = QApplication.clipboard()
+                if cb_inst is not None:
+                    cb_inst.dataChanged.disconnect(self._on_local_clipboard_changed)
+            except Exception:
+                pass
+        if hasattr(self, "_clip_sync_timer"):
+            self._clip_sync_timer.stop()
+        if hasattr(self, "_clip_push_q"):
+            self._drain_clip_push_queue()
+        if hasattr(self, "_clip_wake_ev"):
+            self._clip_wake_ev.set()
         self._uninstall_kb_hook()
         if hasattr(self, "_exclusive_keepalive_timer"):
             self._exclusive_keepalive_timer.stop()
@@ -1493,8 +1841,9 @@ class RemoteControlDialog(QDialog):
             self.demo_casting = False
             self.on_demo_toggle(self.student_ip, False)
         self._release_all_mouse_btns()
+        self._send_input({"type": "clipboard_lease", "enabled": False, "mode": "none"}, force=True)
         self._send_input({"type": "release_all_mods"}, force=True)
-        self._send_input({"type": "control_mode", "mode": "shared"}, force=True)
+        self._send_input({"type": "control_mode", "mode": "shared", "clip_sync": False}, force=True)
         # Allow up to 220ms for the unlock/release commands to flush over the active input socket before closing
         t_flush = time.perf_counter() + 0.22
         while not self._input_q.empty() and time.perf_counter() < t_flush:
@@ -1505,6 +1854,8 @@ class RemoteControlDialog(QDialog):
             except Exception:
                 pass
         self._stop.set()
+        if hasattr(self, "_clip_wake_ev"):
+            self._clip_wake_ev.set()
         with self._stream_lock:
             old_conn = self._stream_conn
             self._stream_conn = None

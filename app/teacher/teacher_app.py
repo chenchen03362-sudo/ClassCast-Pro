@@ -4241,6 +4241,7 @@ class TeacherMainWindow(QMainWindow):
             self.ctrl_sender.send("START_REVERSE_RC", [student_ip], repeat=3, base_url=base_url, quality=quality or "fast")
             self._log(f"直连 {student_ip}:12346 受防火墙/Wi-Fi 隔离限制，已自动切换为反向穿透远程控制。")
         else:
+            self.http_srv.clear_rev_clipboard(student_ip)
             self.ctrl_sender.send("STOP_REVERSE_RC", [student_ip], repeat=2)
 
     def _handle_student_demo_toggle(self, demo_student_ip: str, enable: bool):

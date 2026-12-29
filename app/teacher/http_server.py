@@ -14,6 +14,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from common.clipboard_sync import MAX_CLIP_IMAGE_B64_LEN, normalize_clip_payload
 from common.protocol import get_app_root, get_config_path
 
 
@@ -150,6 +151,7 @@ class TeacherHttpServer:
         self._rev_conds: dict[str, threading.Condition] = {}  # ip -> Condition notified on new frame
         self._rev_input_qs: dict[str, queue.Queue] = {}  # ip -> Queue of input event dicts
         self._rev_audio_qs: dict[str, set[queue.Queue]] = {}  # ip -> set of PCM subscriber queues
+        self._rev_clipboards: dict[str, tuple[int, dict]] = {}  # ip -> (seq, normalized clip payload)
         self._server: Optional[ThreadingHTTPServer] = None
 
     def _get_mcp_engine(self):
@@ -285,6 +287,37 @@ class TeacherHttpServer:
                 q.put_nowait(evt)
             except Exception:
                 pass
+
+    def push_rev_clipboard(self, ip: str, payload: dict) -> int:
+        norm = normalize_clip_payload(payload)
+        if not ip or norm is None:
+            return 0
+        with self._rev_lock:
+            prev_seq = self._rev_clipboards.get(ip, (0, {}))[0]
+            seq = prev_seq + 1
+            self._rev_clipboards[ip] = (seq, norm)
+            return seq
+
+    def get_rev_clipboard(self, ip: str, since_hash: str = "", since_seq: int = -1) -> dict:
+        with self._rev_lock:
+            rec = self._rev_clipboards.get(ip)
+        if rec is None:
+            return {"ok": True, "changed": False, "seq": 0, "hash": ""}
+        seq, norm = rec
+        cur_h = str(norm.get("hash") or "")
+        if since_hash and cur_h == since_hash and (since_seq < 0 or seq == since_seq):
+            return {"ok": True, "changed": False, "seq": seq, "hash": cur_h}
+        out = dict(norm)
+        out["ok"] = True
+        out["changed"] = True
+        out["seq"] = seq
+        return out
+
+    def clear_rev_clipboard(self, ip: str) -> None:
+        if not ip:
+            return
+        with self._rev_lock:
+            self._rev_clipboards.pop(ip, None)
 
     def clear_stale_cast_commands(self, target_ip: Optional[str] = None) -> None:
         """Purge older START_CAST entries from the TCP command log so stopped/demoed students never replay stale casts."""
@@ -916,6 +949,24 @@ class TeacherHttpServer:
                         pass
                     return
 
+                if parsed.path == "/api/rev_clipboard":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = str(qs.get("ip", [""])[0] or "").strip()
+                    since_h = str(qs.get("since", [""])[0] or "").strip()
+                    try:
+                        since_seq = int(qs.get("since_seq", ["-1"])[0])
+                    except Exception:
+                        since_seq = -1
+                    res = parent.get_rev_clipboard(sip, since_h, since_seq) if sip else {"ok": True, "changed": False, "seq": 0, "hash": ""}
+                    data = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 if parsed.path == "/api/rev_input_poll":
                     qs = urllib.parse.parse_qs(parsed.query)
                     sip = qs.get("ip", [self.client_address[0]])[0]
@@ -1537,6 +1588,35 @@ class TeacherHttpServer:
                     self.send_header("Content-Length", str(len(ok_b)))
                     self.end_headers()
                     self.wfile.write(ok_b)
+                    return
+
+                if parsed.path == "/api/rev_clipboard":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    sip = str(qs.get("ip", [self.client_address[0]])[0] or "").strip()
+                    if length <= 0 or length > (MAX_CLIP_IMAGE_B64_LEN + 65536):
+                        self.send_response(413 if length > 0 else 400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    body = self.rfile.read(length)
+                    try:
+                        raw = json.loads(body.decode("utf-8"))
+                        seq = parent.push_rev_clipboard(sip, raw)
+                        if seq > 0:
+                            ok_b = json.dumps({"ok": True, "seq": seq}).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(ok_b)))
+                            self.end_headers()
+                            self.wfile.write(ok_b)
+                        else:
+                            self.send_response(400)
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                    except Exception:
+                        self.send_response(400)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
                     return
 
                 if parsed.path == "/api/rev_input":
