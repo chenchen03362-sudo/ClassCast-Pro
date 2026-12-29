@@ -22,8 +22,8 @@ APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, QTimer, Signal, QObject
-from PySide6.QtGui import QAction, QColor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal, QObject
+from PySide6.QtGui import QAction, QBrush, QColor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
 from common.chat_store import ChatHistoryStore
@@ -713,6 +714,106 @@ class StudentCard(QFrame):
         event.accept()
 
 
+def _make_toolbar_icon(kind: str, color: str = "#424245", size: int = 16, badge_dot: str = "") -> QIcon:
+    """Render crisp 2x HiDPI Apple-minimalist vector toolbar icons (strictly emoji-free)."""
+    dpr = 2
+    px = QPixmap(size * dpr, size * dpr)
+    px.setDevicePixelRatio(float(dpr))
+    px.fill(Qt.transparent)
+
+    p = QPainter(px)
+    p.setRenderHint(QPainter.Antialiasing, True)
+    c = QColor(color)
+    pen = QPen(c, 1.65, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.NoBrush)
+    s = float(size)
+
+    if kind == "chevron_down":
+        p.drawLine(QPointF(s * 0.24, s * 0.37), QPointF(s * 0.50, s * 0.65))
+        p.drawLine(QPointF(s * 0.50, s * 0.65), QPointF(s * 0.76, s * 0.37))
+    elif kind == "subbar_collapse":
+        # Top horizontal bar + upward chevron (collapse secondary toolbar)
+        p.drawLine(QPointF(s * 0.19, s * 0.23), QPointF(s * 0.81, s * 0.23))
+        p.drawLine(QPointF(s * 0.26, s * 0.72), QPointF(s * 0.50, s * 0.45))
+        p.drawLine(QPointF(s * 0.50, s * 0.45), QPointF(s * 0.74, s * 0.72))
+    elif kind == "subbar_expand":
+        # Top horizontal bar + downward chevron (expand secondary toolbar)
+        p.drawLine(QPointF(s * 0.19, s * 0.23), QPointF(s * 0.81, s * 0.23))
+        p.drawLine(QPointF(s * 0.26, s * 0.47), QPointF(s * 0.50, s * 0.74))
+        p.drawLine(QPointF(s * 0.50, s * 0.74), QPointF(s * 0.74, s * 0.47))
+    elif kind in ("sidebar_collapse", "sidebar_expand"):
+        # Apple SF Symbol sidebar.right: rounded window + vertical divider + shaded pane when visible
+        pen.setWidthF(1.45)
+        p.setPen(pen)
+        outer = QRectF(s * 0.11, s * 0.17, s * 0.78, s * 0.66)
+        div_x = s * 0.63
+        if kind == "sidebar_collapse":
+            fill_c = QColor(c)
+            fill_c.setAlpha(58)
+            p.save()
+            p.setClipRect(QRectF(div_x, outer.top(), outer.right() - div_x, outer.height()))
+            p.setBrush(QBrush(fill_c))
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(outer, 2.4, 2.4)
+            p.restore()
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(outer, 2.4, 2.4)
+        p.drawLine(QPointF(div_x, outer.top() + 0.5), QPointF(div_x, outer.bottom() - 0.5))
+    elif kind == "edge_right":
+        pen.setWidthF(1.5)
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.35, s * 0.22), QPointF(s * 0.67, s * 0.50))
+        p.drawLine(QPointF(s * 0.67, s * 0.50), QPointF(s * 0.35, s * 0.78))
+    elif kind == "edge_left":
+        pen.setWidthF(1.5)
+        p.setPen(pen)
+        p.drawLine(QPointF(s * 0.65, s * 0.22), QPointF(s * 0.33, s * 0.50))
+        p.drawLine(QPointF(s * 0.33, s * 0.50), QPointF(s * 0.65, s * 0.78))
+
+    if badge_dot:
+        p.setPen(QPen(QColor("#FFFFFF"), 1.2))
+        p.setBrush(QBrush(QColor(badge_dot)))
+        p.drawEllipse(QPointF(s - 3.1, 3.1), 2.5, 2.5)
+
+    p.end()
+    return QIcon(px)
+
+
+def _add_menu_section_label(menu: QMenu, title: str) -> None:
+    """Add a clean Apple-style muted section heading inside a QMenu."""
+    wa = QWidgetAction(menu)
+    lbl = QLabel(title)
+    lbl.setStyleSheet(
+        "color: #86868B; font-size: 11px; font-weight: 600; "
+        "padding: 4px 14px 2px 14px; background: transparent;"
+    )
+    wa.setDefaultWidget(lbl)
+    menu.addAction(wa)
+
+
+class _ChannelPillButton(QPushButton):
+    """Clickable Apple channel badge with crisp right-aligned dropdown chevron."""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self.setObjectName("ChannelPill")
+        self.setCursor(Qt.PointingHandCursor)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(QColor("#007AFF"), 1.45, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        cx = float(self.width()) - 12.0
+        cy = float(self.height()) / 2.0
+        p.drawLine(QPointF(cx - 3.2, cy - 1.5), QPointF(cx, cy + 1.8))
+        p.drawLine(QPointF(cx, cy + 1.8), QPointF(cx + 3.2, cy - 1.5))
+        p.end()
+
+
 class _HorizontalToolbarStrip(QScrollArea):
     """Frameless horizontal scroll strip with ZERO minimum width so the Teacher window can shrink
     all the way down to a compact floating monitor without stacking toolbars vertically.
@@ -1049,20 +1150,24 @@ class TeacherMainWindow(QMainWindow):
         brand.setObjectName("BrandTitle")
         bar1.addWidget(brand)
 
-        self.lbl_channel = QLabel(f"频道 {self.channel}")
-        self.lbl_channel.setObjectName("ChannelPill")
-        self.lbl_channel.setToolTip("当前教室频道（防止与其他班级串台，点击「设置」可切换）")
+        self.lbl_channel = _ChannelPillButton(f"频道 {self.channel}")
+        self.lbl_channel.setToolTip("点击快速切换教室频道（默认仅切换教师端，不改变其他班级学生）")
+        self.lbl_channel.clicked.connect(self._open_channel_menu)
         bar1.addWidget(self.lbl_channel)
 
         bar1.addWidget(self._make_divider())
 
-        self.cast_btn = QPushButton("开始 60帧投屏")
+        self.cast_btn = QPushButton("投屏")
         self.cast_btn.setObjectName("CastBtn")
+        self.cast_btn.setCursor(Qt.PointingHandCursor)
+        self.cast_btn.setToolTip("开始或停止 60FPS 高清屏幕广播投屏")
         self.cast_btn.clicked.connect(self._toggle_cast)
         bar1.addWidget(self.cast_btn)
 
-        self.rec_btn = QPushButton("开始录屏")
+        self.rec_btn = QPushButton("录屏")
         self.rec_btn.setObjectName("RecBtn")
+        self.rec_btn.setCursor(Qt.PointingHandCursor)
+        self.rec_btn.setToolTip("开始或停止高清课堂录屏")
         self.rec_btn.clicked.connect(self._toggle_record)
         bar1.addWidget(self.rec_btn)
 
@@ -1080,95 +1185,62 @@ class TeacherMainWindow(QMainWindow):
 
         bar1.addWidget(self._make_divider())
 
-        self.lock_btn = QPushButton("黑屏安静")
-        self.lock_btn.clicked.connect(self._lock_students)
-        bar1.addWidget(self.lock_btn)
-
-        self.unlock_btn = QPushButton("解除黑屏")
-        self.unlock_btn.clicked.connect(self._unlock_students)
-        bar1.addWidget(self.unlock_btn)
-
-        bar1.addWidget(self._make_divider())
-
         self.dist_btn = QPushButton("分发文件")
+        self.dist_btn.setCursor(Qt.PointingHandCursor)
         self.dist_btn.clicked.connect(self._distribute_files)
         bar1.addWidget(self.dist_btn)
 
         self.collect_btn = QPushButton("收集作业")
+        self.collect_btn.setCursor(Qt.PointingHandCursor)
         self.collect_btn.clicked.connect(self._collect_homework)
         bar1.addWidget(self.collect_btn)
 
-        self.remote_btn = QPushButton("远程控制")
-        self.remote_btn.clicked.connect(lambda _=False: self._open_remote_control())
-        bar1.addWidget(self.remote_btn)
-
-        bar1.addWidget(self._make_divider())
-
         self.checkin_btn = QPushButton("课堂签到")
+        self.checkin_btn.setCursor(Qt.PointingHandCursor)
         self.checkin_btn.setToolTip("发起限时课堂签到（默认 1 分钟），自动联动智麻一键签到浏览器插件勾选并提交考勤")
         self.checkin_btn.clicked.connect(self._open_checkin_dialog)
         bar1.addWidget(self.checkin_btn)
 
-        self.poll_btn = QPushButton("课堂投票")
-        self.poll_btn.setToolTip("向学生发起自定义单选/多选投票（支持默认与自定义预设）并实时查看统计")
-        self.poll_btn.clicked.connect(self._open_poll_dialog)
-        bar1.addWidget(self.poll_btn)
-
-        self.group_btn = QPushButton("随机分组")
-        self.group_btn.setToolTip("课堂临时作业随机分组（支持老师一键动画分组、学生转盘抽组，重启保持，随时解除）")
-        self.group_btn.clicked.connect(self._open_grouping_dialog)
-        bar1.addWidget(self.group_btn)
-
-        self.msg_btn = QPushButton("发消息")
-        self.msg_btn.setToolTip("向选中（或全班）学生发送置顶弹窗通知消息")
-        self.msg_btn.clicked.connect(lambda _=False: self._open_send_message())
-        bar1.addWidget(self.msg_btn)
-
-        self.url_btn = QPushButton("开网页/目录")
+        self.url_btn = QPushButton("开网页目录")
+        self.url_btn.setCursor(Qt.PointingHandCursor)
         self.url_btn.setToolTip("帮学生一键打开网页、本地文件夹、局域网共享或执行命令")
         self.url_btn.clicked.connect(lambda _=False: self._open_target_dialog())
         bar1.addWidget(self.url_btn)
 
-        bar1.addStretch()
-
-        self.wol_btn = QPushButton("远程开机")
-        self.wol_btn.setToolTip("通过局域网网络唤醒 (Wake-on-LAN) 一键开启离线学生电脑")
-        self.wol_btn.clicked.connect(self._open_wol_dialog)
-        bar1.addWidget(self.wol_btn)
-
-        self.power_btn = QPushButton("关机/重启")
-        self.power_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、定时静默开关机")
-        self.power_btn.clicked.connect(self._power_menu)
-        bar1.addWidget(self.power_btn)
+        # Collapsible dropdown holding secondary classroom controls, interactive tools & system ops
+        self._build_more_tools_menu()
+        self.btn_more_tools = QPushButton("")
+        self.btn_more_tools.setObjectName("MoreToolsBtn")
+        self.btn_more_tools.setFixedSize(32, 30)
+        self.btn_more_tools.setIconSize(QSize(15, 15))
+        self.btn_more_tools.setCursor(Qt.PointingHandCursor)
+        self.btn_more_tools.clicked.connect(self._open_more_tools_menu)
+        bar1.addWidget(self.btn_more_tools)
         self._refresh_power_btn_badge()
+        self._refresh_more_tools_badge()
 
-        self.upd_btn = QPushButton("更新学生端")
-        self.upd_btn.setToolTip("向选中（或全班）学生机一键推送最新学生端完整安装与开机自启")
-        self.upd_btn.clicked.connect(lambda _=False: self._push_student_update())
-        bar1.addWidget(self.upd_btn)
-
-        self.settings_btn = QPushButton("设置")
-        self.settings_btn.setToolTip("统一配置：班级频道、默认屏幕、作业与录屏设置、开机自启与防误报指引")
-        self.settings_btn.clicked.connect(self._open_unified_settings)
-        bar1.addWidget(self.settings_btn)
+        bar1.addStretch()
 
         self.top_strip.setWidget(top_inner)
         top_outer.addWidget(self.top_strip, 1)
 
-        # Always-reachable right-pinned view controls (never scrolled out even at 300px compact width!)
+        # Always-reachable right-pinned icon controls (never scrolled out even at 280px compact width!)
         top_outer.addWidget(self._make_divider())
 
-        self.btn_subbar_toggle = QPushButton("收起副栏" if self._subbar_visible else "展开副栏")
-        self.btn_subbar_toggle.setObjectName("GhostBtn")
+        self.btn_subbar_toggle = QPushButton("")
+        self.btn_subbar_toggle.setObjectName("ToolbarIconBtn")
+        self.btn_subbar_toggle.setFixedSize(30, 30)
+        self.btn_subbar_toggle.setIconSize(QSize(16, 16))
         self.btn_subbar_toggle.setCursor(Qt.PointingHandCursor)
-        self.btn_subbar_toggle.setToolTip("显示或隐藏第二排画质/声音/视图工具栏，让窗口进一步变小")
         self.btn_subbar_toggle.clicked.connect(self._toggle_subbar)
+        self._refresh_subbar_toggle_btn()
         top_outer.addWidget(self.btn_subbar_toggle)
 
-        self.btn_sidebar_toggle = QPushButton("隐藏边栏" if self._sidebar_visible else "显示边栏")
+        self.btn_sidebar_toggle = QPushButton("")
         self.btn_sidebar_toggle.setObjectName("SidebarToggleBtn")
+        self.btn_sidebar_toggle.setFixedHeight(30)
+        self.btn_sidebar_toggle.setIconSize(QSize(16, 16))
         self.btn_sidebar_toggle.setCursor(Qt.PointingHandCursor)
-        self.btn_sidebar_toggle.setToolTip("隐藏或展开右侧「教室动态 / 班级聊天」边栏 (快捷键 Ctrl+\\)")
         self.btn_sidebar_toggle.clicked.connect(self._toggle_sidebar)
         top_outer.addWidget(self.btn_sidebar_toggle)
 
@@ -1325,11 +1397,13 @@ class TeacherMainWindow(QMainWindow):
         self._sc_sidebar = QShortcut(QKeySequence("Ctrl+\\"), self)
         self._sc_sidebar.activated.connect(self._toggle_sidebar)
 
-        self.btn_sidebar_edge = QPushButton("›" if self._sidebar_visible else "‹")
+        self.btn_sidebar_edge = QPushButton("")
         self.btn_sidebar_edge.setObjectName("SidebarEdgeHandle")
         self.btn_sidebar_edge.setFixedWidth(12)
+        self.btn_sidebar_edge.setIconSize(QSize(10, 10))
         self.btn_sidebar_edge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
         self.btn_sidebar_edge.setCursor(Qt.PointingHandCursor)
+        self.btn_sidebar_edge.setIcon(_make_toolbar_icon("edge_right" if self._sidebar_visible else "edge_left", "#8E8E93", 10))
         self.btn_sidebar_edge.setToolTip("隐藏右侧边栏 (Ctrl+\\)" if self._sidebar_visible else "展开右侧边栏 (Ctrl+\\)")
         self.btn_sidebar_edge.clicked.connect(self._toggle_sidebar)
         body.addWidget(self.btn_sidebar_edge)
@@ -1482,6 +1556,250 @@ class TeacherMainWindow(QMainWindow):
         else:
             sb.setMaximumWidth(target_w)
 
+    def _build_more_tools_menu(self):
+        """Build the compact Apple dropdown menu containing all secondary toolbar actions."""
+        menu = QMenu(self)
+        menu.setStyleSheet(APPLE_MENU_STYLE)
+
+        _add_menu_section_label(menu, "课堂管控")
+        self.act_lock = QAction("黑屏安静", self)
+        self.act_lock.triggered.connect(lambda _=False: self._lock_students())
+        menu.addAction(self.act_lock)
+
+        self.act_unlock = QAction("解除黑屏", self)
+        self.act_unlock.triggered.connect(lambda _=False: self._unlock_students())
+        menu.addAction(self.act_unlock)
+
+        self.act_remote = QAction("远程控制", self)
+        self.act_remote.triggered.connect(lambda _=False: self._open_remote_control())
+        menu.addAction(self.act_remote)
+
+        menu.addSeparator()
+        _add_menu_section_label(menu, "课堂互动")
+        self.act_group = QAction("随机分组", self)
+        self.act_group.triggered.connect(lambda _=False: self._open_grouping_dialog())
+        menu.addAction(self.act_group)
+
+        self.act_poll = QAction("课堂投票", self)
+        self.act_poll.triggered.connect(lambda _=False: self._open_poll_dialog())
+        menu.addAction(self.act_poll)
+
+        self.act_msg = QAction("发消息", self)
+        self.act_msg.triggered.connect(lambda _=False: self._open_send_message())
+        menu.addAction(self.act_msg)
+
+        menu.addSeparator()
+        _add_menu_section_label(menu, "设备与系统")
+        self.act_wol = QAction("远程开机", self)
+        self.act_wol.triggered.connect(lambda _=False: self._open_wol_dialog())
+        menu.addAction(self.act_wol)
+
+        self.act_power = QAction("关机/重启", self)
+        self.act_power.triggered.connect(lambda _=False: self._power_menu())
+        menu.addAction(self.act_power)
+
+        self.act_upd = QAction("更新学生端", self)
+        self.act_upd.triggered.connect(lambda _=False: self._push_student_update())
+        menu.addAction(self.act_upd)
+
+        self.act_settings = QAction("设置", self)
+        self.act_settings.triggered.connect(lambda _=False: self._open_unified_settings())
+        menu.addAction(self.act_settings)
+
+        self.more_tools_menu = menu
+
+    def _open_more_tools_menu(self):
+        menu = getattr(self, "more_tools_menu", None)
+        btn = getattr(self, "btn_more_tools", None)
+        if menu is None or btn is None:
+            return
+        self._refresh_power_btn_badge()
+        self._refresh_more_tools_badge()
+        menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
+
+    def _refresh_more_tools_badge(self):
+        btn = getattr(self, "btn_more_tools", None)
+        if btn is None:
+            return
+        cfg = getattr(self, "cfg", None) or {}
+        grp_active = bool((cfg.get("active_grouping") or {}).get("active"))
+        scheds = cfg.get("power_schedules") or []
+        pwr_cnt = sum(1 for s in scheds if isinstance(s, dict) and s.get("enabled", True))
+        notes = []
+        if grp_active:
+            notes.append("当前有进行中的课堂分组")
+        if pwr_cnt > 0:
+            notes.append(f"已启用 {pwr_cnt} 条定时开关机")
+        dot = "#007AFF" if notes else ""
+        btn.setIcon(_make_toolbar_icon("chevron_down", "#1D1D1F", 15, badge_dot=dot))
+        base_tip = "更多功能：黑屏安静、解除黑屏、远程控制、随机分组、课堂投票、发消息、远程开机、关机/重启、更新学生端、设置"
+        btn.setToolTip(f"{base_tip}\n状态：{'；'.join(notes)}" if notes else base_tip)
+
+    def _build_channel_picker_menu(self) -> QMenu:
+        """Build an Apple-minimalist 4x8 quick channel switcher popover (Channels 1..32)."""
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #FFFFFF; border: 1px solid #D2D2D7; border-radius: 12px; padding: 8px; }"
+        )
+        host = QWidget(menu)
+        lay = QVBoxLayout(host)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(7)
+
+        hdr = QHBoxLayout()
+        hdr.setContentsMargins(0, 0, 0, 0)
+        lbl_t = QLabel("快速切换频道")
+        lbl_t.setStyleSheet("color: #1D1D1F; font-size: 12px; font-weight: 700;")
+        lbl_cur = QLabel(f"当前：频道 {self.channel}")
+        lbl_cur.setStyleSheet("color: #007AFF; font-size: 11px; font-weight: 600;")
+        hdr.addWidget(lbl_t)
+        hdr.addStretch()
+        hdr.addWidget(lbl_cur)
+        lay.addLayout(hdr)
+
+        known = (getattr(self, "cfg", None) or {}).get("known_students") or {}
+        ch_counts: dict[int, int] = {}
+        for ch in range(1, 33):
+            cnt = sum(1 for rec in known.values() if isinstance(rec, dict) and known_student_matches_channel(rec, ch))
+            if cnt > 0:
+                ch_counts[ch] = cnt
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(5)
+        grid.setVerticalSpacing(5)
+        channel_buttons: dict[int, QPushButton] = {}
+        for ch in range(1, 33):
+            btn = QPushButton(f"频道 {ch}")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFixedSize(62, 26)
+            mip = channel_to_multicast_ip(ch)
+            dev_cnt = ch_counts.get(ch, 0)
+            if ch == self.channel:
+                btn.setStyleSheet(
+                    "QPushButton { background: #007AFF; color: #FFFFFF; border: none; "
+                    "border-radius: 7px; font-size: 11px; font-weight: 700; padding: 0px; }"
+                )
+                btn.setToolTip(f"当前所在频道 {ch} ({mip})" + (f" · 已记录 {dev_cnt} 台设备" if dev_cnt else ""))
+            elif dev_cnt > 0:
+                btn.setStyleSheet(
+                    "QPushButton { background: #F0F7FF; color: #007AFF; border: 1px solid #99C7FF; "
+                    "border-radius: 7px; font-size: 11px; font-weight: 600; padding: 0px; }"
+                    "QPushButton:hover { background: #DCEBFF; }"
+                )
+                btn.setToolTip(f"切换至频道 {ch} ({mip}) · 已记录 {dev_cnt} 台设备")
+            else:
+                btn.setStyleSheet(
+                    "QPushButton { background: #FFFFFF; color: #1D1D1F; border: 1px solid #E5E5EA; "
+                    "border-radius: 7px; font-size: 11px; font-weight: 500; padding: 0px; }"
+                    "QPushButton:hover { background: #F2F2F7; border-color: #C7C7CC; }"
+                )
+                btn.setToolTip(f"切换至频道 {ch} ({mip})")
+            btn.clicked.connect(lambda _=False, _ch=ch, _m=menu: (_m.close(), self._switch_channel(_ch, sync_students=False)))
+            idx = ch - 1
+            grid.addWidget(btn, idx // 4, idx % 4)
+            channel_buttons[ch] = btn
+        lay.addLayout(grid)
+
+        sep = QFrame()
+        sep.setFrameShape(QFrame.HLine)
+        sep.setStyleSheet("background: #E5E5EA; max-height: 1px; border: none;")
+        lay.addWidget(sep)
+
+        ftr = QHBoxLayout()
+        ftr.setContentsMargins(0, 0, 0, 0)
+        lbl_hint = QLabel("仅切教师端，不串台")
+        lbl_hint.setStyleSheet("color: #86868B; font-size: 11px;")
+        btn_more = QPushButton("迁移学生/设置...")
+        btn_more.setCursor(Qt.PointingHandCursor)
+        btn_more.setStyleSheet(
+            "QPushButton { background: transparent; color: #007AFF; border: none; "
+            "font-size: 11px; font-weight: 600; padding: 2px 4px; }"
+            "QPushButton:hover { text-decoration: underline; }"
+        )
+        btn_more.clicked.connect(lambda _=False, _m=menu: (_m.close(), self._open_unified_settings()))
+        ftr.addWidget(lbl_hint)
+        ftr.addStretch()
+        ftr.addWidget(btn_more)
+        lay.addLayout(ftr)
+
+        wa = QWidgetAction(menu)
+        wa.setDefaultWidget(host)
+        menu.addAction(wa)
+        menu.channel_buttons = channel_buttons
+        return menu
+
+    def _open_channel_menu(self):
+        btn = getattr(self, "lbl_channel", None)
+        if btn is None:
+            return
+        menu = self._build_channel_picker_menu()
+        menu.exec(btn.mapToGlobal(QPoint(0, btn.height() + 4)))
+
+    def _switch_channel(self, new_ch: int, sync_students: bool = False) -> bool:
+        """Switch Teacher PC to a new channel (1..32) with strict per-channel student isolation."""
+        old_ch = int(getattr(self, "channel", 1) or 1)
+        target_ch = max(1, min(32, int(new_ch or 1)))
+        if target_ch == old_ch:
+            return False
+
+        self.cfg["channel"] = target_ch
+        if sync_students:
+            # Keep envelope channel=old_ch so students currently on old_ch accept it, and carry target_channel=target_ch!
+            self.ctrl_sender.send("SET_CHANNEL", ["ALL"], repeat=3, target_channel=target_ch)
+            # Also open an 8s HTTP heartbeat migration redirect for Wi-Fi students that missed UDP multicast!
+            self.http_srv.set_channel_redirect(old_ch, target_ch, duration=8.0)
+            # Move currently online students' known_students records to target_ch so they follow cleanly across restarts!
+            known = self.cfg.get("known_students") or {}
+            for _k, c in self.cards.items():
+                if c.online and c.mac and c.mac in known and isinstance(known[c.mac], dict):
+                    known[c.mac]["channel"] = target_ch
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+
+        self.channel = target_ch
+        if hasattr(self, "http_srv") and self.http_srv is not None:
+            self.http_srv.channel = target_ch
+            if hasattr(self.http_srv, "students"):
+                self.http_srv.students.clear()
+        if hasattr(self, "ctrl_sender") and self.ctrl_sender is not None:
+            self.ctrl_sender.set_channel(target_ch)
+        if hasattr(self, "lbl_channel") and self.lbl_channel is not None:
+            self.lbl_channel.setText(f"频道 {target_ch}")
+        self.setWindowTitle(f"ClassCast Pro 教师端 {APP_VERSION} [频道 {target_ch}] - 60FPS 高清教室系统")
+
+        # Clear old channel's student roster and load ONLY offline students belonging to target_ch
+        self.selected_ips.clear()
+        self._raised_hands.clear()
+        for card in list(self.cards.values()):
+            card.deleteLater()
+        self.cards.clear()
+        if hasattr(self, "_load_offline_cards_from_known"):
+            self._load_offline_cards_from_known()
+        if hasattr(self, "_relayout_cards"):
+            self._relayout_cards()
+        if hasattr(self, "_refresh_online_label"):
+            self._refresh_online_label()
+        if hasattr(self, "recorder") and hasattr(self, "media") and hasattr(self, "status_lbl"):
+            self._refresh_status_bar()
+        extra = "（已同步通知在线学生切换）" if sync_students else ""
+        if hasattr(self, "log_list"):
+            self._log(f"已切换至【频道 {target_ch}】({channel_to_multicast_ip(target_ch)}){extra}")
+        return True
+
+    def _refresh_subbar_toggle_btn(self):
+        vis = bool(getattr(self, "_subbar_visible", True))
+        btn = getattr(self, "btn_subbar_toggle", None)
+        if btn is None:
+            return
+        btn.setText("")
+        btn.setIcon(_make_toolbar_icon("subbar_collapse" if vis else "subbar_expand", "#424245", 16))
+        btn.setToolTip(
+            "收起副栏（隐藏画质/声音/视图工具栏）" if vis else "展开副栏（显示画质/声音/视图工具栏）"
+        )
+
     def _refresh_sidebar_toggle_btn(self):
         vis = bool(getattr(self, "_sidebar_visible", True))
         btn = getattr(self, "btn_sidebar_toggle", None)
@@ -1490,22 +1808,37 @@ class TeacherMainWindow(QMainWindow):
         unread = int(getattr(self, "_cc_unread_count", 0) or 0)
         if btn is not None:
             if vis:
-                btn.setText("隐藏边栏")
+                btn.setText("")
+                btn.setFixedWidth(30)
                 btn.setObjectName("SidebarToggleBtn")
+                btn.setIcon(_make_toolbar_icon("sidebar_collapse", "#424245", 16))
+                btn.setToolTip("隐藏右侧「教室动态 / 班级聊天」边栏 (Ctrl+\\)")
             else:
                 if req_cnt > 0:
-                    btn.setText(f"显示边栏 ({req_cnt}申请)")
+                    btn.setMinimumWidth(30)
+                    btn.setMaximumWidth(120)
+                    btn.setText(f"{req_cnt}申请")
                     btn.setObjectName("SidebarToggleBtnAlert")
+                    btn.setIcon(_make_toolbar_icon("sidebar_expand", "#007AFF", 16, badge_dot="#FF3B30"))
+                    btn.setToolTip(f"展开右侧边栏：{req_cnt} 条学生发言申请待审批 (Ctrl+\\)")
                 elif unread > 0:
-                    btn.setText(f"显示边栏 ({unread})")
+                    btn.setMinimumWidth(30)
+                    btn.setMaximumWidth(96)
+                    btn.setText(str(unread))
                     btn.setObjectName("SidebarToggleBtnAlert")
+                    btn.setIcon(_make_toolbar_icon("sidebar_expand", "#007AFF", 16, badge_dot="#007AFF"))
+                    btn.setToolTip(f"展开右侧边栏：{unread} 条未读班级消息 (Ctrl+\\)")
                 else:
-                    btn.setText("显示边栏")
+                    btn.setText("")
+                    btn.setFixedWidth(30)
                     btn.setObjectName("SidebarToggleBtn")
+                    btn.setIcon(_make_toolbar_icon("sidebar_expand", "#424245", 16))
+                    btn.setToolTip("展开右侧「教室动态 / 班级聊天」边栏 (Ctrl+\\)")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         if edge is not None:
-            edge.setText("›" if vis else "‹")
+            edge.setText("")
+            edge.setIcon(_make_toolbar_icon("edge_right" if vis else "edge_left", "#8E8E93", 10))
             edge.setToolTip("隐藏右侧边栏 (Ctrl+\\)" if vis else "展开右侧边栏 (Ctrl+\\)")
 
     def _set_sidebar_visible(self, visible: bool, persist: bool = True):
@@ -1539,8 +1872,7 @@ class TeacherMainWindow(QMainWindow):
         self._subbar_visible = vis
         if hasattr(self, "sub_bar") and self.sub_bar is not None:
             self.sub_bar.setVisible(vis)
-        if hasattr(self, "btn_subbar_toggle") and self.btn_subbar_toggle is not None:
-            self.btn_subbar_toggle.setText("收起副栏" if vis else "展开副栏")
+        self._refresh_subbar_toggle_btn()
         if persist and isinstance(getattr(self, "cfg", None), dict):
             self.cfg["subbar_visible"] = vis
             try:
@@ -2074,7 +2406,7 @@ class TeacherMainWindow(QMainWindow):
             if self.lbl_rec_badge.isVisible() or self.rec_pause_btn.isVisible():
                 self.lbl_rec_badge.setVisible(False)
                 self.rec_pause_btn.setVisible(False)
-                self.rec_btn.setText("开始录屏")
+                self.rec_btn.setText("录屏")
 
     def _toggle_record_pause(self):
         if not self.recorder.is_recording and not self._rec_paused:
@@ -2328,37 +2660,7 @@ class TeacherMainWindow(QMainWindow):
         # Apply channel switch
         new_ch = int(self.cfg.get("channel", old_ch))
         if new_ch != old_ch:
-            if dlg.sync_students_to_new_channel:
-                # Keep envelope channel=old_ch so students currently on old_ch accept it, and carry target_channel=new_ch!
-                self.ctrl_sender.send("SET_CHANNEL", ["ALL"], repeat=3, target_channel=new_ch)
-                # Also open an 8s HTTP heartbeat migration redirect for Wi-Fi students that missed UDP multicast!
-                self.http_srv.set_channel_redirect(old_ch, new_ch, duration=8.0)
-                # Move currently online students' known_students records to new_ch so they follow cleanly across restarts!
-                known = self.cfg.get("known_students") or {}
-                moved_known = False
-                for _k, c in self.cards.items():
-                    if c.online and c.mac and c.mac in known and isinstance(known[c.mac], dict):
-                        known[c.mac]["channel"] = new_ch
-                        moved_known = True
-                if moved_known:
-                    save_config(self.cfg)
-            self.channel = new_ch
-            self.http_srv.channel = new_ch
-            self.ctrl_sender.set_channel(new_ch)
-            self.lbl_channel.setText(f"频道 {new_ch}")
-            self.setWindowTitle(f"ClassCast Pro 教师端 {APP_VERSION} [频道 {new_ch}] - 60FPS 高清教室系统")
-            # Clear old channel's student roster and load ONLY offline students belonging to new_ch
-            self.http_srv.students.clear()
-            self.selected_ips.clear()
-            self._raised_hands.clear()
-            for card in list(self.cards.values()):
-                card.deleteLater()
-            self.cards.clear()
-            self._load_offline_cards_from_known()
-            self._relayout_cards()
-            self._refresh_online_label()
-            extra = "（已同步通知在线学生切换）" if dlg.sync_students_to_new_channel else ""
-            self._log(f"已切换至【频道 {new_ch}】({channel_to_multicast_ip(new_ch)}){extra}")
+            self._switch_channel(new_ch, sync_students=bool(dlg.sync_students_to_new_channel))
         else:
             q_lbl = RECORD_QUALITY_PRESETS.get(self.cfg.get("record_quality", "1080p_hd"), {}).get("label", "")
             r_fps = int(self.cfg.get("record_fps", 60))
@@ -2847,15 +3149,21 @@ class TeacherMainWindow(QMainWindow):
             gcount = max(2, int(st.get("group_count", len(gnames) or 4)))
             btn_lbl = f"分组中 ({gcount}组)"
 
-        if active:
-            self.group_btn.setText(btn_lbl)
-            self.group_btn.setStyleSheet(
-                "QPushButton { background: #EAF3FF; color: #007AFF; border: 1px solid #007AFF; font-weight: 600; }"
-                "QPushButton:hover { background: #D9EBFF; }"
-            )
-        else:
-            self.group_btn.setText("随机分组")
-            self.group_btn.setStyleSheet("")
+        act_grp = getattr(self, "act_group", None)
+        if act_grp is not None:
+            act_grp.setText(f"随机分组 ({btn_lbl})" if active else "随机分组")
+        grp_btn = getattr(self, "group_btn", None)
+        if grp_btn is not None:
+            if active:
+                grp_btn.setText(btn_lbl)
+                grp_btn.setStyleSheet(
+                    "QPushButton { background: #EAF3FF; color: #007AFF; border: 1px solid #007AFF; font-weight: 600; }"
+                    "QPushButton:hover { background: #D9EBFF; }"
+                )
+            else:
+                grp_btn.setText("随机分组")
+                grp_btn.setStyleSheet("")
+        self._refresh_more_tools_badge()
 
         for card in self.cards.values():
             if not active:
@@ -4363,13 +4671,13 @@ class TeacherMainWindow(QMainWindow):
 
     def _update_media_buttons(self):
         self.cast_btn.setProperty("active", "true" if self.media.is_casting else "false")
-        self.cast_btn.setText("停止投屏" if self.media.is_casting else "开始 60帧投屏")
+        self.cast_btn.setText("停止投屏" if self.media.is_casting else "投屏")
         self.cast_btn.style().unpolish(self.cast_btn)
         self.cast_btn.style().polish(self.cast_btn)
 
         rec_active = self.recorder.is_recording or self._rec_paused
         self.rec_btn.setProperty("active", "true" if rec_active else "false")
-        self.rec_btn.setText(f"停止录屏 {self._get_rec_elapsed_str()}" if rec_active else "开始录屏")
+        self.rec_btn.setText(f"停止录屏 {self._get_rec_elapsed_str()}" if rec_active else "录屏")
         self.rec_pause_btn.setVisible(rec_active)
         self.rec_pause_btn.setText("继续录屏" if self._rec_paused else "暂停录屏")
         self.lbl_rec_badge.setVisible(rec_active)
@@ -4964,23 +5272,27 @@ class TeacherMainWindow(QMainWindow):
         self._refresh_online_label()
 
     def _refresh_power_btn_badge(self):
-        if not hasattr(self, "power_btn"):
-            return
-        scheds = self.cfg.get("power_schedules") or []
+        scheds = (getattr(self, "cfg", None) or {}).get("power_schedules") or []
         active = [s for s in scheds if isinstance(s, dict) and s.get("enabled", True)]
-        if active:
-            self.power_btn.setText(f"关机/重启 ({len(active)})")
-            act_map = {"wake": "定时开机", "shutdown": "定时关机", "reboot": "定时重启"}
-            lines = [
-                f"- {s.get('time', '')} {act_map.get(s.get('action', ''), '定时')} ({s.get('scope_label', '全班学生机')})"
-                for s in active[:8]
-            ]
-            self.power_btn.setToolTip(
-                "支持立即关机/重启与定时静默开关机（学生端无任何显示）\n当前已启用定时任务：\n" + "\n".join(lines)
-            )
-        else:
-            self.power_btn.setText("关机/重启")
-            self.power_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、定时静默开关机")
+        act_pwr = getattr(self, "act_power", None)
+        if act_pwr is not None:
+            act_pwr.setText(f"关机/重启 ({len(active)}条定时)" if active else "关机/重启")
+        pwr_btn = getattr(self, "power_btn", None)
+        if pwr_btn is not None:
+            if active:
+                pwr_btn.setText(f"关机/重启 ({len(active)})")
+                act_map = {"wake": "定时开机", "shutdown": "定时关机", "reboot": "定时重启"}
+                lines = [
+                    f"- {s.get('time', '')} {act_map.get(s.get('action', ''), '定时')} ({s.get('scope_label', '全班学生机')})"
+                    for s in active[:8]
+                ]
+                pwr_btn.setToolTip(
+                    "支持立即关机/重启与定时静默开关机（学生端无任何显示）\n当前已启用定时任务：\n" + "\n".join(lines)
+                )
+            else:
+                pwr_btn.setText("关机/重启")
+                pwr_btn.setToolTip("支持立即关机/重启、10秒倒计时关机/重启、定时静默开关机")
+        self._refresh_more_tools_badge()
 
     def _save_power_schedules(self, schedules: list[dict]):
         self.cfg["power_schedules"] = list(schedules)

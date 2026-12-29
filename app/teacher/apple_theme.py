@@ -51,26 +51,55 @@ QScrollArea#ToolbarStrip QScrollBar::sub-page:horizontal {
     background: transparent;
     width: 0px;
 }
-QPushButton#SidebarToggleBtn {
-    background-color: #F2F2F7;
+QPushButton#ToolbarIconBtn {
+    background-color: transparent;
+    color: #424245;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 0px;
+}
+QPushButton#ToolbarIconBtn:hover {
+    background-color: #ECECF1;
+    border-color: #D2D2D7;
+}
+QPushButton#ToolbarIconBtn:pressed {
+    background-color: #E0E0E6;
+}
+QPushButton#MoreToolsBtn {
+    background-color: #F5F5F7;
     color: #1D1D1F;
     border: 1px solid #D2D2D7;
+    border-radius: 8px;
+    padding: 0px;
+}
+QPushButton#MoreToolsBtn:hover {
+    background-color: #E8E8ED;
+    border-color: #AEAEB2;
+}
+QPushButton#MoreToolsBtn:pressed {
+    background-color: #DCDCE2;
+}
+QPushButton#SidebarToggleBtn {
+    background-color: transparent;
+    color: #424245;
+    border: 1px solid transparent;
     border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 600;
+    padding: 0px;
 }
 QPushButton#SidebarToggleBtn:hover {
-    background-color: #E5E5EA;
-    border-color: #AEAEB2;
+    background-color: #ECECF1;
+    border-color: #D2D2D7;
+}
+QPushButton#SidebarToggleBtn:pressed {
+    background-color: #E0E0E6;
 }
 QPushButton#SidebarToggleBtnAlert {
     background-color: #EAF3FF;
     color: #007AFF;
     border: 1px solid #99C7FF;
     border-radius: 7px;
-    padding: 5px 10px;
-    font-size: 12px;
+    padding: 2px 7px;
+    font-size: 11px;
     font-weight: 700;
 }
 QPushButton#SidebarToggleBtnAlert:hover {
@@ -235,14 +264,22 @@ QLabel#BrandTitle {
     font-weight: 700;
     letter-spacing: -0.2px;
 }
-QLabel#ChannelPill {
+QPushButton#ChannelPill {
     background-color: #EAF3FF;
     color: #007AFF;
     border: 1px solid #C8E0FF;
     border-radius: 11px;
-    padding: 3px 11px;
+    padding: 3px 22px 3px 11px;
     font-size: 12px;
     font-weight: 600;
+    text-align: left;
+}
+QPushButton#ChannelPill:hover {
+    background-color: #D9EBFF;
+    border-color: #99C7FF;
+}
+QPushButton#ChannelPill:pressed {
+    background-color: #C8E0FF;
 }
 QLabel#RecTimerPill {
     background-color: #FFF0F0;
@@ -315,13 +352,13 @@ QPushButton:disabled {
     border-color: #E5E5EA;
 }
 
-/* Primary Hero Cast Button (Apple System Blue -> Red when active) */
+/* Primary Hero Cast Button (Apple System Blue -> Orange when active) */
 QPushButton#CastBtn {
     background-color: #007AFF;
     color: #FFFFFF;
     border: none;
     border-radius: 9px;
-    padding: 8px 16px;
+    padding: 7px 15px;
     font-size: 13px;
     font-weight: 600;
 }
@@ -332,32 +369,35 @@ QPushButton#CastBtn:pressed {
     background-color: #0055B8;
 }
 QPushButton#CastBtn[active="true"] {
-    background-color: #FF3B30;
+    background-color: #FF9500;
 }
 QPushButton#CastBtn[active="true"]:hover {
-    background-color: #E02B20;
+    background-color: #E08200;
 }
 
-/* Record Button */
+/* Primary Record Button (Apple System Red -> Deep Crimson when active) */
 QPushButton#RecBtn {
-    background-color: #F2F2F7;
-    color: #1D1D1F;
-    border: 1px solid #D2D2D7;
+    background-color: #FF3B30;
+    color: #FFFFFF;
+    border: none;
     border-radius: 9px;
-    padding: 8px 14px;
+    padding: 7px 15px;
     font-size: 13px;
     font-weight: 600;
 }
 QPushButton#RecBtn:hover {
-    background-color: #E5E5EA;
+    background-color: #E02B20;
+}
+QPushButton#RecBtn:pressed {
+    background-color: #C9241B;
 }
 QPushButton#RecBtn[active="true"] {
-    background-color: #FF9500;
+    background-color: #B91C1C;
     color: #FFFFFF;
-    border: none;
+    border: 1px solid #FCA5A5;
 }
 QPushButton#RecBtn[active="true"]:hover {
-    background-color: #E08200;
+    background-color: #991B1B;
 }
 
 /* Subtle Pill Toolbar Buttons */

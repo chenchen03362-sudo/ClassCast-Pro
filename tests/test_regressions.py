@@ -4564,44 +4564,50 @@ def test_49_compact_window_min_size_and_collapsible_sidebar():
             assert win.top_strip.minimumSizeHint().width() == 0
             assert win.sub_strip.minimumSizeHint().width() == 0
 
-            # 2) Toggle sidebar hidden -> hidden, persisted, edge handle flips, status bar shows online count
+            # 2) Toggle sidebar hidden -> hidden, persisted, pure icon buttons & edge handle update, status bar shows online count
             win.cards["10.0.0.1"] = MagicMock(online=True, ip="10.0.0.1", mac="AA:BB:CC:00:00:01")
             win._relayout_cards = MagicMock()
             win._toggle_sidebar()
             assert win._sidebar_visible is False
             assert win.sidebar.isHidden() is True
             assert win.cfg["sidebar_visible"] is False
-            assert win.btn_sidebar_toggle.text() == "显示边栏"
-            assert win.btn_sidebar_edge.text() == "‹"
+            assert win.btn_sidebar_toggle.text() == "" and not win.btn_sidebar_toggle.icon().isNull()
+            assert "展开" in win.btn_sidebar_toggle.toolTip()
+            assert win.btn_sidebar_edge.text() == "" and not win.btn_sidebar_edge.icon().isNull()
+            assert "展开" in win.btn_sidebar_edge.toolTip()
             assert "在线 1" in win.status_lbl.text()
 
-            # 3) Unread class chat while sidebar hidden -> '显示边栏 (1)' alert badge!
+            # 3) Unread class chat while sidebar hidden -> icon + compact numeric alert badge!
             win._append_teacher_class_chat_bubble = MagicMock()
             win._on_class_chat_received({"id": "m1", "text": "老师好"})
             assert win._cc_unread_count == 1
-            assert win.btn_sidebar_toggle.text() == "显示边栏 (1)"
+            assert win.btn_sidebar_toggle.text() == "1" and not win.btn_sidebar_toggle.icon().isNull()
             assert win.btn_sidebar_toggle.objectName() == "SidebarToggleBtnAlert"
 
             # Pending student quota request -> takes priority in hidden-sidebar alert badge!
             win._class_chat_requests["MAC:1"] = {"oid": "MAC:1", "name": "学生1"}
             win._refresh_sidebar_toggle_btn()
-            assert win.btn_sidebar_toggle.text() == "显示边栏 (1申请)"
+            assert win.btn_sidebar_toggle.text() == "1申请" and not win.btn_sidebar_toggle.icon().isNull()
 
-            # Expand sidebar again -> visible & persisted
+            # Expand sidebar again -> visible, persisted & pure icon restored
             win._toggle_sidebar()
             assert win._sidebar_visible is True and win.sidebar.isHidden() is False
             assert win.cfg["sidebar_visible"] is True
-            assert win.btn_sidebar_toggle.text() == "隐藏边栏"
-            assert win.btn_sidebar_edge.text() == "›"
+            assert win.btn_sidebar_toggle.text() == "" and not win.btn_sidebar_toggle.icon().isNull()
+            assert "隐藏" in win.btn_sidebar_toggle.toolTip()
+            assert win.btn_sidebar_edge.text() == "" and not win.btn_sidebar_edge.icon().isNull()
+            assert "隐藏" in win.btn_sidebar_edge.toolTip()
 
-            # 4) Sub-toolbar collapse & expand
+            # 4) Sub-toolbar collapse & expand (pure icon button)
             win._toggle_subbar()
             assert win._subbar_visible is False and win.sub_bar.isHidden() is True
-            assert win.btn_subbar_toggle.text() == "展开副栏"
+            assert win.btn_subbar_toggle.text() == "" and not win.btn_subbar_toggle.icon().isNull()
+            assert "展开副栏" in win.btn_subbar_toggle.toolTip()
             assert win.cfg["subbar_visible"] is False
             win._toggle_subbar()
             assert win._subbar_visible is True and win.sub_bar.isHidden() is False
-            assert win.btn_subbar_toggle.text() == "收起副栏"
+            assert win.btn_subbar_toggle.text() == "" and not win.btn_subbar_toggle.icon().isNull()
+            assert "收起副栏" in win.btn_subbar_toggle.toolTip()
         finally:
             win.hide()
             win.deleteLater()
@@ -5525,6 +5531,176 @@ def test_53_clipboard_files_folders_and_screenshot_formats():
     print("[PASS 53] Bidirectional clipboard files/folders (CF_HDROP streaming LAN+Wi-Fi), all-format screenshots & strict 403 lease enforcement verified")
 
 
+def test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles():
+    """Verify v7.46 ultra-clean top navigation bar redesign:
+    1) Exact primary button order & labels: ClassCast Pro -> clickable 频道 X -> 投屏 (blue) -> 录屏 (red)
+       -> 分发文件 -> 收集作业 -> 课堂签到 -> 开网页目录 -> down-arrow dropdown;
+    2) All remaining functions (黑屏安静, 解除黑屏, 远程控制, 随机分组, 课堂投票, 发消息, 远程开机,
+       关机/重启, 更新学生端, 设置) live cleanly inside the down-arrow dropdown with dynamic status badges;
+    3) Clicking 频道 X opens the 32-channel quick switcher; switching channels isolates students cleanly
+       without broadcasting SET_CHANNEL to other classes;
+    4) Sub-toolbar and right sidebar collapse controls use crisp painted vector icons (zero emojis).
+    """
+    from PySide6.QtWidgets import QMainWindow, QPushButton, QLabel
+    import common.protocol as proto
+    import teacher.apple_theme as theme
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+
+    # Verify QSS styling: CastBtn idle is blue (#007AFF), RecBtn idle is red (#FF3B30)
+    cast_css_idx = theme.APPLE_MAIN_STYLE.index("QPushButton#CastBtn {")
+    assert "#007AFF" in theme.APPLE_MAIN_STYLE[cast_css_idx : cast_css_idx + 120]
+    rec_css_idx = theme.APPLE_MAIN_STYLE.index("QPushButton#RecBtn {")
+    assert "#FF3B30" in theme.APPLE_MAIN_STYLE[rec_css_idx : rec_css_idx + 120]
+
+    win = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    QMainWindow.__init__(win)
+    win.cfg = dict(proto.DEFAULT_CONFIG)
+    win.cfg["teacher_ip"] = "192.168.1.0"
+    win.cfg["channel"] = 2
+    win.cfg["known_students"] = {
+        "AA:BB:CC:00:00:01": {"name": "一班学生", "ip": "192.168.0.10", "mac": "AA:BB:CC:00:00:01", "channel": 1},
+        "AA:BB:CC:00:00:02": {"name": "二班学生", "ip": "192.168.0.20", "mac": "AA:BB:CC:00:00:02", "channel": 2},
+        "AA:BB:CC:00:00:05": {"name": "五班学生", "ip": "192.168.0.50", "mac": "AA:BB:CC:00:00:05", "channel": 5},
+    }
+    win.channel = 2
+    win._canvas_zoom = 1.0
+    win._sidebar_visible = True
+    win._subbar_visible = True
+    win._sidebar_mode = "activity"
+    win._cc_unread_count = 0
+    win._class_chat_requests = {}
+    win._class_chat_seen_ids = set()
+    win._group_lock = threading.Lock()
+    win.class_chat_store = MagicMock(get_messages=lambda *_a, **_kw: [])
+    win.cards = {}
+    win.selected_ips = set()
+    win._raised_hands = set()
+    win._last_cast_stat = {}
+    win._last_rec_stat = {}
+    win._rec_paused = False
+    win._rec_paused_bytes = 0
+    win._rec_seg_index = 1
+    win._active_rec_mon_idx = 0
+    win._demo_student_ip = None
+    win.media = MagicMock(is_casting=False)
+    win.recorder = MagicMock(is_recording=False, current_record_bytes=0)
+    win.http_srv = MagicMock(channel=2, students={}, get_cast_net_stats=lambda: {"wired": 0, "wifi": 0, "mbps": 0.0})
+    win.ctrl_sender = MagicMock()
+    win._refresh_region_borders = MagicMock()
+    win._get_rec_elapsed_str = lambda: "00:01:05"
+    win._quitting = True
+
+    with patch.object(ta, "save_config", lambda _c: None):
+        ta.TeacherMainWindow._build_ui(win)
+        try:
+            # 1) Exact left-to-right widget order in top bar strip
+            top_lay = win.top_strip.widget().layout()
+            visible_items = []
+            for i in range(top_lay.count()):
+                w = top_lay.itemAt(i).widget()
+                if w is None or w.objectName() == "ToolbarDivider":
+                    continue
+                if isinstance(w, (QLabel, QPushButton)) and w not in (win.rec_pause_btn, win.lbl_rec_badge):
+                    visible_items.append(w)
+
+            expected_widgets = [
+                win.lbl_channel,
+                win.cast_btn,
+                win.rec_btn,
+                win.dist_btn,
+                win.collect_btn,
+                win.checkin_btn,
+                win.url_btn,
+                win.btn_more_tools,
+            ]
+            # First item is BrandTitle ("ClassCast Pro"), followed strictly by expected_widgets!
+            assert visible_items[0].text() == "ClassCast Pro"
+            assert visible_items[1:] == expected_widgets, (
+                f"Unexpected top bar order: {[getattr(w, 'text', lambda: '')() or w.objectName() for w in visible_items]}"
+            )
+
+            # Exact concise labels requested by user
+            assert isinstance(win.lbl_channel, QPushButton) and win.lbl_channel.text() == "频道 2"
+            assert win.cast_btn.text() == "投屏"
+            assert win.rec_btn.text() == "录屏"
+            assert win.dist_btn.text() == "分发文件"
+            assert win.collect_btn.text() == "收集作业"
+            assert win.checkin_btn.text() == "课堂签到"
+            assert win.url_btn.text() == "开网页目录"
+            assert win.btn_more_tools.text() == "" and not win.btn_more_tools.icon().isNull()
+
+            # Active/idle button text transitions preserve exact idle labels "投屏" & "录屏"
+            win.media.is_casting = True
+            win.recorder.is_recording = True
+            win._update_media_buttons()
+            assert win.cast_btn.text() == "停止投屏" and win.cast_btn.property("active") == "true"
+            assert win.rec_btn.text() == "停止录屏 00:01:05" and win.rec_btn.property("active") == "true"
+            win.media.is_casting = False
+            win.recorder.is_recording = False
+            win._update_media_buttons()
+            assert win.cast_btn.text() == "投屏" and win.cast_btn.property("active") == "false"
+            assert win.rec_btn.text() == "录屏" and win.rec_btn.property("active") == "false"
+
+            # 2) All remaining functions are cleanly tucked inside the down-arrow dropdown menu
+            action_texts = [a.text() for a in win.more_tools_menu.actions() if a.text()]
+            assert action_texts == [
+                "黑屏安静",
+                "解除黑屏",
+                "远程控制",
+                "随机分组",
+                "课堂投票",
+                "发消息",
+                "远程开机",
+                "关机/重启",
+                "更新学生端",
+                "设置",
+            ], f"Unexpected dropdown actions: {action_texts}"
+
+            # Dynamic badges update inside dropdown & tooltip without cluttering top bar
+            win.cfg["active_grouping"] = {"active": True, "mode": "teacher_auto", "group_count": 4, "assignments": {}}
+            win._refresh_group_ui()
+            assert "分组中" in win.act_group.text()
+            assert "课堂分组" in win.btn_more_tools.toolTip()
+
+            win.cfg["power_schedules"] = [{"time": "17:30", "action": "shutdown", "enabled": True}]
+            win._refresh_power_btn_badge()
+            assert "1条定时" in win.act_power.text()
+            assert "定时开关机" in win.btn_more_tools.toolTip()
+
+            # 3) Clickable 频道 pill -> 32-channel quick picker & clean isolated channel switching
+            ch_menu = win._build_channel_picker_menu()
+            assert len(ch_menu.channel_buttons) == 32
+            assert ch_menu.channel_buttons[2].text() == "频道 2"
+            assert "已记录 1 台设备" in ch_menu.channel_buttons[5].toolTip()
+
+            win._load_offline_cards_from_known = MagicMock()
+            win._relayout_cards = MagicMock()
+            win._refresh_online_label = MagicMock()
+            switched = win._switch_channel(5, sync_students=False)
+            assert switched is True
+            assert win.channel == 5 and win.cfg["channel"] == 5
+            assert win.http_srv.channel == 5
+            assert win.lbl_channel.text() == "频道 5"
+            assert "[频道 5]" in win.windowTitle()
+            assert "频道 5" in win.status_lbl.text()
+            win.ctrl_sender.set_channel.assert_called_with(5)
+            # Quick switching MUST NOT broadcast SET_CHANNEL to migrate other classes!
+            win.ctrl_sender.send.assert_not_called()
+
+            # 4) Pure vector icons on subbar & sidebar collapse buttons
+            assert win.btn_subbar_toggle.text() == "" and not win.btn_subbar_toggle.icon().isNull()
+            assert win.btn_sidebar_toggle.text() == "" and not win.btn_sidebar_toggle.icon().isNull()
+            assert win.btn_sidebar_edge.text() == "" and not win.btn_sidebar_edge.icon().isNull()
+            ch_menu.deleteLater()
+        finally:
+            win.hide()
+            win.deleteLater()
+
+    print("[PASS 54] Compact nav bar order, clickable 32-ch pill, blue 投屏/red 录屏, dropdown menu & icon toggles verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -5580,7 +5756,8 @@ def main():
     test_51_classroom_checkin_and_zhima_extension_bridge()
     test_52_multi_loopback_audio_and_live_cast_toggles()
     test_53_clipboard_files_folders_and_screenshot_formats()
-    print("\n=== ALL 53 REGRESSION TESTS PASSED (v7.45 FULLY VERIFIED) ===")
+    test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
+    print("\n=== ALL 54 REGRESSION TESTS PASSED (v7.46 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
