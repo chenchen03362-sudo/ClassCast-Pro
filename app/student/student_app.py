@@ -40,6 +40,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -3683,6 +3684,289 @@ class PollVoteDialog(QDialog):
             self.accept()
         else:
             self.btn_submit.setEnabled(True)
+            self.lbl_status.setText(msg)
+
+
+class StudentCheckInDialog(QDialog):
+    """Apple minimalist always-on-top classroom timed check-in popup on Student PC (v7.43)."""
+
+    checkin_done = Signal(bool, str, str)
+
+    SHADOW_PAD = 12
+
+    def __init__(
+        self,
+        session_id: str,
+        title: str,
+        duration_sec: int,
+        deadline_at: float,
+        checkin_url: str,
+        student_name: str,
+        student_ip: str,
+        student_mac: str,
+        student_note: str = "",
+        roster_names: list[str] | None = None,
+        on_name_confirmed=None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.session_id = str(session_id or "")
+        self.duration_sec = max(10, int(duration_sec or 60))
+        self.deadline_at = float(deadline_at or (time.time() + self.duration_sec))
+        self.checkin_url = str(checkin_url or "")
+        self.student_name = str(student_name or "")
+        self.student_ip = str(student_ip or "")
+        self.student_mac = str(student_mac or "")
+        self.student_note = str(student_note or "").strip()
+        self.roster_names = [str(x).strip() for x in (roster_names or []) if str(x).strip()]
+        self._on_name_confirmed = on_name_confirmed
+        self._signed = False
+        self._expired = False
+        self._drag_pos: QPoint | None = None
+
+        self.setWindowTitle(title or "课堂签到")
+        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(440)
+
+        outer = QVBoxLayout(self)
+        p = self.SHADOW_PAD
+        outer.setContentsMargins(p + 20, p + 18, p + 20, p + 18)
+        outer.setSpacing(12)
+
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        self.lbl_title = QLabel(title or "课堂签到")
+        self.lbl_title.setStyleSheet(
+            "font-size: 17px; font-weight: 700; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
+        hdr.addWidget(self.lbl_title, 1)
+
+        self.lbl_timer = QLabel("01:00")
+        self.lbl_timer.setStyleSheet(
+            "font-size: 17px; font-weight: 700; color: #007AFF; background: #EFF6FF; border-radius: 10px; padding: 3px 10px; font-family: 'Microsoft YaHei UI';"
+        )
+        hdr.addWidget(self.lbl_timer)
+
+        btn_x = QPushButton("×")
+        btn_x.setFixedSize(26, 26)
+        btn_x.setCursor(Qt.PointingHandCursor)
+        btn_x.setToolTip("关闭窗口")
+        btn_x.setStyleSheet(
+            "QPushButton { background: transparent; color: #8E8E93; border: none; border-radius: 13px; font-size: 17px; font-weight: 600; }"
+            "QPushButton:hover { background: #F2F2F7; color: #1D1D1F; }"
+        )
+        btn_x.clicked.connect(self.close)
+        hdr.addWidget(btn_x)
+        outer.addLayout(hdr)
+
+        self.prog = QProgressBar()
+        self.prog.setFixedHeight(6)
+        self.prog.setTextVisible(False)
+        self.prog.setRange(0, 100)
+        self.prog.setValue(100)
+        self.prog.setStyleSheet(
+            "QProgressBar { background: #E5E7EB; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #007AFF; border-radius: 3px; }"
+        )
+        outer.addWidget(self.prog)
+
+        self.lbl_hint = QLabel("请在倒计时结束前点击下方按钮完成本节课签到")
+        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint.setStyleSheet("font-size: 12.5px; color: #6E6E73; font-family: 'Microsoft YaHei UI'; background: transparent;")
+        outer.addWidget(self.lbl_hint)
+
+        # Smart name display / selector (1-click if note already matches; dropdown/input if unnamed PC)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(8)
+        lbl_nm = QLabel("签到姓名")
+        lbl_nm.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #3A3A3C; font-family: 'Microsoft YaHei UI'; background: transparent;")
+        name_row.addWidget(lbl_nm)
+
+        self.cmb_name = QComboBox()
+        self.cmb_name.setEditable(True)
+        self.cmb_name.setInsertPolicy(QComboBox.NoInsert)
+        self.cmb_name.setFixedHeight(32)
+        self.cmb_name.setStyleSheet(
+            "QComboBox { background: #F8FAFC; color: #1D1D1F; border: 1px solid #D1D5DB; border-radius: 8px; padding: 2px 10px; font-size: 13px; font-family: 'Microsoft YaHei UI'; }"
+            "QComboBox:focus { border-color: #007AFF; background: #FFFFFF; }"
+        )
+        if self.roster_names:
+            self.cmb_name.addItem("")
+            for rn in self.roster_names:
+                self.cmb_name.addItem(rn)
+        if self.student_note:
+            idx = self.cmb_name.findText(self.student_note)
+            if idx >= 0:
+                self.cmb_name.setCurrentIndex(idx)
+            else:
+                self.cmb_name.setEditText(self.student_note)
+        elif self.cmb_name.lineEdit() is not None:
+            self.cmb_name.lineEdit().setPlaceholderText(
+                "可选填真实姓名（已在名单可直接点签到）" if not self.roster_names else "请选择或输入你的真实姓名（选填）"
+            )
+        name_row.addWidget(self.cmb_name, 1)
+        outer.addLayout(name_row)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #007AFF; font-family: 'Microsoft YaHei UI'; background: transparent;")
+        outer.addWidget(self.lbl_status)
+
+        self.btn_checkin = QPushButton("立即签到")
+        self.btn_checkin.setDefault(True)
+        self.btn_checkin.setCursor(Qt.PointingHandCursor)
+        self.btn_checkin.setFixedHeight(44)
+        self.btn_checkin.setStyleSheet(
+            "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 11px; font-size: 15px; font-weight: 700; font-family: 'Microsoft YaHei UI'; }"
+            "QPushButton:hover { background: #0062CC; }"
+            "QPushButton:disabled { background: #D1D5DB; color: #6B7280; }"
+        )
+        self.btn_checkin.clicked.connect(self._submit_checkin)
+        outer.addWidget(self.btn_checkin)
+
+        self.checkin_done.connect(self._on_checkin_done)
+        self._tick_timer = QTimer(self)
+        self._tick_timer.setInterval(250)
+        self._tick_timer.timeout.connect(self._on_tick)
+        self._tick_timer.start()
+        self._on_tick()
+        self.adjustSize()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2.0), max(20.0, self.height() - pad * 2.0))
+        radius = 16.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 12))
+        p.drawRoundedRect(rect.adjusted(-3.0, 2.0, 3.0, 6.0), radius + 3.0, radius + 3.0)
+        p.setBrush(QColor(15, 23, 42, 20))
+        p.drawRoundedRect(rect.adjusted(-1.0, 0.5, 1.0, 3.0), radius + 1.0, radius + 1.0)
+        p.setBrush(QColor(255, 255, 255, 252))
+        border_col = QColor(52, 199, 89, 190) if self._signed else (QColor(255, 59, 48, 170) if self._expired else QColor(0, 122, 255, 150))
+        p.setPen(QPen(border_col, 1.4))
+        p.drawRoundedRect(rect, radius, radius)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def _on_tick(self):
+        if self._signed:
+            self._tick_timer.stop()
+            return
+        rem = max(0.0, self.deadline_at - time.time())
+        rem_i = int(math.ceil(rem))
+        self.lbl_timer.setText(f"{rem_i // 60:02d}:{rem_i % 60:02d}")
+        pct = max(0, min(100, int(round(rem * 100.0 / max(1, self.duration_sec)))))
+        self.prog.setValue(pct)
+        if rem <= 5.0:
+            col, bg = "#FF3B30", "#FEF2F2"
+        elif rem <= 15.0:
+            col, bg = "#D97706", "#FFFBEB"
+        else:
+            col, bg = "#007AFF", "#EFF6FF"
+        self.lbl_timer.setStyleSheet(
+            f"font-size: 17px; font-weight: 700; color: {col}; background: {bg}; border-radius: 10px; padding: 3px 10px; font-family: 'Microsoft YaHei UI';"
+        )
+        self.prog.setStyleSheet(
+            f"QProgressBar {{ background: #E5E7EB; border: none; border-radius: 3px; }}"
+            f"QProgressBar::chunk {{ background: {col}; border-radius: 3px; }}"
+        )
+        if rem <= 0.0 and not self._expired:
+            self.mark_expired()
+
+    def mark_expired(self):
+        if self._signed:
+            return
+        self._expired = True
+        self._tick_timer.stop()
+        self.lbl_timer.setText("00:00")
+        self.prog.setValue(0)
+        self.btn_checkin.setEnabled(False)
+        self.btn_checkin.setText("签到已结束")
+        self.lbl_status.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #DC2626; font-family: 'Microsoft YaHei UI'; background: transparent;")
+        self.lbl_status.setText("本次课堂签到倒计时已结束，如需补签请联系老师。")
+        self.update()
+
+    def _submit_checkin(self):
+        if self._signed or self._expired:
+            return
+        chosen = self.cmb_name.currentText().strip()[:32]
+        self.btn_checkin.setEnabled(False)
+        self.btn_checkin.setText("正在签到…")
+        self.lbl_status.setText("正在向教师端提交签到...")
+
+        def _worker():
+            try:
+                body = json.dumps(
+                    {
+                        "session_id": self.session_id,
+                        "ip": self.student_ip,
+                        "mac": self.student_mac,
+                        "name": self.student_name,
+                        "student_note": self.student_note,
+                        "chosen_name": chosen,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                req = urllib.request.Request(
+                    self.checkin_url,
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                raw = urllib.request.urlopen(req, timeout=5.0).read()
+                res = json.loads(raw.decode("utf-8")) if raw else {}
+                if isinstance(res, dict) and res.get("ok"):
+                    disp = str(res.get("matched_name") or res.get("display_name") or chosen or self.student_name)
+                    el = res.get("elapsed_sec")
+                    t_s = f" · 用时 {float(el):.1f} 秒" if isinstance(el, (int, float)) else ""
+                    self.checkin_done.emit(True, f"签到成功（已到：{disp}{t_s}）", chosen)
+                else:
+                    err = str((res or {}).get("error") or "签到未成功")
+                    self.checkin_done.emit(False, err, "")
+            except Exception as e:
+                self.checkin_done.emit(False, f"提交失败：{e}", "")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_checkin_done(self, ok: bool, msg: str, chosen: str):
+        if ok:
+            self._signed = True
+            self._tick_timer.stop()
+            self.btn_checkin.setEnabled(False)
+            self.btn_checkin.setText("已完成签到")
+            self.btn_checkin.setStyleSheet(
+                "QPushButton { background: #34C759; color: #FFFFFF; border: none; border-radius: 11px; font-size: 15px; font-weight: 700; font-family: 'Microsoft YaHei UI'; }"
+            )
+            self.lbl_status.setStyleSheet("font-size: 13px; font-weight: 700; color: #15803D; font-family: 'Microsoft YaHei UI'; background: transparent;")
+            self.lbl_status.setText(msg)
+            self.cmb_name.setEnabled(False)
+            if chosen and callable(self._on_name_confirmed):
+                try:
+                    self._on_name_confirmed(chosen)
+                except Exception:
+                    pass
+            self.update()
+            QTimer.singleShot(2200, self.accept)
+        else:
+            if not self._expired:
+                self.btn_checkin.setEnabled(True)
+                self.btn_checkin.setText("立即签到")
+            self.lbl_status.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #DC2626; font-family: 'Microsoft YaHei UI'; background: transparent;")
             self.lbl_status.setText(msg)
 
 
@@ -8158,6 +8442,7 @@ class StudentAgent:
         self._rev_rc_stop: threading.Event | None = None
         self._submit_dlg: HomeworkSubmitDialog | None = None
         self._poll_dlg: PollVoteDialog | None = None
+        self._checkin_dlg: StudentCheckInDialog | None = None
         self._chat_dlg: StudentChatDialog | None = None
         self._group_dlg: StudentGroupDrawDialog | None = None
         self._group_hub_dlg: StudentGroupHubDialog | None = None
@@ -8972,6 +9257,8 @@ class StudentAgent:
         if self._submit_dlg is not None and self._submit_dlg.isVisible():
             return True
         if self._poll_dlg is not None and self._poll_dlg.isVisible():
+            return True
+        if getattr(self, "_checkin_dlg", None) is not None and self._checkin_dlg.isVisible():
             return True
         if getattr(self, "_chat_dlg", None) is not None and self._chat_dlg.isVisible():
             return True
@@ -10044,6 +10331,63 @@ class StudentAgent:
                 self._msg_dlgs = [d for d in self._msg_dlgs if d.isVisible()]
                 self._msg_dlgs.append(dlg)
                 _bring_dialog_to_front(dlg)
+            return
+
+        if cmd == "START_CHECKIN":
+            sid = str(msg.get("session_id") or "")
+            title = str(msg.get("title") or "课堂签到")
+            dur = max(10, int(msg.get("duration_sec") or 60))
+            # Use relative remaining_sec so Student PC clock skew NEVER breaks the countdown!
+            rem_s = int(msg.get("remaining_sec") or 0)
+            if rem_s <= 0:
+                rem_s = dur
+            dl = time.time() + max(1, min(dur, rem_s))
+            checkin_url = str(msg.get("checkin_url") or f"{self.teacher_http}/api/student_checkin")
+            roster_names = list(msg.get("roster_names") or [])
+            if sid and rem_s > 0:
+                if self._checkin_dlg is not None and self._checkin_dlg.session_id == sid:
+                    _bring_dialog_to_front(self._checkin_dlg)
+                    return
+                self._demote_mpv_topmost()
+                if self._checkin_dlg is not None:
+                    try:
+                        self._checkin_dlg.close()
+                    except Exception:
+                        pass
+
+                def _save_chosen_name(nm: str):
+                    clean = str(nm or "").strip()[:32]
+                    if clean and clean != self.student_note:
+                        self.student_note = clean
+                        self.cfg["student_note"] = clean
+                        save_config(self.cfg)
+                        threading.Thread(target=self._push_heartbeat_soon, args=(0.15,), daemon=True).start()
+
+                dlg = StudentCheckInDialog(
+                    session_id=sid,
+                    title=title,
+                    duration_sec=dur,
+                    deadline_at=dl,
+                    checkin_url=checkin_url,
+                    student_name=self.computer_name,
+                    student_ip=self.my_ip,
+                    student_mac=self.mac_addr,
+                    student_note=self.student_note,
+                    roster_names=roster_names,
+                    on_name_confirmed=_save_chosen_name,
+                )
+                self._checkin_dlg = dlg
+                _bring_dialog_to_front(dlg)
+            return
+
+        if cmd == "STOP_CHECKIN":
+            sid = str(msg.get("session_id") or "")
+            if self._checkin_dlg is not None and (not sid or self._checkin_dlg.session_id == sid):
+                try:
+                    if not self._checkin_dlg._signed:
+                        self._checkin_dlg.mark_expired()
+                except Exception:
+                    pass
             return
 
         if cmd == "START_POLL":

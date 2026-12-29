@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>智麻一键签到 · ClassCast 联动</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/icon48.png" width="36" height="36" alt="">
+    <div>
+      <h1>智麻一键签到 v2.0</h1>
+      <p>支持一键已到 + ClassCast 限时签到自动提交</p>
+    </div>
+  </header>
+
+  <div id="cc-status-card" class="status-card" data-state="checking">
+    <span class="dot"></span>
+    <span id="cc-status-text">正在检测本机 ClassCast Pro 教师端…</span>
+  </div>
+
+  <ol>
+    <li>登录教学系统，进入教师首页并核对班级和上午／下午。</li>
+    <li>可在 ClassCast 教师端点<strong>课堂签到</strong>（默认限时 1 分钟），学生电脑点签到后自动勾选并提交。</li>
+    <li>也可直接在右侧“今日考勤”点<strong>一键已到</strong>或<strong>发起 1分钟课堂签到</strong>。</li>
+  </ol>
+
+  <div class="btn-row">
+    <a class="primary-link" href="http://cg.wangshijiaoyujituan.cn/" target="_blank" rel="noopener noreferrer">打开教学系统 ↗</a>
+    <button id="btn-trigger" type="button" class="secondary-btn" disabled>发起 1分钟签到</button>
+  </div>
+
+  <div class="cfg-row">
+    <label for="inp-url">教师端地址</label>
+    <input id="inp-url" type="text" value="http://127.0.0.1:12345" spellcheck="false">
+    <button id="btn-save" type="button">保存</button>
+  </div>
+  <p id="cc-tip" class="tip"></p>
+
+  <footer>仅处理当前考勤名单；系统锁定的请假状态严格保留。更新插件后请刷新教学页面。</footer>
+  <script src="popup.js"></script>
+</body>
+</html>

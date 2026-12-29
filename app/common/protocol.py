@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.42"
+APP_VERSION = "v7.43"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -144,6 +144,11 @@ DEFAULT_CONFIG = {
     "default_poll_preset_idx": 0,
     "active_grouping": {"active": False},
     "active_group_info": {},
+    "checkin_duration_sec": 60,
+    "checkin_unsigned_status": "迟到",
+    "checkin_auto_sync": True,
+    "checkin_auto_submit": True,
+    "checkin_name_map": {},
 }
 
 

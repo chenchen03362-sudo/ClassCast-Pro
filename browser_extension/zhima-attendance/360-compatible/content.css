@@ -1,0 +1,84 @@
+#zm-attendance-tools {
+  box-sizing: border-box;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid #c8e9fb;
+  border-radius: 10px;
+  background: #f2faff;
+  color: #364152;
+  font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+  line-height: 1.5;
+  text-align: left;
+}
+#zm-attendance-tools .zm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+#zm-attendance-tools .zm-btn-group,
+#zm-attendance-tools .zm-meta-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+#zm-attendance-tools .zm-fill,
+#zm-attendance-tools .zm-cc-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 36px;
+  margin: 0;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 7px;
+  font: 600 13px/1.4 "Microsoft YaHei", "PingFang SC", sans-serif;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+#zm-attendance-tools .zm-fill {
+  min-width: 104px;
+  background: #007abf;
+  color: #fff;
+}
+#zm-attendance-tools .zm-fill:hover:not(:disabled) { background: #00689f; }
+#zm-attendance-tools .zm-fill:focus-visible { outline: 3px solid #123d62; outline-offset: 2px; }
+#zm-attendance-tools .zm-fill:disabled { background: #d7e2e9; color: #536573; cursor: default; }
+#zm-attendance-tools .zm-cc-btn {
+  background: #0a84ff;
+  color: #fff;
+}
+#zm-attendance-tools .zm-cc-btn:hover:not(:disabled) { background: #0066d6; }
+#zm-attendance-tools .zm-cc-btn:disabled { background: #e2e8f0; color: #64748b; cursor: default; }
+#zm-attendance-tools .zm-cc-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: #e5e7eb;
+  color: #4b5563;
+}
+#zm-attendance-tools .zm-cc-pill[data-state="online"] {
+  background: #dcfce7;
+  color: #15803d;
+}
+#zm-attendance-tools .zm-cc-pill[data-state="active"] {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+#zm-attendance-tools .zm-count { font-size: 12px; white-space: nowrap; color: #4d6476; }
+#zm-attendance-tools #zm-attendance-message { margin: 8px 0 0; font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
+#zm-attendance-tools[data-tone="success"] { border-color: #bce2ca; background: #f1faf5; }
+#zm-attendance-tools[data-tone="success"] #zm-attendance-message { color: #226c42; }
+#zm-attendance-tools[data-tone="warning"] { border-color: #e9c47a; background: #fff9ed; }
+#zm-attendance-tools[data-tone="warning"] #zm-attendance-message { color: #805000; }
+@media (prefers-reduced-motion: reduce) {
+  #zm-attendance-tools .zm-fill,
+  #zm-attendance-tools .zm-cc-btn { transition: none; }
+}

@@ -53,6 +53,11 @@ from PySide6.QtWidgets import (
 )
 
 from common.chat_store import ChatHistoryStore
+from common.checkin_store import (
+    CheckInManager,
+    DEFAULT_CHECKIN_DURATION_SEC,
+    DEFAULT_UNSIGNED_STATUS,
+)
 from common.daily_archive import DailyClassroomArchive
 from common.platform_utils import IS_MAC, IS_WIN, SUBPROCESS_FLAGS, acquire_single_instance, open_path_in_os
 from common.protocol import (
@@ -73,6 +78,7 @@ from common.protocol import (
 from common.win_integration import get_app_icon_path
 from teacher.apple_theme import APPLE_MAIN_STYLE, APPLE_MENU_STYLE
 from teacher.dialogs import (
+    CheckInDialog,
     DistributeSelectDialog,
     FileTransferProgressDialog,
     FloatingHandRaisePopup,
@@ -115,6 +121,9 @@ class _UiSignals(QObject):
     group_state_changed = Signal(dict)
     class_chat_received = Signal(dict)
     class_chat_request_received = Signal(dict)
+    checkin_updated = Signal()
+    checkin_ext_trigger = Signal(dict)
+    checkin_ext_result = Signal(dict)
     media_stats = Signal(dict)
     media_stopped = Signal(str)
     media_recovered = Signal(str)
@@ -834,6 +843,9 @@ class TeacherMainWindow(QMainWindow):
         self.sig.group_state_changed.connect(self._on_group_state_changed)
         self.sig.class_chat_received.connect(self._on_class_chat_received)
         self.sig.class_chat_request_received.connect(self._on_class_chat_request_received)
+        self.sig.checkin_updated.connect(self._on_checkin_ui_updated)
+        self.sig.checkin_ext_trigger.connect(self._on_ext_trigger_checkin_ui)
+        self.sig.checkin_ext_result.connect(self._on_ext_checkin_result_ui)
         self.sig.media_stats.connect(self._on_media_stats)
         self.sig.media_stopped.connect(self._on_media_stopped)
         self.sig.media_recovered.connect(self._on_media_recovered)
@@ -860,6 +872,7 @@ class TeacherMainWindow(QMainWindow):
         self._raised_hands: set[str] = set()
         self._open_remote_dialogs: dict[str, RemoteControlDialog] = {}
         self._poll_dlg: PollDialog | None = None
+        self._checkin_dlg: CheckInDialog | None = None
         self._group_dlg: GroupingDialog | None = None
         self._group_lock = threading.Lock()
         self._group_synced_ips: set[str] = set()
@@ -891,6 +904,18 @@ class TeacherMainWindow(QMainWindow):
         self.homework_dir = Path(hw_dir_str) if hw_dir_str else (Path.home() / "Desktop" / "学生提交作业")
         self.homework_dir.mkdir(parents=True, exist_ok=True)
         self.daily_archive = DailyClassroomArchive()
+        self.checkin_mgr = CheckInManager(
+            name_map=self.cfg.get("checkin_name_map") if isinstance(self.cfg.get("checkin_name_map"), dict) else {},
+            on_persist_name_map=self._persist_checkin_name_map,
+        )
+        self.checkin_mgr.update_options(
+            unsigned_status=str(self.cfg.get("checkin_unsigned_status", DEFAULT_UNSIGNED_STATUS)),
+            auto_sync=bool(self.cfg.get("checkin_auto_sync", True)),
+            auto_submit=bool(self.cfg.get("checkin_auto_submit", True)),
+        )
+        self._checkin_timer = QTimer(self)
+        self._checkin_timer.setInterval(500)
+        self._checkin_timer.timeout.connect(self._on_checkin_timer_tick)
 
         self.http_srv = TeacherHttpServer(
             port=int(self.cfg["http_port"]),
@@ -905,6 +930,11 @@ class TeacherMainWindow(QMainWindow):
             on_group_chat=self._handle_http_group_chat,
             on_class_chat_apply=self._handle_http_class_chat_apply,
             get_group_session_id=self._get_active_group_session_id,
+            on_student_checkin=self._handle_http_student_checkin,
+            on_checkin_state=self._handle_http_checkin_state,
+            on_ext_checkin_bridge=self._handle_http_ext_checkin_bridge,
+            on_ext_checkin_result=self._handle_http_ext_checkin_result,
+            on_ext_trigger_checkin=self._handle_http_ext_trigger_checkin,
             upload_dir=self.homework_dir,
             channel=self.channel,
             teacher_ip=self.cfg["teacher_ip"],
@@ -1073,6 +1103,11 @@ class TeacherMainWindow(QMainWindow):
         bar1.addWidget(self.remote_btn)
 
         bar1.addWidget(self._make_divider())
+
+        self.checkin_btn = QPushButton("课堂签到")
+        self.checkin_btn.setToolTip("发起限时课堂签到（默认 1 分钟），自动联动智麻一键签到浏览器插件勾选并提交考勤")
+        self.checkin_btn.clicked.connect(self._open_checkin_dialog)
+        bar1.addWidget(self.checkin_btn)
 
         self.poll_btn = QPushButton("课堂投票")
         self.poll_btn.setToolTip("向学生发起自定义单选/多选投票（支持默认与自定义预设）并实时查看统计")
@@ -2436,6 +2471,252 @@ class TeacherMainWindow(QMainWindow):
     def _on_poll_vote(self, vote: dict):
         if self._poll_dlg is not None:
             self._poll_dlg.record_vote(vote)
+
+    # ---- Classroom Timed Check-In & Zhima Attendance Extension Bridge (v7.43) ----
+    def _persist_checkin_name_map(self, name_map: dict[str, str]):
+        self.cfg["checkin_name_map"] = dict(name_map)
+        save_config(self.cfg)
+
+    def _collect_online_students_for_checkin(self) -> list[dict]:
+        aliases = self.cfg.get("student_aliases") if isinstance(self.cfg.get("student_aliases"), dict) else {}
+        out: list[dict] = []
+        for k, card in list(self.cards.items()):
+            if not card.online:
+                continue
+            ip = str(getattr(card, "ip", "") or "")
+            mac = str(getattr(card, "mac", "") or "").upper()
+            t_rem = str(
+                getattr(card, "teacher_remark", "")
+                or (aliases.get(mac) if mac else "")
+                or aliases.get(ip)
+                or ""
+            ).strip()
+            out.append(
+                {
+                    "ip": ip,
+                    "mac": mac,
+                    "name": str(getattr(card, "raw_name", "") or getattr(card, "student_name", "") or ip),
+                    "teacher_remark": t_rem,
+                    "student_note": str(getattr(card, "student_note", "") or "").strip(),
+                }
+            )
+        return out
+
+    def _lookup_student_info_for_checkin(self, ip: str, mac: str) -> dict:
+        aliases = self.cfg.get("student_aliases") if isinstance(self.cfg.get("student_aliases"), dict) else {}
+        mac_u = str(mac or "").strip().upper()
+        ip_s = str(ip or "").strip()
+        for card in list(self.cards.values()):
+            c_mac = str(getattr(card, "mac", "") or "").upper()
+            c_ip = str(getattr(card, "ip", "") or "")
+            if (mac_u and c_mac == mac_u) or (ip_s and c_ip == ip_s):
+                t_rem = str(
+                    getattr(card, "teacher_remark", "")
+                    or (aliases.get(c_mac) if c_mac else "")
+                    or aliases.get(c_ip)
+                    or ""
+                ).strip()
+                return {
+                    "ip": c_ip or ip_s,
+                    "mac": c_mac or mac_u,
+                    "name": str(getattr(card, "raw_name", "") or getattr(card, "student_name", "") or ip_s),
+                    "teacher_remark": t_rem,
+                    "student_note": str(getattr(card, "student_note", "") or "").strip(),
+                }
+        known = self.cfg.get("known_students") if isinstance(self.cfg.get("known_students"), dict) else {}
+        rec = known.get(mac_u) if mac_u else None
+        if not isinstance(rec, dict) and ip_s:
+            for r in known.values():
+                if isinstance(r, dict) and str(r.get("ip") or "") == ip_s:
+                    rec = r
+                    break
+        rec = rec if isinstance(rec, dict) else {}
+        t_rem = str((aliases.get(mac_u) if mac_u else "") or aliases.get(ip_s) or "").strip()
+        return {
+            "ip": ip_s,
+            "mac": mac_u,
+            "name": str(rec.get("name") or ip_s),
+            "teacher_remark": t_rem,
+            "student_note": str(rec.get("student_note") or "").strip(),
+        }
+
+    def _handle_http_student_checkin(self, req: dict) -> dict:
+        info = self._lookup_student_info_for_checkin(str(req.get("ip") or ""), str(req.get("mac") or ""))
+        res = self.checkin_mgr.record_student_checkin(req, known_student_info=info)
+        self.sig.checkin_updated.emit()
+        return res
+
+    def _handle_http_checkin_state(self, _req: dict) -> dict:
+        return self.checkin_mgr.get_student_poll_state()
+
+    def _handle_http_ext_checkin_bridge(self, req: dict) -> dict:
+        res = self.checkin_mgr.handle_extension_bridge(req)
+        self.sig.checkin_updated.emit()
+        return res
+
+    def _handle_http_ext_checkin_result(self, req: dict) -> dict:
+        res = self.checkin_mgr.handle_extension_result(req)
+        self.sig.checkin_ext_result.emit(res.get("result") or {})
+        self.sig.checkin_updated.emit()
+        return res
+
+    def _handle_http_ext_trigger_checkin(self, req: dict) -> dict:
+        if self.checkin_mgr.get_state_snapshot().get("active"):
+            return {"ok": False, "error": "当前已有签到正在进行中", "session": self.checkin_mgr.get_state_snapshot()}
+        dur = max(10, min(600, int(req.get("duration_sec") or self.cfg.get("checkin_duration_sec", DEFAULT_CHECKIN_DURATION_SEC))))
+        un_st = str(req.get("unsigned_status") if "unsigned_status" in req else self.cfg.get("checkin_unsigned_status", DEFAULT_UNSIGNED_STATUS))
+        auto_sync = bool(req.get("auto_sync", self.cfg.get("checkin_auto_sync", True)))
+        auto_sub = bool(req.get("auto_submit", self.cfg.get("checkin_auto_submit", True)))
+        snap = self.checkin_mgr.start_session(
+            duration_sec=dur,
+            unsigned_status=un_st,
+            auto_sync=auto_sync,
+            auto_submit=auto_sub,
+        )
+        self.sig.checkin_ext_trigger.emit(snap)
+        return {"ok": True, "session": snap}
+
+    def _on_checkin_options_changed(self, duration_sec: int, unsigned_status: str, auto_sync: bool, auto_submit: bool):
+        self.cfg["checkin_duration_sec"] = int(duration_sec)
+        self.cfg["checkin_unsigned_status"] = str(unsigned_status)
+        self.cfg["checkin_auto_sync"] = bool(auto_sync)
+        self.cfg["checkin_auto_submit"] = bool(auto_submit)
+        save_config(self.cfg)
+
+    def _broadcast_start_checkin(self, snap: dict):
+        checkin_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/student_checkin"
+        self.ctrl_sender.send(
+            "START_CHECKIN",
+            ["ALL"],
+            repeat=3,
+            session_id=snap["session_id"],
+            title=snap["title"],
+            duration_sec=int(snap["duration_sec"]),
+            remaining_sec=int(snap.get("remaining_sec") or snap["duration_sec"]),
+            deadline_at=float(snap["deadline_at"]),
+            checkin_url=checkin_url,
+            roster_names=list(snap.get("roster_names") or []),
+        )
+        if not self._checkin_timer.isActive():
+            self._checkin_timer.start()
+        self._refresh_checkin_toolbar_btn()
+        dur = int(snap["duration_sec"])
+        dur_lbl = f"{dur // 60}分钟" if dur % 60 == 0 else f"{dur}秒"
+        un_lbl = snap.get("unsigned_status") or "留空"
+        sub_lbl = "自动提交智麻" if snap.get("auto_submit") else "不自动提交"
+        self._log(f"已向全班发起课堂签到（限时 {dur_lbl} · 未签默认：{un_lbl} · {sub_lbl}）。")
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record(
+                "checkin",
+                {
+                    "event": "start",
+                    "session_id": snap["session_id"],
+                    "duration_sec": dur,
+                    "unsigned_status": un_lbl,
+                    "auto_submit": bool(snap.get("auto_submit")),
+                    "roster_total": int(snap.get("roster_total") or 0),
+                },
+            )
+
+    def _start_checkin_session(self, duration_sec: int, unsigned_status: str, auto_sync: bool, auto_submit: bool):
+        self._on_checkin_options_changed(duration_sec, unsigned_status, auto_sync, auto_submit)
+        snap = self.checkin_mgr.start_session(
+            duration_sec=duration_sec,
+            unsigned_status=unsigned_status,
+            auto_sync=auto_sync,
+            auto_submit=auto_submit,
+        )
+        self._broadcast_start_checkin(snap)
+
+    def _on_ext_trigger_checkin_ui(self, snap: dict):
+        self._broadcast_start_checkin(snap)
+        if self._checkin_dlg is not None and self._checkin_dlg.isVisible():
+            self._checkin_dlg.refresh_ui()
+
+    def _finish_checkin_session(self, force_submit: bool | None = None):
+        if self._checkin_timer.isActive():
+            self._checkin_timer.stop()
+        res = self.checkin_mgr.finish_session(trigger_sync=True, force_submit=force_submit)
+        snap = res["snapshot"]
+        self.ctrl_sender.send("STOP_CHECKIN", ["ALL"], repeat=2, session_id=snap["session_id"])
+        self._refresh_checkin_toolbar_btn()
+        self._log(
+            f"课堂签到已结束：共 {snap['signed_count']} 人完成签到。"
+            + (f" {snap['last_sync_note']}" if snap.get("last_sync_note") else "")
+        )
+        if hasattr(self, "daily_archive"):
+            self.daily_archive.record(
+                "checkin",
+                {
+                    "event": "finish",
+                    "session_id": snap["session_id"],
+                    "signed_count": int(snap["signed_count"]),
+                    "roster_total": int(snap["roster_total"]),
+                    "stats": dict(snap.get("stats") or {}),
+                },
+            )
+        if self._checkin_dlg is not None and self._checkin_dlg.isVisible():
+            self._checkin_dlg.refresh_ui()
+
+    def _manual_sync_zhima(self, auto_submit: bool):
+        res = self.checkin_mgr.queue_zhima_sync(
+            auto_submit=auto_submit,
+            include_unsigned=True,
+            force_submit=auto_submit,
+            reason="manual_submit" if auto_submit else "manual_fill",
+        )
+        if res.get("note"):
+            self._log(f"[智麻联动] {res['note']}")
+        if self._checkin_dlg is not None and self._checkin_dlg.isVisible():
+            self._checkin_dlg.refresh_ui()
+
+    def _on_checkin_timer_tick(self):
+        snap = self.checkin_mgr.get_state_snapshot()
+        if not snap["active"]:
+            if self._checkin_timer.isActive():
+                self._checkin_timer.stop()
+            self._refresh_checkin_toolbar_btn()
+            return
+        self._refresh_checkin_toolbar_btn()
+        if snap["remaining_sec"] <= 0:
+            self._finish_checkin_session()
+
+    def _refresh_checkin_toolbar_btn(self):
+        if not hasattr(self, "checkin_btn"):
+            return
+        snap = self.checkin_mgr.get_state_snapshot()
+        if snap["active"]:
+            rem = int(snap["remaining_sec"])
+            self.checkin_btn.setText(f"签到中 {rem // 60:02d}:{rem % 60:02d} ({snap['signed_count']})")
+        else:
+            self.checkin_btn.setText("课堂签到")
+
+    def _on_checkin_ui_updated(self):
+        self._refresh_checkin_toolbar_btn()
+        if self._checkin_dlg is not None and self._checkin_dlg.isVisible():
+            self._checkin_dlg.refresh_ui()
+
+    def _on_ext_checkin_result_ui(self, res: dict):
+        msg = str(res.get("message") or "").strip()
+        if msg:
+            self._log(f"[智麻考勤] {msg}")
+
+    def _open_checkin_dialog(self):
+        if self._checkin_dlg is None:
+            self._checkin_dlg = CheckInDialog(
+                self.checkin_mgr,
+                self._collect_online_students_for_checkin,
+                self._start_checkin_session,
+                self._finish_checkin_session,
+                self._manual_sync_zhima,
+                on_options_changed_cb=self._on_checkin_options_changed,
+                cfg=self.cfg,
+                parent=self,
+            )
+        self._checkin_dlg.refresh_ui()
+        self._checkin_dlg.show()
+        self._checkin_dlg.raise_()
+        self._checkin_dlg.activateWindow()
 
     # ---- Temporary Homework Random Grouping (Auto-Shuffle + Student Wheel Draw, Persisted Across Restarts) ----
     def _get_active_group_session_id(self) -> str:

@@ -1,16 +1,19 @@
 import copy
+import csv
 import math
 import os
 import random
 import sys
 import time
 import uuid
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTime, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -20,6 +23,7 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -33,9 +37,17 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
     QTimeEdit,
     QVBoxLayout,
     QWidget,
+)
+
+from common.checkin_store import (
+    DEFAULT_CHECKIN_DURATION_SEC,
+    DEFAULT_UNSIGNED_STATUS,
+    ZHIMA_ATTENDANCE_URL,
 )
 
 from common.daily_archive import get_default_notes_dir
@@ -3722,3 +3734,460 @@ class RegionBorderOverlay(QWidget):
         p.setBrush(Qt.NoBrush)
         half = self.BORDER_W / 2.0 + 0.5
         p.drawRect(QRectF(half, half, max(10.0, self.width() - half * 2.0), max(10.0, self.height() - half * 2.0)))
+
+
+class CheckInDialog(QDialog):
+    """课堂限时签到与智麻考勤联动对话框（无 Emoji、Apple 极简风）。"""
+
+    _UNSIGNED_CHOICES = [
+        ("迟到（默认）", "迟到"),
+        ("旷课", "旷课"),
+        ("早退", "早退"),
+        ("留空不选", ""),
+    ]
+    _ROW_OVERRIDE_CHOICES = [
+        ("自动", "__AUTO__"),
+        ("已到", "已到"),
+        ("迟到", "迟到"),
+        ("旷课", "旷课"),
+        ("早退", "早退"),
+        ("留空", ""),
+    ]
+
+    def __init__(
+        self,
+        checkin_mgr,
+        get_online_students_cb,
+        on_start_cb,
+        on_finish_cb,
+        on_manual_sync_cb,
+        on_options_changed_cb=None,
+        cfg: dict | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.mgr = checkin_mgr
+        self._get_online_students = get_online_students_cb
+        self._on_start = on_start_cb
+        self._on_finish = on_finish_cb
+        self._on_manual_sync = on_manual_sync_cb
+        self._on_options_changed = on_options_changed_cb
+        self.cfg = cfg if isinstance(cfg, dict) else {}
+        self._rebuilding_table = False
+
+        self.setWindowTitle("课堂签到 · 智麻联动")
+        self.resize(820, 620)
+        self.setMinimumSize(640, 480)
+        self.setStyleSheet(DARK_DIALOG_STYLE)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        # 1. Header: Title + Live Zhima Extension Bridge Status
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        lbl_title = QLabel("课堂限时签到 · 智麻考勤自动联动")
+        lbl_title.setStyleSheet("font-size: 16px; font-weight: 700; color: #1D1D1F;")
+        lbl_sub = QLabel("发起后全班学生电脑弹出签到窗口；倒计时结束自动按结果回填智麻考勤并提交（系统请假严格保留）")
+        lbl_sub.setStyleSheet("font-size: 12px; color: #6E6E73;")
+        title_col.addWidget(lbl_title)
+        title_col.addWidget(lbl_sub)
+        hdr.addLayout(title_col, 1)
+
+        self.lbl_ext_pill = QLabel("智麻网页未连接")
+        self.lbl_ext_pill.setStyleSheet(
+            "background: #F2F2F7; color: #6E6E73; border-radius: 12px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
+        )
+        hdr.addWidget(self.lbl_ext_pill)
+
+        self.btn_open_zhima = QPushButton("打开智麻网页")
+        self.btn_open_zhima.setCursor(Qt.PointingHandCursor)
+        self.btn_open_zhima.setToolTip("在浏览器打开智麻教学系统首页（需安装并刷新智麻一键签到 v2.0 插件）")
+        self.btn_open_zhima.clicked.connect(lambda: webbrowser.open(ZHIMA_ATTENDANCE_URL))
+        hdr.addWidget(self.btn_open_zhima)
+        root.addLayout(hdr)
+
+        # 2. Settings & Launch Card
+        ctrl_card = QFrame()
+        ctrl_card.setStyleSheet(
+            "QFrame { background: #FFFFFF; border: 1px solid #E5E5EA; border-radius: 12px; }"
+            "QLabel { border: none; background: transparent; }"
+            "QCheckBox { border: none; background: transparent; }"
+        )
+        ctrl_lay = QVBoxLayout(ctrl_card)
+        ctrl_lay.setContentsMargins(14, 12, 14, 12)
+        ctrl_lay.setSpacing(10)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        lbl_dur = QLabel("签到限时")
+        lbl_dur.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #1D1D1F;")
+        row1.addWidget(lbl_dur)
+
+        self.spn_duration = QSpinBox()
+        self.spn_duration.setRange(10, 600)
+        self.spn_duration.setSuffix(" 秒")
+        init_dur = max(10, min(600, int(self.cfg.get("checkin_duration_sec", DEFAULT_CHECKIN_DURATION_SEC))))
+        self.spn_duration.setValue(init_dur)
+        self.spn_duration.setFixedWidth(92)
+        row1.addWidget(self.spn_duration)
+
+        for label, secs in (("30秒", 30), ("1分钟", 60), ("2分钟", 120), ("3分钟", 180)):
+            b = QPushButton(label)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(28)
+            b.setStyleSheet(
+                "QPushButton { background: #F2F2F7; color: #1D1D1F; border: none; border-radius: 7px; padding: 2px 9px; font-size: 12px; }"
+                "QPushButton:hover { background: #E5E5EA; }"
+            )
+            b.clicked.connect(lambda _=False, s=secs: self.spn_duration.setValue(s))
+            row1.addWidget(b)
+
+        row1.addSpacing(10)
+        lbl_un = QLabel("未签到默认填")
+        lbl_un.setStyleSheet("font-size: 12.5px; font-weight: 600; color: #1D1D1F;")
+        row1.addWidget(lbl_un)
+
+        self.cmb_unsigned = QComboBox()
+        for disp, val in self._UNSIGNED_CHOICES:
+            self.cmb_unsigned.addItem(disp, val)
+        init_un = str(self.cfg.get("checkin_unsigned_status", DEFAULT_UNSIGNED_STATUS))
+        idx_un = next((i for i, (_, v) in enumerate(self._UNSIGNED_CHOICES) if v == init_un), 0)
+        self.cmb_unsigned.setCurrentIndex(idx_un)
+        self.cmb_unsigned.currentIndexChanged.connect(self._emit_options_changed)
+        row1.addWidget(self.cmb_unsigned)
+
+        row1.addStretch()
+        self.btn_start_stop = QPushButton("发起签到 (1分钟)")
+        self.btn_start_stop.setCursor(Qt.PointingHandCursor)
+        self.btn_start_stop.setMinimumWidth(148)
+        self.btn_start_stop.setFixedHeight(34)
+        self.btn_start_stop.clicked.connect(self._on_toggle_session)
+        row1.addWidget(self.btn_start_stop)
+        ctrl_lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(16)
+        self.chk_auto_sync = QCheckBox("学生点签到时实时勾选智麻“已到”")
+        self.chk_auto_sync.setChecked(bool(self.cfg.get("checkin_auto_sync", True)))
+        self.chk_auto_sync.toggled.connect(self._emit_options_changed)
+        row2.addWidget(self.chk_auto_sync)
+
+        self.chk_auto_submit = QCheckBox("倒计时结束后自动回填未签到并点击“确认提交”")
+        self.chk_auto_submit.setChecked(bool(self.cfg.get("checkin_auto_submit", True)))
+        self.chk_auto_submit.toggled.connect(self._emit_options_changed)
+        row2.addWidget(self.chk_auto_submit)
+        row2.addStretch()
+        ctrl_lay.addLayout(row2)
+        root.addWidget(ctrl_card)
+
+        # 3. Live Countdown & Progress Banner
+        stat_card = QFrame()
+        stat_card.setStyleSheet(
+            "QFrame { background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 12px; }"
+            "QLabel { border: none; background: transparent; }"
+        )
+        stat_lay = QVBoxLayout(stat_card)
+        stat_lay.setContentsMargins(14, 10, 14, 10)
+        stat_lay.setSpacing(6)
+
+        stat_top = QHBoxLayout()
+        self.lbl_countdown = QLabel("待发起")
+        self.lbl_countdown.setStyleSheet("font-size: 22px; font-weight: 700; color: #007AFF;")
+        stat_top.addWidget(self.lbl_countdown)
+
+        self.lbl_stats = QLabel("已签 0 人")
+        self.lbl_stats.setStyleSheet("font-size: 13px; font-weight: 600; color: #1D1D1F; padding-left: 10px;")
+        stat_top.addWidget(self.lbl_stats, 1)
+        stat_lay.addLayout(stat_top)
+
+        self.prog_bar = QProgressBar()
+        self.prog_bar.setFixedHeight(7)
+        self.prog_bar.setTextVisible(False)
+        self.prog_bar.setRange(0, 100)
+        self.prog_bar.setValue(0)
+        self.prog_bar.setStyleSheet(
+            "QProgressBar { background: #E5E7EB; border: none; border-radius: 3px; }"
+            "QProgressBar::chunk { background: #007AFF; border-radius: 3px; }"
+        )
+        stat_lay.addWidget(self.prog_bar)
+
+        self.lbl_sync_note = QLabel("提示：保持浏览器已打开智麻教学系统教师首页，即可自动同步名单并提交。")
+        self.lbl_sync_note.setWordWrap(True)
+        self.lbl_sync_note.setStyleSheet("font-size: 12px; color: #475569;")
+        stat_lay.addWidget(self.lbl_sync_note)
+        root.addWidget(stat_card)
+
+        # 4. Roster & Per-Student Status Table
+        self.tbl = QTableWidget(0, 4)
+        self.tbl.setHorizontalHeaderLabels(["姓名", "对应学生机", "签到状态", "智麻提交状态（可改）"])
+        self.tbl.verticalHeader().setVisible(False)
+        self.tbl.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl.setAlternatingRowColors(True)
+        self.tbl.setStyleSheet(
+            "QTableWidget { background: #FFFFFF; alternate-background-color: #F9FAFB; border: 1px solid #E5E5EA; border-radius: 10px; gridline-color: #F1F5F9; font-size: 12.5px; }"
+            "QHeaderView::section { background: #F2F2F7; color: #3A3A3C; font-weight: 600; border: none; padding: 6px 8px; }"
+        )
+        hh = self.tbl.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(1, QHeaderView.Stretch)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.Fixed)
+        self.tbl.setColumnWidth(3, 136)
+        root.addWidget(self.tbl, 1)
+
+        # 5. Footer Actions
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.btn_export = QPushButton("导出 CSV")
+        self.btn_export.setCursor(Qt.PointingHandCursor)
+        self.btn_export.clicked.connect(self._export_csv)
+        foot.addWidget(self.btn_export)
+
+        foot.addStretch()
+
+        self.btn_sync_only = QPushButton("仅同步到智麻（不提交）")
+        self.btn_sync_only.setCursor(Qt.PointingHandCursor)
+        self.btn_sync_only.clicked.connect(lambda: self._on_manual_sync(False))
+        foot.addWidget(self.btn_sync_only)
+
+        self.btn_sync_submit = QPushButton("立即同步并提交智麻")
+        self.btn_sync_submit.setCursor(Qt.PointingHandCursor)
+        self.btn_sync_submit.setStyleSheet(
+            "QPushButton { background: #34C759; color: #FFFFFF; border: none; border-radius: 8px; padding: 7px 14px; font-weight: 600; }"
+            "QPushButton:hover { background: #28A745; }"
+            "QPushButton:disabled { background: #D1D5DB; color: #6B7280; }"
+        )
+        self.btn_sync_submit.clicked.connect(lambda: self._on_manual_sync(True))
+        foot.addWidget(self.btn_sync_submit)
+
+        btn_close = QPushButton("关闭")
+        btn_close.clicked.connect(self.hide)
+        foot.addWidget(btn_close)
+        root.addLayout(foot)
+
+        self.spn_duration.valueChanged.connect(self._update_launch_btn_label)
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setInterval(500)
+        self._ui_timer.timeout.connect(self.refresh_ui)
+        self._ui_timer.start()
+        self.refresh_ui()
+
+    def _emit_options_changed(self):
+        un_val = str(self.cmb_unsigned.currentData() or "")
+        auto_sync = bool(self.chk_auto_sync.isChecked())
+        auto_sub = bool(self.chk_auto_submit.isChecked())
+        self.mgr.update_options(unsigned_status=un_val, auto_sync=auto_sync, auto_submit=auto_sub)
+        if callable(self._on_options_changed):
+            self._on_options_changed(int(self.spn_duration.value()), un_val, auto_sync, auto_sub)
+        self.refresh_ui()
+
+    def _update_launch_btn_label(self):
+        snap = self.mgr.get_state_snapshot()
+        if snap["active"]:
+            self.btn_start_stop.setText("提前结束并提交")
+            self.btn_start_stop.setStyleSheet(
+                "QPushButton { background: #FF3B30; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 600; }"
+                "QPushButton:hover { background: #D92D20; }"
+            )
+        else:
+            sec = int(self.spn_duration.value())
+            lbl_t = f"{sec // 60}分钟" if sec % 60 == 0 else f"{sec}秒"
+            prefix = "重新发起签到" if snap["finished"] else "发起签到"
+            self.btn_start_stop.setText(f"{prefix} ({lbl_t})")
+            self.btn_start_stop.setStyleSheet(
+                "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 8px; padding: 6px 14px; font-weight: 600; }"
+                "QPushButton:hover { background: #0062CC; }"
+            )
+
+    def _on_toggle_session(self):
+        snap = self.mgr.get_state_snapshot()
+        if snap["active"]:
+            self._on_finish()
+        else:
+            dur = int(self.spn_duration.value())
+            un_val = str(self.cmb_unsigned.currentData() or "")
+            auto_sync = bool(self.chk_auto_sync.isChecked())
+            auto_sub = bool(self.chk_auto_submit.isChecked())
+            self._on_start(dur, un_val, auto_sync, auto_sub)
+        self.refresh_ui()
+
+    def _on_row_override_changed(self, roster_name: str, combo: QComboBox):
+        if self._rebuilding_table:
+            return
+        val = str(combo.currentData())
+        self.mgr.set_manual_override(roster_name, val)
+        self.refresh_ui()
+
+    def refresh_ui(self):
+        snap = self.mgr.get_state_snapshot()
+        self._update_launch_btn_label()
+        self.spn_duration.setEnabled(not snap["active"])
+
+        # Extension connection badge
+        if snap["zhima_connected"]:
+            period = f" · {snap['zhima_period']}" if snap["zhima_period"] else ""
+            sub_tag = " · 已提交" if snap["zhima_page_submitted"] else ""
+            self.lbl_ext_pill.setText(f"已联动智麻{period} · {snap['roster_total']}人{sub_tag}")
+            self.lbl_ext_pill.setStyleSheet(
+                "background: #DCFCE7; color: #15803D; border-radius: 12px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
+            )
+        else:
+            self.lbl_ext_pill.setText("智麻网页未连接")
+            self.lbl_ext_pill.setStyleSheet(
+                "background: #F2F2F7; color: #6E6E73; border-radius: 12px; padding: 4px 10px; font-size: 12px; font-weight: 600;"
+            )
+
+        # Countdown & Progress
+        if snap["active"]:
+            rem = int(snap["remaining_sec"])
+            dur = max(1, int(snap["duration_sec"]))
+            self.lbl_countdown.setText(f"{rem // 60:02d}:{rem % 60:02d}")
+            col = "#FF3B30" if rem <= 10 else ("#FF9500" if rem <= 20 else "#007AFF")
+            self.lbl_countdown.setStyleSheet(f"font-size: 22px; font-weight: 700; color: {col};")
+            pct = max(0, min(100, int(round((dur - rem) * 100.0 / dur))))
+            self.prog_bar.setValue(pct)
+        elif snap["finished"]:
+            self.lbl_countdown.setText("已结束")
+            self.lbl_countdown.setStyleSheet("font-size: 20px; font-weight: 700; color: #34C759;")
+            self.prog_bar.setValue(100)
+        else:
+            sec = int(self.spn_duration.value())
+            self.lbl_countdown.setText(f"{sec // 60:02d}:{sec % 60:02d}")
+            self.lbl_countdown.setStyleSheet("font-size: 22px; font-weight: 700; color: #6E6E73;")
+            self.prog_bar.setValue(0)
+
+        rows = self.mgr.build_table_rows(self._get_online_students())
+        n_signed = sum(1 for r in rows if r["signed"] and not r["unmatched_extra"])
+        n_leave = sum(1 for r in rows if r["leave"])
+        n_total = sum(1 for r in rows if not r["unmatched_extra"])
+        n_unsigned = max(0, n_total - n_signed - n_leave)
+        self.lbl_stats.setText(f"已签到 {n_signed} / {n_total}  ·  未签到 {n_unsigned}  ·  请假(锁定) {n_leave}")
+
+        # Sync feedback message
+        last_res = snap.get("zhima_last_result") or {}
+        note = snap.get("last_sync_note") or ""
+        if last_res.get("message"):
+            self.lbl_sync_note.setText(last_res["message"])
+            col_n = "#15803D" if last_res.get("ok") else "#B45309"
+            self.lbl_sync_note.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {col_n};")
+        elif note:
+            self.lbl_sync_note.setText(note)
+            self.lbl_sync_note.setStyleSheet("font-size: 12px; font-weight: 500; color: #0369A1;")
+        else:
+            self.lbl_sync_note.setText("提示：请保持浏览器已打开智麻教学系统首页（刷新“智麻一键签到 v2.0”插件后自动连接）。")
+            self.lbl_sync_note.setStyleSheet("font-size: 12px; color: #475569;")
+
+        can_sync = bool(snap["zhima_connected"] and snap["roster_total"] > 0 and not snap["zhima_page_submitted"])
+        self.btn_sync_only.setEnabled(can_sync)
+        self.btn_sync_submit.setEnabled(can_sync)
+
+        # Populate / update table rows cleanly
+        self._rebuilding_table = True
+        try:
+            if self.tbl.rowCount() != len(rows):
+                self.tbl.setRowCount(len(rows))
+            for idx, r in enumerate(rows):
+                self.tbl.setRowHeight(idx, 34)
+                it_name = self.tbl.item(idx, 0)
+                if it_name is None:
+                    it_name = QTableWidgetItem()
+                    self.tbl.setItem(idx, 0, it_name)
+                it_name.setText(r["roster_name"])
+
+                it_pc = self.tbl.item(idx, 1)
+                if it_pc is None:
+                    it_pc = QTableWidgetItem()
+                    self.tbl.setItem(idx, 1, it_pc)
+                it_pc.setText(r["pc_label"])
+
+                it_st = self.tbl.item(idx, 2)
+                if it_st is None:
+                    it_st = QTableWidgetItem()
+                    self.tbl.setItem(idx, 2, it_st)
+                if r["leave"]:
+                    it_st.setText("请假（系统锁定）")
+                    it_st.setForeground(QColor("#6E6E73"))
+                elif r["signed"]:
+                    el = r.get("elapsed_sec")
+                    it_st.setText(f"已签到（第 {el:.0f} 秒）" if isinstance(el, (int, float)) else "已签到")
+                    it_st.setForeground(QColor("#15803D"))
+                else:
+                    it_st.setText("等待签到…" if snap["active"] else "未签到")
+                    it_st.setForeground(QColor("#B45309") if not snap["active"] else QColor("#6E6E73"))
+
+                # Column 3: target status (read-only label for leave/locked/extra; editable QComboBox otherwise)
+                if r["leave"] or r["locked"] or r["unmatched_extra"] or not snap["roster_total"]:
+                    if self.tbl.cellWidget(idx, 3) is not None:
+                        self.tbl.removeCellWidget(idx, 3)
+                    it_t = self.tbl.item(idx, 3)
+                    if it_t is None:
+                        it_t = QTableWidgetItem()
+                        self.tbl.setItem(idx, 3, it_t)
+                    it_t.setText(r["target_status"] or "留空")
+                else:
+                    cmb = self.tbl.cellWidget(idx, 3)
+                    if not isinstance(cmb, QComboBox) or cmb.property("roster_name") != r["roster_name"]:
+                        cmb = QComboBox()
+                        cmb.setProperty("roster_name", r["roster_name"])
+                        for disp, val in self._ROW_OVERRIDE_CHOICES:
+                            cmb.addItem(disp, val)
+                        rn_cap = r["roster_name"]
+                        cmb.currentIndexChanged.connect(lambda _i, rn=rn_cap, c=cmb: self._on_row_override_changed(rn, c))
+                        self.tbl.setCellWidget(idx, 3, cmb)
+                    want_data = r["target_status"] if r["overridden"] else "__AUTO__"
+                    want_idx = next((i for i, (_, v) in enumerate(self._ROW_OVERRIDE_CHOICES) if v == want_data), 0)
+                    auto_label = f"自动({r['target_status'] or '留空'})"
+                    if cmb.itemText(0) != auto_label:
+                        cmb.setItemText(0, auto_label)
+                    if cmb.currentIndex() != want_idx:
+                        cmb.setCurrentIndex(want_idx)
+        finally:
+            self._rebuilding_table = False
+
+    def _export_csv(self):
+        rows = self.mgr.build_table_rows(self._get_online_students())
+        default_fn = f"课堂签到_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出签到表",
+            str(Path.home() / "Desktop" / default_fn),
+            "CSV 表格 (*.csv)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as fp:
+                w = csv.writer(fp)
+                w.writerow(["姓名", "学生机", "是否签到", "签到耗时(秒)", "智麻考勤状态"])
+                for r in rows:
+                    w.writerow([
+                        r["roster_name"],
+                        r["pc_label"],
+                        "请假" if r["leave"] else ("已签到" if r["signed"] else "未签到"),
+                        "" if r["elapsed_sec"] is None else r["elapsed_sec"],
+                        r["target_status"] or "留空",
+                    ])
+            QMessageBox.information(self, "导出成功", f"签到表已导出至：\n{path}")
+        except Exception as e:
+            QMessageBox.warning(self, "导出失败", str(e))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._ui_timer.isActive():
+            self._ui_timer.start()
+        self.refresh_ui()
+
+    def hideEvent(self, event):
+        if self._ui_timer.isActive():
+            self._ui_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        # Hide rather than destroy if countdown is active, keeping session state intact
+        self.hide()
+        event.ignore()

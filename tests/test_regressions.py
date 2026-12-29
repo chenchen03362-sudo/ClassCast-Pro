@@ -4883,6 +4883,243 @@ def test_50_controlled_bidirectional_clipboard_sync_and_view_block():
     print("[PASS 50] Bidirectional clipboard sync strictly during active control (text+PNG, 403 in view/idle/expired, Wi-Fi relay) verified")
 
 
+def test_51_classroom_checkin_and_zhima_extension_bridge():
+    """Verify v7.43 timed classroom check-in (default 60s, unsigned->迟到), smart roster matching,
+    real HTTP extension bridge (CORS/PNA + roster sync + live incremental fill + auto-submit + leave preservation),
+    Teacher CheckInDialog, StudentCheckInDialog, and upgraded browser extension manifests."""
+    import http.client
+    import socket
+    import threading
+    from common.checkin_store import (
+        CheckInManager,
+        DEFAULT_CHECKIN_DURATION_SEC,
+        DEFAULT_UNSIGNED_STATUS,
+        match_student_to_roster,
+    )
+    from teacher.dialogs import CheckInDialog
+    from teacher.http_server import TeacherHttpServer
+    import student.student_app as sa
+
+    app = QApplication.instance() or QApplication([])
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    # 1) Smart roster matching (exact remark, substring remark, priority)
+    roster = ["张葳蕤", "薛子豪", "王清瑜", "胡文枫", "倩南"]
+    assert match_student_to_roster(["", "01-薛子豪(组长)", "PC-01"], roster) == "薛子豪"
+    assert match_student_to_roster(["王清瑜", "胡文枫"], roster) == "王清瑜"
+    assert match_student_to_roster(["", "USER-999"], roster) == ""
+    assert DEFAULT_CHECKIN_DURATION_SEC == 60
+    assert DEFAULT_UNSIGNED_STATUS == "迟到"
+
+    # 2) Full HTTP Bridge + Student Check-In + Auto-Submit lifecycle on real TeacherHttpServer
+    persisted_maps = []
+    mgr = CheckInManager(on_persist_name_map=lambda m: persisted_maps.append(dict(m)))
+    triggered_from_ext = []
+
+    def _on_trigger(req):
+        snap = mgr.start_session(
+            duration_sec=int(req.get("duration_sec") or 60),
+            unsigned_status=str(req.get("unsigned_status") or "迟到"),
+            auto_sync=bool(req.get("auto_sync", True)),
+            auto_submit=bool(req.get("auto_submit", True)),
+        )
+        triggered_from_ext.append(snap)
+        return {"ok": True, "session": snap}
+
+    port = _free_port()
+    hsrv = TeacherHttpServer(
+        port=port,
+        channel=2,
+        on_student_checkin=lambda r: mgr.record_student_checkin(
+            r,
+            known_student_info={"teacher_remark": "01-张葳蕤"} if r.get("ip") == "192.168.0.10" else {},
+        ),
+        on_checkin_state=lambda _r: mgr.get_student_poll_state(),
+        on_ext_checkin_bridge=mgr.handle_extension_bridge,
+        on_ext_checkin_result=mgr.handle_extension_result,
+        on_ext_trigger_checkin=_on_trigger,
+    )
+    hsrv.start()
+
+    def _req(method: str, path: str, body_obj=None) -> tuple[int, dict, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+        try:
+            if body_obj is not None:
+                raw = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+                conn.request(method, path, body=raw, headers={"Content-Type": "application/json", "Connection": "close"})
+            else:
+                conn.request(method, path, headers={"Connection": "close"})
+            resp = conn.getresponse()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return int(resp.status), hdrs, resp.read()
+        finally:
+            conn.close()
+
+    try:
+        # 2a) CORS + Private Network Access preflight for Chrome 150 extension
+        st, hdrs, _ = _req("OPTIONS", "/api/ext/checkin_bridge")
+        assert st == 204
+        assert hdrs.get("access-control-allow-origin") == "*"
+        assert hdrs.get("access-control-allow-private-network") == "true"
+
+        # 2b) Extension pushes live Zhima roster (with 1 system-locked 请假 student)
+        zhima_roster = [
+            {"name": "张葳蕤", "status": "", "leave": False, "locked": False},
+            {"name": "薛子豪", "status": "", "leave": False, "locked": False},
+            {"name": "王清瑜", "status": "请假", "leave": True, "locked": False},
+            {"name": "胡文枫", "status": "", "leave": False, "locked": False},
+            {"name": "倩南", "status": "", "leave": False, "locked": False},
+        ]
+        st, _, raw = _req(
+            "POST",
+            "/api/ext/checkin_bridge",
+            {
+                "ext_version": "2.0.0",
+                "url": "http://cg.wangshijiaoyujituan.cn/",
+                "on_attendance_page": True,
+                "class_name": "AI设计班",
+                "period": "下午",
+                "page_submitted": False,
+                "roster": zhima_roster,
+            },
+        )
+        assert st == 200
+        bdata = json.loads(raw.decode("utf-8"))
+        assert bdata["ok"] is True and bdata["session"]["zhima_connected"] is True
+        assert bdata["session"]["roster_total"] == 5 and bdata["command"] is None
+
+        # 2c) Trigger 1-minute check-in from extension endpoint
+        st, _, raw = _req("POST", "/api/ext/trigger_checkin", {"duration_sec": 60, "auto_sync": True, "auto_submit": True})
+        assert st == 200
+        trig = json.loads(raw.decode("utf-8"))
+        assert trig["ok"] is True and trig["session"]["active"] is True and trig["session"]["duration_sec"] == 60
+        sid = trig["session"]["session_id"]
+
+        # Student poll fallback endpoint works
+        st, _, raw = _req("GET", "/api/checkin_state")
+        assert st == 200
+        ps = json.loads(raw.decode("utf-8"))
+        assert ps["active"] is True and ps["session_id"] == sid and "薛子豪" in ps["roster_names"]
+
+        # 2d) Student 1 checks in via teacher_remark substring match ("01-张葳蕤" -> "张葳蕤")
+        st, _, raw = _req("POST", "/api/student_checkin", {"session_id": sid, "ip": "192.168.0.10", "mac": "AA:BB:CC:00:00:01", "name": "PC-01"})
+        r1 = json.loads(raw.decode("utf-8"))
+        assert st == 200 and r1["ok"] is True and r1["matched_name"] == "张葳蕤"
+
+        # 2e) Student 2 checks in via real StudentCheckInDialog widget selecting "薛子豪"!
+        s_dlg = sa.StudentCheckInDialog(
+            session_id=sid,
+            title="课堂签到 · 下午",
+            duration_sec=60,
+            deadline_at=time.time() + 55.0,
+            checkin_url=f"http://127.0.0.1:{port}/api/student_checkin",
+            student_name="USER-20250413TQ",
+            student_ip="192.168.0.234",
+            student_mac="AA:BB:CC:00:00:02",
+            student_note="",
+            roster_names=roster,
+        )
+        confirmed_names = []
+        s_dlg._on_name_confirmed = lambda nm: confirmed_names.append(nm)
+        s_dlg.cmb_name.setEditText("薛子豪")
+        s_dlg.btn_checkin.click()
+        t_wait = time.perf_counter() + 3.0
+        while not s_dlg._signed and time.perf_counter() < t_wait:
+            app.processEvents()
+            time.sleep(0.02)
+        assert s_dlg._signed is True, "StudentCheckInDialog must complete HTTP check-in!"
+        assert confirmed_names == ["薛子豪"]
+        assert persisted_maps and persisted_maps[-1].get("MAC:AA:BB:CC:00:00:02") == "薛子豪"
+        s_dlg.close()
+
+        # Live incremental bridge poll delivers ONLY signed students ("已到") with auto_submit=False!
+        st, _, raw = _req("POST", "/api/ext/checkin_bridge", {"on_attendance_page": True, "roster": zhima_roster})
+        live_cmd = json.loads(raw.decode("utf-8")).get("command")
+        assert live_cmd is not None and live_cmd["auto_submit"] is False
+        assert live_cmd["statuses"] == {"张葳蕤": "已到", "薛子豪": "已到"}
+        assert "王清瑜" not in live_cmd["statuses"], "System-locked 请假 student must NEVER be overwritten!"
+
+        # Teacher manually overrides 倩南 -> 旷课 while leaving 胡文枫 on default ("迟到")
+        mgr.set_manual_override("倩南", "旷课")
+
+        # 2f) Countdown finishes -> builds final command with auto_submit=True:
+        # 张葳蕤=已到, 薛子豪=已到, 王清瑜=(preserved 请假, omitted), 胡文枫=迟到(default!), 倩南=旷课(override!)
+        fin = mgr.finish_session(trigger_sync=True)
+        final_cmd = fin["command"]
+        assert final_cmd is not None and final_cmd["auto_submit"] is True and final_cmd["preserve_leave"] is True
+        assert final_cmd["statuses"] == {
+            "张葳蕤": "已到",
+            "薛子豪": "已到",
+            "胡文枫": "迟到",
+            "倩南": "旷课",
+        }, f"Unexpected final status map: {final_cmd['statuses']}"
+
+        # Extension polls final command & posts execution receipt -> clears pending command cleanly!
+        st, _, raw = _req(
+            "POST",
+            "/api/ext/checkin_bridge",
+            {"on_attendance_page": True, "roster": zhima_roster, "last_handled_command_id": live_cmd["command_id"]},
+        )
+        pulled = json.loads(raw.decode("utf-8")).get("command")
+        assert pulled is not None and pulled["command_id"] == final_cmd["command_id"]
+
+        st, _, raw = _req(
+            "POST",
+            "/api/ext/checkin_result",
+            {
+                "command_id": final_cmd["command_id"],
+                "ok": True,
+                "submitted": True,
+                "filled": 4,
+                "arrived": 2,
+                "late": 1,
+                "absent": 1,
+                "leave_preserved": 1,
+                "message": "ClassCast 已自动完成考勤提交：已到 2 人，迟到 1 人，旷课 1 人，请假 1 人已保留。",
+            },
+        )
+        assert st == 200
+        st, _, raw = _req("POST", "/api/ext/checkin_bridge", {"on_attendance_page": True, "roster": zhima_roster})
+        assert json.loads(raw.decode("utf-8")).get("command") is None, "Handled command must not re-fire!"
+    finally:
+        hsrv.stop()
+
+    # 3) Teacher CheckInDialog UI defaults & live table rendering
+    t_dlg = CheckInDialog(
+        mgr,
+        lambda: [{"ip": "192.168.0.10", "mac": "AA:BB:CC:00:00:01", "name": "PC-01", "teacher_remark": "01-张葳蕤", "student_note": ""}],
+        lambda *a: None,
+        lambda: None,
+        lambda *a: None,
+        cfg={"checkin_duration_sec": 60, "checkin_unsigned_status": "迟到"},
+    )
+    try:
+        assert t_dlg.spn_duration.value() == 60
+        assert t_dlg.cmb_unsigned.currentData() == "迟到"
+        assert t_dlg.tbl.rowCount() == 5
+        assert "已联动智麻" in t_dlg.lbl_ext_pill.text()
+        assert "自动完成考勤提交" in t_dlg.lbl_sync_note.text()
+    finally:
+        t_dlg._ui_timer.stop()
+        t_dlg.hide()
+        t_dlg.deleteLater()
+
+    # 4) Browser extension package integrity (both MV3 standard & MV2 360-compatible)
+    repo_ext = Path(__file__).resolve().parent.parent / "browser_extension" / "zhima-attendance"
+    m_std = json.loads((repo_ext / "standard" / "manifest.json").read_text(encoding="utf-8"))
+    m_360 = json.loads((repo_ext / "360-compatible" / "manifest.json").read_text(encoding="utf-8"))
+    assert m_std["manifest_version"] == 3 and m_std["version"] == "2.0.0"
+    assert "http://127.0.0.1/*" in m_std.get("host_permissions", [])
+    assert (repo_ext / "standard" / "background.js").exists() and (repo_ext / "standard" / "content.js").exists()
+    assert m_360["manifest_version"] == 2 and m_360["version"] == "2.0.0"
+    assert "http://127.0.0.1/*" in m_360.get("permissions", [])
+    print("[PASS 51] Timed classroom check-in (60s, unsigned->迟到), Zhima extension v2.0 HTTP bridge, leave preservation & auto-submit verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4935,7 +5172,8 @@ def main():
     test_48_hybrid_mp4_hidden_staging_timescale1000_and_explorer_duration()
     test_49_compact_window_min_size_and_collapsible_sidebar()
     test_50_controlled_bidirectional_clipboard_sync_and_view_block()
-    print("\n=== ALL 50 REGRESSION TESTS PASSED (v7.42 FULLY VERIFIED) ===")
+    test_51_classroom_checkin_and_zhima_extension_bridge()
+    print("\n=== ALL 51 REGRESSION TESTS PASSED (v7.43 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

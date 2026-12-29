@@ -81,6 +81,11 @@ class TeacherHttpServer:
         on_group_chat: Optional[Callable[[dict], dict]] = None,
         on_class_chat_apply: Optional[Callable[[dict], dict]] = None,
         get_group_session_id: Optional[Callable[[], str]] = None,
+        on_student_checkin: Optional[Callable[[dict], dict]] = None,
+        on_checkin_state: Optional[Callable[[dict], dict]] = None,
+        on_ext_checkin_bridge: Optional[Callable[[dict], dict]] = None,
+        on_ext_checkin_result: Optional[Callable[[dict], dict]] = None,
+        on_ext_trigger_checkin: Optional[Callable[[dict], dict]] = None,
         upload_dir: Optional[Path] = None,
         channel: int = 1,
         teacher_ip: str = "",
@@ -106,6 +111,11 @@ class TeacherHttpServer:
         self.on_group_chat = on_group_chat
         self.on_class_chat_apply = on_class_chat_apply
         self.get_group_session_id = get_group_session_id
+        self.on_student_checkin = on_student_checkin
+        self.on_checkin_state = on_checkin_state
+        self.on_ext_checkin_bridge = on_ext_checkin_bridge
+        self.on_ext_checkin_result = on_ext_checkin_result
+        self.on_ext_trigger_checkin = on_ext_trigger_checkin
         self.students: dict[str, dict] = {}  # ip -> info dict
         self.shared_files: dict[str, Path] = {}  # file_id -> Path
         self.chat_attach_dir = get_config_path().parent / "chat_attachments"
@@ -790,11 +800,23 @@ class TeacherHttpServer:
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version")
                 self.send_header("Access-Control-Expose-Headers", "Mcp-Session-Id")
 
+            def _send_ext_cors(self):
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+
             def do_OPTIONS(self):
                 parsed = urllib.parse.urlparse(self.path)
                 if parsed.path == "/mcp":
                     self.send_response(204)
                     self._send_mcp_cors()
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if parsed.path.startswith("/api/ext/"):
+                    self.send_response(204)
+                    self._send_ext_cors()
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
@@ -988,6 +1010,60 @@ class TeacherHttpServer:
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
+                    return
+
+                if parsed.path == "/api/checkin_state":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    req = {
+                        "ip": (qs.get("ip", [""])[0] or self.client_address[0]).strip(),
+                        "client_ip": self.client_address[0],
+                        "mac": qs.get("mac", [""])[0].strip(),
+                        "name": qs.get("name", [""])[0].strip(),
+                    }
+                    try:
+                        if parent.on_checkin_state:
+                            res = parent.on_checkin_state(req) or {"ok": True, "active": False}
+                        else:
+                            res = {"ok": True, "active": False}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "active": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                    return
+
+                if parsed.path == "/api/ext/checkin_bridge":
+                    # Lightweight GET ping for popup/status check
+                    try:
+                        if parent.on_ext_checkin_bridge:
+                            res = parent.on_ext_checkin_bridge({"on_attendance_page": False}) or {"ok": True}
+                        else:
+                            res = {"ok": False, "error": "签到桥接未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(500)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/api/group_state":
@@ -1757,6 +1833,118 @@ class TeacherHttpServer:
                         self.send_response(400)
                         self.send_header("Content-Length", "0")
                         self.end_headers()
+                    return
+
+                if parsed.path == "/api/student_checkin":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        req = json.loads(body.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            req = {}
+                        req["client_ip"] = self.client_address[0]
+                        req["ip"] = req.get("ip") or self.client_address[0]
+                        if parent.on_student_checkin:
+                            res = parent.on_student_checkin(req) or {"ok": False, "error": "签到服务未就绪"}
+                        else:
+                            res = {"ok": False, "error": "签到服务未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                    return
+
+                if parsed.path == "/api/ext/checkin_bridge":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        req = json.loads(body.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            req = {}
+                        if parent.on_ext_checkin_bridge:
+                            res = parent.on_ext_checkin_bridge(req) or {"ok": True}
+                        else:
+                            res = {"ok": False, "error": "签到桥接未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(400)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                    return
+
+                if parsed.path == "/api/ext/checkin_result":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        req = json.loads(body.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            req = {}
+                        if parent.on_ext_checkin_result:
+                            res = parent.on_ext_checkin_result(req) or {"ok": True}
+                        else:
+                            res = {"ok": True}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(400)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
+                    return
+
+                if parsed.path == "/api/ext/trigger_checkin":
+                    body = self.rfile.read(length) if length > 0 else b"{}"
+                    try:
+                        req = json.loads(body.decode("utf-8"))
+                        if not isinstance(req, dict):
+                            req = {}
+                        if parent.on_ext_trigger_checkin:
+                            res = parent.on_ext_trigger_checkin(req) or {"ok": False, "error": "签到触发未就绪"}
+                        else:
+                            res = {"ok": False, "error": "签到触发未就绪"}
+                        resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                        self.send_response(200)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(resp_bytes)))
+                        self.end_headers()
+                        self.wfile.write(resp_bytes)
+                    except Exception as e:
+                        err_b = json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode("utf-8")
+                        self.send_response(400)
+                        self._send_ext_cors()
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err_b)))
+                        self.end_headers()
+                        self.wfile.write(err_b)
                     return
 
                 if parsed.path == "/api/poll_vote":
