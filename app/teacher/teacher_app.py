@@ -95,6 +95,8 @@ from teacher.media_engine import (
     concat_mp4_segments,
     get_default_record_dir,
     normalize_capture_region,
+    recording_active_file,
+    recording_staging_path,
     repair_unfinalized_recordings,
     spawn_concat_mp4,
     wait_pending_finalizers,
@@ -899,8 +901,10 @@ class TeacherMainWindow(QMainWindow):
             try:
                 if self.recorder.is_recording and self.recorder.current_record_path:
                     skip.add(str(self.recorder.current_record_path))
+                    skip.add(str(recording_staging_path(self.recorder.current_record_path)))
                 if self.media.is_recording and self.media.current_record_path:
                     skip.add(str(self.media.current_record_path))
+                    skip.add(str(recording_staging_path(self.media.current_record_path)))
             except Exception:
                 pass
 
@@ -1782,9 +1786,10 @@ class TeacherMainWindow(QMainWindow):
             self._rec_start_mono = None
             self._rec_paused = True
             self.recorder.stop(discard=False, finalize=False)
-            if cur_part is not None and cur_part.exists():
+            act_part = recording_active_file(cur_part)
+            if cur_part is not None and act_part is not None:
                 try:
-                    sz = cur_part.stat().st_size
+                    sz = act_part.stat().st_size
                 except Exception:
                     sz = 0
                 if sz >= 1024:
@@ -1843,11 +1848,12 @@ class TeacherMainWindow(QMainWindow):
             if was_recording:
                 self.recorder.stop(discard=True, finalize=False)
             for p in paused_parts:
-                try:
-                    if p.exists():
-                        p.unlink()
-                except Exception:
-                    pass
+                for cand in (recording_staging_path(p), p):
+                    try:
+                        if cand.exists():
+                            cand.unlink()
+                    except Exception:
+                        pass
             self._log(f"录屏有效时长仅 {elapsed_sec:.1f} 秒（不超过 {min_sec} 秒），已自动丢弃不保存。")
             return
 
@@ -1855,7 +1861,7 @@ class TeacherMainWindow(QMainWindow):
             if was_recording:
                 self.recorder.stop(discard=False, finalize=False)
             all_parts = list(paused_parts)
-            if cur_part is not None and cur_part not in all_parts and cur_part.exists():
+            if cur_part is not None and cur_part not in all_parts and recording_active_file(cur_part) is not None:
                 all_parts.append(cur_part)
             final_out = all_parts[0]
             spawn_concat_mp4(all_parts, final_out)

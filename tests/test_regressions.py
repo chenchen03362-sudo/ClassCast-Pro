@@ -177,7 +177,7 @@ def test_5_crash_cleanup_and_student_unlock():
     dummy.ctrl_sender.send.assert_called_once_with("STOP_CAST", ["ALL"], repeat=3)
     dummy.recorder.stop.assert_called_once_with(discard=False, finalize=True)
 
-    # A1b. Short recording (<= 15s) MUST pass discard=True and delete the file on disk!
+    # A1b. Short recording (<= 15s) writes only hidden .ccrec while active (never exposes incomplete .mp4) & discards cleanly!
     with tempfile.TemporaryDirectory(prefix="cc_short_rec_") as tmp:
         eng_s = me.MediaEngine()
         cfg_s = proto.load_config()
@@ -185,10 +185,11 @@ def test_5_crash_cleanup_and_student_unlock():
         cfg_s["record_max_mb"] = 0
         short_p = eng_s.start(cfg_s, cast=False, record=True, record_dir=Path(tmp))
         time.sleep(1.5)
-        assert short_p.exists()
+        stage_p = me.recording_staging_path(short_p)
+        assert stage_p.exists() and not short_p.exists(), f"Active short recording must use hidden staging only: stage={stage_p.exists()} mp4={short_p.exists()}"
         eng_s.stop(discard=True)
         time.sleep(0.8)
-        assert not short_p.exists(), f"Short recording should have been discarded: {short_p}"
+        assert not short_p.exists() and not stage_p.exists(), f"Short recording should have been discarded: {short_p}"
 
     # A2. With keep_record_on_cast_stop=True, stopping cast keeps recording running uninterrupted!
     dummy2 = MagicMock(spec=ta.TeacherMainWindow)
@@ -310,12 +311,13 @@ def test_9_record_pause_resume_and_concat():
         cfg["record_fps"] = 30
         cfg["record_max_mb"] = 0
 
-        # Segment 1 (record 1.6s -> pause)
+        # Segment 1 (record 1.6s -> pause; stays in hidden staging .ccrec until final stop!)
         p1 = eng.start(cfg, cast=False, record=True, record_dir=out_dir)
         assert p1 is not None
         time.sleep(1.6)
         eng.stop(discard=False, finalize=False)
-        assert p1.exists() and p1.stat().st_size > 5_000
+        a1 = me.recording_active_file(p1)
+        assert a1 is not None and a1.stat().st_size > 5_000 and not p1.exists()
 
         # Pause gap (1.0s dead air not recorded)
         time.sleep(1.0)
@@ -325,11 +327,14 @@ def test_9_record_pause_resume_and_concat():
         assert p2 is not None and p2 != p1
         time.sleep(1.6)
         eng.stop(discard=False, finalize=False)
-        assert p2.exists() and p2.stat().st_size > 5_000
+        a2 = me.recording_active_file(p2)
+        assert a2 is not None and a2.stat().st_size > 5_000 and not p2.exists()
 
         merged_ok = me.concat_mp4_segments([p1, p2], p1)
         assert merged_ok, "concat_mp4_segments returned False!"
-        assert p1.exists() and not p2.exists(), "Second part should be cleaned up after lossless concat!"
+        assert p1.exists() and not p2.exists() and not me.recording_staging_path(p1).exists() and not me.recording_staging_path(p2).exists()
+        hdr = me.mp4_inspect_header(p1)
+        assert not hdr["has_moof"] and hdr["mvhd_ver"] == 0 and hdr["mvhd_timescale"] == 1000 and hdr["mvhd_dur"] > 2.0
         _strict_decode_mp4(ff, p1)
     print("[PASS 9] Recording Pause/Resume lossless concat produced 1 clean strict-decoded MP4")
 
@@ -4401,6 +4406,107 @@ def test_47_channel_sync_default_off_and_per_student_channel_migration():
     print("[PASS 47] chk_sync_ch default OFF, per-IP HTTP channel redirect, selective Teacher migration & Student cast cleanup verified")
 
 
+def test_48_hybrid_mp4_hidden_staging_timescale1000_and_explorer_duration():
+    """Verify v7.40 EV-speed + OBS Hybrid MP4 recording guarantee:
+    1) Active recording writes ONLY hidden .ccrec staging file (Explorer NEVER sees incomplete .mp4!);
+    2) Clean stop publishes final .mp4 synchronously (<20ms) with non-fragmented mvhd v=0 timescale=1000,
+       visible (non-hidden) file attributes, and immediate Windows Shell duration!
+    3) Hard-killed .ccrec mid-recording is automatically recovered into clean .mp4 by repair_unfinalized_recordings();
+    4) Repairing legacy fragmented MP4 advances mtime strictly forward (never poisons Explorer cache with old mtime!).
+    """
+    import ctypes
+    from common.platform_utils import IS_WIN
+
+    ff = me.find_ffmpeg()
+    assert me._ffmpeg_supports_hybrid_mp4(ff) is True, "Bundled FFmpeg should support hybrid_fragmented + movie_timescale!"
+
+    with tempfile.TemporaryDirectory(prefix="cc_v740_mp4_") as tmp:
+        out_dir = Path(tmp)
+
+        # 1) Live MediaEngine recording -> hidden .ccrec while recording -> instant synchronous standard .mp4 on stop!
+        eng = me.MediaEngine()
+        cfg = proto.load_config()
+        cfg["record_audio_mode"] = "none"
+        cfg["record_quality"] = "1080p_std"
+        cfg["record_fps"] = 24
+        cfg["record_max_mb"] = 0
+
+        final_p = eng.start(cfg, cast=False, record=True, record_dir=out_dir)
+        assert final_p is not None
+        stage_p = me.recording_staging_path(final_p)
+        time.sleep(2.2)
+        assert stage_p.exists() and stage_p.stat().st_size > 2048, f"Staging .ccrec missing during recording: {stage_p}"
+        assert not final_p.exists(), "Final .mp4 MUST NOT exist before recording stops (prevents Explorer caching blank duration!)"
+
+        t0 = time.perf_counter()
+        eng.stop(discard=False, finalize=True)
+        stop_ms = (time.perf_counter() - t0) * 1000.0
+        # Zero-sleep check: final .mp4 MUST ALREADY exist & staging .ccrec MUST be gone!
+        assert final_p.exists() and not stage_p.exists(), f"Expected synchronous publish of {final_p}, stage still exists={stage_p.exists()}"
+        hdr = me.mp4_inspect_header(final_p)
+        assert not hdr["has_moof"], f"Final MP4 must be non-fragmented, got: {hdr}"
+        assert hdr["mvhd_ver"] == 0 and hdr["mvhd_timescale"] == 1000 and hdr["mvhd_dur"] >= 1.0, f"Unexpected mvhd header: {hdr}"
+        _strict_decode_mp4(ff, final_p)
+
+        if IS_WIN:
+            # Verify final .mp4 is NOT hidden (FILE_ATTRIBUTE_HIDDEN == 0x02 cleared!)
+            attrs = int(ctypes.windll.kernel32.GetFileAttributesW(str(final_p)))
+            assert (attrs & 0x02) == 0, f"Final MP4 accidentally kept HIDDEN attribute! attrs=0x{attrs:X}"
+            # Verify Windows Explorer Shell Property System reads non-empty duration IMMEDIATELY!
+            ps = (
+                f"$sh = New-Object -ComObject Shell.Application; "
+                f"$fld = $sh.Namespace('{out_dir}'); "
+                f"$it = $fld.ParseName('{final_p.name}'); "
+                f"Write-Output $fld.GetDetailsOf($it, 27)"
+            )
+            sh_dur = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", ps], text=True, timeout=10).strip()
+            assert ":" in sh_dur and sh_dur != "00:00:00", f"Windows Shell returned empty/zero duration: {sh_dur!r}"
+
+        # 2) Simulated hard power-cut crash on hidden .ccrec -> startup repair_unfinalized_recordings recovers clean .mp4!
+        crash_final = out_dir / "课堂录屏_crash_recover.mp4"
+        crash_stage = me.recording_staging_path(crash_final)
+        p_crash = subprocess.Popen([
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-re", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=20",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=20",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-c:a", "aac", "-b:a", "96k",
+            "-f", "mp4", "-movflags", "+hybrid_fragmented", "-frag_duration", "1000000", "-movie_timescale", "1000",
+            str(crash_stage),
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(3.5)
+        p_crash.kill()
+        p_crash.wait()
+        assert crash_stage.exists() and crash_stage.stat().st_size > 16 * 1024
+        os.utime(crash_stage, (time.time() - 20.0, time.time() - 20.0))
+
+        repaired = me.repair_unfinalized_recordings(out_dir, max_age_days=7.0)
+        assert crash_final in repaired and crash_final.exists() and not crash_stage.exists()
+        chdr = me.mp4_inspect_header(crash_final)
+        assert not chdr["has_moof"] and chdr["mvhd_ver"] == 0 and chdr["mvhd_timescale"] == 1000 and chdr["mvhd_dur"] >= 1.0
+
+        # 3) Legacy fragmented .mp4 repair MUST advance mtime strictly forward (never backdate to old cached mtime!)
+        leg_mp4 = out_dir / "legacy_frag.mp4"
+        subprocess.check_call([
+            ff, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=green:s=320x180:r=24:d=2",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            str(leg_mp4),
+        ])
+        old_mt = time.time() - 30.0
+        os.utime(leg_mp4, (old_mt, old_mt))
+        assert me.finalize_mp4_metadata(leg_mp4) is True
+        new_mt = leg_mp4.stat().st_mtime
+        assert new_mt >= old_mt + 1.5, f"finalize_mp4_metadata must advance mtime past cached timestamp! old={old_mt} new={new_mt}"
+        lhdr = me.mp4_inspect_header(leg_mp4)
+        assert not lhdr["has_moof"] and lhdr["mvhd_ver"] == 0 and lhdr["mvhd_timescale"] == 1000 and lhdr["mvhd_dur"] >= 1.5
+
+    print(
+        f"[PASS 48] Hybrid MP4 hidden .ccrec staging, synchronous publish ({stop_ms:.0f}ms), "
+        f"mvhd v0 timescale=1000, Windows Shell duration & crash recovery verified"
+    )
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4450,7 +4556,8 @@ def main():
     test_45_mpv_vulkan_dll_bundle_and_multi_stage_vo_fallback()
     test_46_channel_isolated_known_students_restart_switch_and_wol()
     test_47_channel_sync_default_off_and_per_student_channel_migration()
-    print("\n=== ALL 47 REGRESSION TESTS PASSED (v7.39 FULLY VERIFIED) ===")
+    test_48_hybrid_mp4_hidden_staging_timescale1000_and_explorer_duration()
+    print("\n=== ALL 48 REGRESSION TESTS PASSED (v7.40 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

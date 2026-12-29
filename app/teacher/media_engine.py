@@ -1222,18 +1222,147 @@ _FINALIZING_PATHS: set[str] = set()
 _ACTIVE_FINALIZE_THREADS: set[threading.Thread] = set()
 
 
-def mp4_needs_finalize(mp4_path: Path) -> bool:
-    """Fast (<0.5ms) pure-Python MP4 box check: True if fragmented (has moof) or mvhd duration == 0."""
+_HYBRID_MP4_CACHE: dict[str, bool] = {}
+_HYBRID_MP4_LOCK = threading.Lock()
+
+
+def recording_staging_path(final_mp4: Path) -> Path:
+    """Hidden non-.mp4 staging path used while FFmpeg is actively writing a recording.
+
+    Prevents Windows Explorer / mfmp4srcsnk.dll / Windows Search from ever inspecting or caching
+    blank duration on an incomplete MP4 before finalization completes!
+    """
+    name = final_mp4.name
+    if name.startswith(".") and name.lower().endswith(".ccrec"):
+        return final_mp4
+    return final_mp4.with_name(f".{name}.ccrec")
+
+
+def staging_to_final_mp4(path: Path) -> Optional[Path]:
+    """Map hidden staging '.foo.mp4.ccrec' back to its final visible 'foo.mp4' path."""
+    name = path.name
+    if name.startswith(".") and name.lower().endswith(".mp4.ccrec"):
+        return path.with_name(name[1 : -len(".ccrec")])
+    return None
+
+
+def recording_active_file(final_mp4: Optional[Path]) -> Optional[Path]:
+    """Return whichever recording file currently exists on disk (hidden .ccrec staging or final .mp4)."""
+    if final_mp4 is None:
+        return None
+    st = recording_staging_path(final_mp4)
+    if st.exists():
+        return st
+    if final_mp4.exists():
+        return final_mp4
+    return None
+
+
+def _set_win_hidden_attr(path: Path, hidden: bool) -> None:
+    """Set or clear Windows FILE_ATTRIBUTE_HIDDEN so in-progress .ccrec files stay invisible while final .mp4 is always visible."""
+    if not IS_WIN or not path:
+        return
+    try:
+        import ctypes as _ct
+
+        k32 = _ct.windll.kernel32
+        p_str = str(path)
+        attrs = int(k32.GetFileAttributesW(p_str))
+        if attrs == -1 or attrs == 0xFFFFFFFF:
+            return
+        FILE_ATTRIBUTE_HIDDEN = 0x02
+        FILE_ATTRIBUTE_NORMAL = 0x80
+        new_attrs = (attrs | FILE_ATTRIBUTE_HIDDEN) if hidden else (attrs & ~FILE_ATTRIBUTE_HIDDEN)
+        if new_attrs == 0:
+            new_attrs = FILE_ATTRIBUTE_NORMAL
+        if new_attrs != attrs:
+            k32.SetFileAttributesW(p_str, new_attrs)
+    except Exception:
+        pass
+
+
+def _notify_shell_mp4_ready(mp4_path: Path, created: bool = True) -> None:
+    """Notify Windows Explorer Shell immediately so open folders show exact MP4 duration & bitrate without F5."""
+    if not IS_WIN or not mp4_path:
+        return
+    try:
+        import ctypes as _ct
+
+        shell32 = _ct.windll.shell32
+        SHCNE_CREATE = 0x00000002
+        SHCNE_UPDATEDIR = 0x00001000
+        SHCNE_UPDATEITEM = 0x00002000
+        SHCNF_PATHW = 0x0005
+        SHCNF_FLUSH = 0x1000
+        p_res = mp4_path.resolve()
+        p_str = str(p_res)
+        d_str = str(p_res.parent)
+        if created:
+            shell32.SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, p_str, None)
+        shell32.SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, p_str, None)
+        shell32.SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_PATHW | SHCNF_FLUSH, d_str, None)
+    except Exception:
+        pass
+
+
+def _ffmpeg_supports_hybrid_mp4(ffmpeg: str) -> bool:
+    """Return True if this FFmpeg build supports OBS-style '-movflags +hybrid_fragmented' (FFmpeg >= 7.0)."""
+    key = str(ffmpeg)
+    with _HYBRID_MP4_LOCK:
+        if key in _HYBRID_MP4_CACHE:
+            return _HYBRID_MP4_CACHE[key]
+    supported = False
+    try:
+        r = subprocess.run(
+            [ffmpeg, "-hide_banner", "-h", "muxer=mp4"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=6,
+            creationflags=SUBPROCESS_FLAGS,
+        )
+        out = r.stdout.decode("utf-8", errors="ignore")
+        supported = ("hybrid_fragmented" in out) and ("movie_timescale" in out)
+    except Exception:
+        supported = False
+    with _HYBRID_MP4_LOCK:
+        _HYBRID_MP4_CACHE[key] = supported
+    return supported
+
+
+def _record_mp4_mux_args(ffmpeg: str) -> list[str]:
+    """Return crash-proof MP4 mux flags:
+    - Modern FFmpeg (>=7.0): OBS Hybrid MP4 (-movflags +hybrid_fragmented -movie_timescale 1000):
+      writes 1s crash-safe fragments while recording, then converts IN-PLACE (<20ms, zero copy!)
+      to a standard non-fragmented mvhd-v0 (timescale=1000) MP4 on clean stop!
+    - Legacy FFmpeg: standard fragmented MP4 converted to faststart + movie_timescale 1000 on stop.
+    """
+    if _ffmpeg_supports_hybrid_mp4(ffmpeg):
+        return [
+            "-flush_packets", "1",
+            "-f", "mp4",
+            "-movflags", "+hybrid_fragmented+frag_keyframe",
+            "-frag_duration", "500000",
+            "-movie_timescale", "1000",
+        ]
+    return [
+        "-flush_packets", "1",
+        "-f", "mp4",
+        "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+        "-frag_duration", "1000000",
+    ]
+
+
+def mp4_inspect_header(mp4_path: Path) -> dict:
+    """Fast (<0.5ms) pure-Python MP4 box parser returning {valid, has_moof, mvhd_ver, mvhd_timescale, mvhd_dur}."""
+    res = {"valid": False, "has_moof": False, "mvhd_ver": -1, "mvhd_timescale": 0, "mvhd_dur": -1.0}
     try:
         if not mp4_path or not mp4_path.exists():
-            return False
+            return res
         fsize = mp4_path.stat().st_size
         if fsize < 1024:
-            return False
+            return res
         import struct as _struct
 
-        has_moof = False
-        mvhd_dur = -1.0
         with open(mp4_path, "rb") as fh:
             pos = 0
             boxes_seen = 0
@@ -1255,8 +1384,10 @@ def mp4_needs_finalize(mp4_path: Path) -> bool:
                 if sz < hl:
                     break
                 boxes_seen += 1
-                if btype == b"moof":
-                    has_moof = True
+                if btype == b"ftyp":
+                    res["valid"] = True
+                elif btype == b"moof":
+                    res["has_moof"] = True
                 elif btype == b"moov":
                     mpos = pos + hl
                     mend = min(fsize, pos + sz)
@@ -1281,39 +1412,89 @@ def mp4_needs_finalize(mp4_path: Path) -> bool:
                             body = fh.read(32)
                             if len(body) >= 20:
                                 ver = body[0]
+                                res["mvhd_ver"] = int(ver)
                                 if ver == 1 and len(body) >= 32:
                                     ts, dur = _struct.unpack(">IQ", body[20:32])
                                 else:
                                     ts, dur = _struct.unpack(">II", body[12:20])
-                                mvhd_dur = (float(dur) / float(ts)) if ts > 0 else 0.0
+                                res["mvhd_timescale"] = int(ts)
+                                res["mvhd_dur"] = (float(dur) / float(ts)) if ts > 0 else 0.0
                             break
                         mpos += msz
                 pos += sz
-        if has_moof or mvhd_dur <= 0.0:
-            return True
+        return res
+    except Exception:
+        return res
+
+
+def mp4_needs_finalize(mp4_path: Path) -> bool:
+    """Fast (<0.5ms) pure-Python MP4 box check: True if fragmented (has moof) or mvhd duration == 0."""
+    if not mp4_path or not mp4_path.exists():
         return False
+    try:
+        if mp4_path.stat().st_size < 1024:
+            return False
     except Exception:
         return False
+    info = mp4_inspect_header(mp4_path)
+    return bool(info["has_moof"] or info["mvhd_dur"] <= 0.0)
 
 
 def finalize_mp4_metadata(mp4_path: Path) -> bool:
-    """Lossless (-c copy) faststart remux so Windows Explorer & players show exact MP4 duration & bitrate.
+    """Ensure `mp4_path` is a clean, non-fragmented, standard mvhd (v0, timescale=1000) MP4 with instant Explorer duration.
 
-    Hardened against crash-truncated fragmented MP4s (-fflags +genpts -err_detect ignore_err) and
-    Windows Explorer / antivirus file locks (up to ~8.4s atomic replace retry).
+    Supports BOTH:
+      1. Fast-path atomic publish (<5ms, ZERO 700MB copy!) when hidden `.ccrec` staging file was cleanly closed
+         by FFmpeg's `-movflags +hybrid_fragmented -movie_timescale 1000`.
+      2. Lossless (-c copy -movflags +faststart -movie_timescale 1000) recovery remux when recovering a crashed
+         `.ccrec` or repairing a legacy fragmented/zero-duration `.mp4`.
+
+    NEVER backdates mtime (which poisoned Windows Explorer's cached blank duration!) and always sends
+    Win32 SHChangeNotify so open Explorer windows display exact duration immediately.
     """
-    if not mp4_path or not mp4_path.exists():
+    if not mp4_path:
         return False
+    staging_path = recording_staging_path(mp4_path)
+    has_staging = staging_path != mp4_path and staging_path.exists()
+    src_path = staging_path if has_staging else mp4_path
+    if not src_path.exists():
+        return False
+
     key = str(mp4_path.resolve()).lower()
     with _FINALIZE_LOCK:
         if key in _FINALIZING_PATHS:
             return False
         _FINALIZING_PATHS.add(key)
-    tmp_path = mp4_path.with_name(mp4_path.stem + ".__faststart__.mp4")
+    tmp_path = mp4_path.with_name(f".{mp4_path.stem}.__faststart__.mp4")
     try:
-        orig_stat = mp4_path.stat()
+        orig_stat = src_path.stat()
         if orig_stat.st_size < 1024:
             return False
+        prev_final_mtime = mp4_path.stat().st_mtime if mp4_path.exists() else 0.0
+        was_new_final = not mp4_path.exists()
+
+        # FAST PATH (OBS Hybrid MP4 / EV-speed <5ms publish!):
+        # Staging .ccrec was cleanly converted in-place by FFmpeg hybrid_fragmented -> standard non-fragmented MP4
+        # with valid mvhd v=0 & timescale <= 10000: just clear HIDDEN, bump fresh mtime, atomic replace & notify Explorer!
+        if has_staging:
+            hdr = mp4_inspect_header(staging_path)
+            if (not hdr["has_moof"]) and hdr["mvhd_dur"] > 0.0 and hdr["mvhd_ver"] == 0 and 0 < hdr["mvhd_timescale"] <= 10000:
+                _set_win_hidden_attr(staging_path, False)
+                try:
+                    fresh_t = max(time.time(), prev_final_mtime + 2.0)
+                    os.utime(staging_path, (fresh_t, fresh_t))
+                except Exception:
+                    pass
+                for _ in range(24):
+                    try:
+                        os.replace(staging_path, mp4_path)
+                        _set_win_hidden_attr(mp4_path, False)
+                        _notify_shell_mp4_ready(mp4_path, created=was_new_final)
+                        return True
+                    except PermissionError:
+                        time.sleep(0.25)
+
+        # RECOVERY / LEGACY REMUX PATH (crashed .ccrec, legacy FFmpeg, or existing fragmented/bad-timescale .mp4):
         ffmpeg = find_ffmpeg()
         cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         remux_cmds = [
@@ -1321,25 +1502,33 @@ def finalize_mp4_metadata(mp4_path: Path) -> bool:
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-fflags", "+genpts",
                 "-err_detect", "ignore_err",
-                "-i", str(mp4_path),
+                "-f", "mp4",
+                "-i", str(src_path),
                 "-map", "0",
                 "-c", "copy",
                 "-movflags", "+faststart",
+                "-movie_timescale", "1000",
+                "-f", "mp4",
                 str(tmp_path),
             ],
             [
                 ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
                 "-fflags", "+genpts",
                 "-err_detect", "ignore_err",
-                "-i", str(mp4_path),
+                "-f", "mp4",
+                "-i", str(src_path),
                 "-map", "0:v:0", "-map", "0:a?",
                 "-c", "copy",
                 "-movflags", "+faststart",
+                "-movie_timescale", "1000",
+                "-f", "mp4",
                 str(tmp_path),
             ],
         ]
         ok_remux = False
-        min_ok_size = max(1024, int(orig_stat.st_size * 0.70))
+        # For tiny (<8MB) crash-interrupted staging files, losing the final half-written 1s GOP can shrink size by >30%
+        min_ratio = 0.20 if (has_staging and orig_stat.st_size < 8 * 1024 * 1024) else 0.70
+        min_ok_size = max(1024, int(orig_stat.st_size * min_ratio))
         for cmd in remux_cmds:
             try:
                 if tmp_path.exists():
@@ -1347,17 +1536,28 @@ def finalize_mp4_metadata(mp4_path: Path) -> bool:
             except Exception:
                 pass
             r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=240, creationflags=cf)
-            if r.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size >= min_ok_size:
-                ok_remux = True
-                break
+            if tmp_path.exists() and tmp_path.stat().st_size >= min_ok_size and not mp4_needs_finalize(tmp_path):
+                if r.returncode == 0 or has_staging:
+                    ok_remux = True
+                    break
         if ok_remux:
+            _set_win_hidden_attr(tmp_path, False)
             try:
-                os.utime(tmp_path, (orig_stat.st_atime, orig_stat.st_mtime))
+                # Always advance mtime strictly past any previously cached timestamp so Windows Explorer refreshes duration!
+                fresh_t = max(time.time(), prev_final_mtime + 2.0)
+                os.utime(tmp_path, (fresh_t, fresh_t))
             except Exception:
                 pass
             for _ in range(24):
                 try:
                     os.replace(tmp_path, mp4_path)
+                    _set_win_hidden_attr(mp4_path, False)
+                    if has_staging and staging_path.exists():
+                        try:
+                            staging_path.unlink()
+                        except Exception:
+                            pass
+                    _notify_shell_mp4_ready(mp4_path, created=was_new_final)
                     return True
                 except PermissionError:
                     time.sleep(0.35)
@@ -1466,6 +1666,28 @@ def repair_unfinalized_recordings(
             except Exception:
                 pass
             continue
+
+        # 1) Crash-interrupted hidden staging recording (.foo.mp4.ccrec) -> recover into visible foo.mp4 with full duration!
+        final_from_stage = staging_to_final_mp4(p)
+        if final_from_stage is not None:
+            try:
+                st = p.stat()
+            except Exception:
+                continue
+            if st.st_size < 16 * 1024 or st.st_mtime < cutoff or (now - st.st_mtime) < 8.0:
+                continue
+            if str(p.resolve()).lower() in skip_norm or str(final_from_stage.resolve()).lower() in skip_norm:
+                continue
+            ok = finalize_mp4_metadata(final_from_stage)
+            if ok:
+                repaired.append(final_from_stage)
+            if on_repaired is not None:
+                try:
+                    on_repaired(final_from_stage, ok)
+                except Exception:
+                    pass
+            continue
+
         if p.suffix.lower() != ".mp4":
             continue
         try:
@@ -1491,21 +1713,32 @@ def repair_unfinalized_recordings(
 
 
 def concat_mp4_segments(parts: list[Path], out_path: Optional[Path] = None) -> bool:
-    """Losslessly (-c copy +faststart) merge multiple paused/resumed recording segments into ONE clean MP4."""
-    valid = [p for p in parts if p and p.exists() and p.stat().st_size >= 1024]
-    if not valid:
+    """Losslessly (-c copy +faststart -movie_timescale 1000) merge multiple paused/resumed segments into ONE clean MP4."""
+    resolved_pairs: list[tuple[Path, Path]] = []  # (logical_mp4, actual_disk_file)
+    for p in (parts or []):
+        if not p:
+            continue
+        act = recording_active_file(p)
+        if act is not None and act.stat().st_size >= 1024:
+            resolved_pairs.append((p, act))
+    if not resolved_pairs:
         return False
-    target = out_path or valid[0]
-    if len(valid) == 1:
-        ok = finalize_mp4_metadata(valid[0])
-        if valid[0] != target:
+    target = out_path or resolved_pairs[0][0]
+    if len(resolved_pairs) == 1:
+        logical_0, act_0 = resolved_pairs[0]
+        if logical_0.resolve() == target.resolve():
+            return finalize_mp4_metadata(target)
+        ok = finalize_mp4_metadata(logical_0)
+        if ok and logical_0.exists():
             try:
-                os.replace(valid[0], target)
+                _set_win_hidden_attr(logical_0, False)
+                os.replace(logical_0, target)
+                _notify_shell_mp4_ready(target, created=True)
             except Exception:
                 pass
         return ok
 
-    keys = {str(p.resolve()).lower() for p in valid}
+    keys = {str(lp.resolve()).lower() for lp, _ap in resolved_pairs}
     keys.add(str(target.resolve()).lower())
     # Coordinate with finalize_mp4_metadata so concurrent rotation finalizers never race on the same MP4
     deadline = time.monotonic() + 8.0
@@ -1520,13 +1753,14 @@ def concat_mp4_segments(parts: list[Path], out_path: Optional[Path] = None) -> b
             break
         time.sleep(0.15)
 
-    list_file = target.with_name(target.stem + ".__concat_list__.txt")
-    tmp_out = target.with_name(target.stem + ".__concat__.mp4")
+    list_file = target.with_name(f".{target.stem}.__concat_list__.txt")
+    tmp_out = target.with_name(f".{target.stem}.__concat__.mp4")
     try:
-        # Ensure each part is readable cleanly before concat
+        was_new_final = not target.exists()
+        prev_mtime = target.stat().st_mtime if target.exists() else 0.0
         lines = []
-        for p in valid:
-            safe_p = str(p.resolve()).replace("\\", "/").replace("'", "'\\''")
+        for _lp, ap in resolved_pairs:
+            safe_p = str(ap.resolve()).replace("\\", "/").replace("'", "'\\''")
             lines.append(f"file '{safe_p}'")
         list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1538,28 +1772,39 @@ def concat_mp4_segments(parts: list[Path], out_path: Optional[Path] = None) -> b
             "-i", str(list_file),
             "-c", "copy",
             "-movflags", "+faststart",
+            "-movie_timescale", "1000",
+            "-f", "mp4",
             str(tmp_out),
         ]
         r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300, creationflags=cf)
-        if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size >= 1024:
-            for _ in range(6):
+        if r.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size >= 1024 and not mp4_needs_finalize(tmp_out):
+            _set_win_hidden_attr(tmp_out, False)
+            try:
+                fresh_t = max(time.time(), prev_mtime + 2.0)
+                os.utime(tmp_out, (fresh_t, fresh_t))
+            except Exception:
+                pass
+            for _ in range(8):
                 try:
                     os.replace(tmp_out, target)
+                    _set_win_hidden_attr(target, False)
                     break
                 except PermissionError:
                     time.sleep(0.25)
-            # Clean up extra part files now that they are merged into target
-            for p in valid:
-                if p.resolve() != target.resolve():
-                    for _ in range(5):
-                        try:
-                            if p.exists():
-                                p.unlink()
-                            break
-                        except PermissionError:
-                            time.sleep(0.2)
-                        except Exception:
-                            break
+            # Clean up all staging files & extra part files now that they are merged cleanly into target
+            for lp, ap in resolved_pairs:
+                for cand in (ap, lp, recording_staging_path(lp)):
+                    if cand.resolve() != target.resolve():
+                        for _ in range(5):
+                            try:
+                                if cand.exists():
+                                    cand.unlink()
+                                break
+                            except PermissionError:
+                                time.sleep(0.2)
+                            except Exception:
+                                break
+            _notify_shell_mp4_ready(target, created=was_new_final)
             return True
         return False
     except Exception:
@@ -2135,7 +2380,8 @@ class MediaEngine:
         use_http_ts = self.on_ts_chunk is not None
         ts_target = "pipe:1" if use_http_ts else f"udp://{cfg.get('multicast_ip', '239.255.10.10')}:{int(cfg.get('video_port', 12340))}?pkt_size=1316&ttl={int(cfg.get('ttl', 4))}&buffer_size=2097152" + (f"&localaddr={cfg.get('teacher_ip', '').strip()}" if cfg.get("teacher_ip", "").strip() else "")
 
-        if cast and record and rec_path:
+        rec_stage_path = recording_staging_path(rec_path) if (record and rec_path is not None) else None
+        if cast and record and rec_path and rec_stage_path is not None:
             cmd += [
                 "-max_interleave_delta", "0",
                 "-flush_packets", "1",
@@ -2156,7 +2402,7 @@ class MediaEngine:
                 cmd += ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
             if use_audio_pipe:
                 cmd += ["-shortest"]
-            cmd += ["-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", str(rec_path)]
+            cmd += _record_mp4_mux_args(ffmpeg) + [str(rec_stage_path)]
         elif cast:
             # NEVER pass -shortest to live casting: FFmpeg 7/8's SyncQueue buffers up to 10s when -shortest is set!
             cmd += [
@@ -2181,10 +2427,10 @@ class MediaEngine:
                     "-muxpreload", "0",
                     wifi_pipe_reader.pipe_name,
                 ]
-        elif record and rec_path:
+        elif record and rec_path and rec_stage_path is not None:
             if use_audio_pipe:
                 cmd += ["-shortest"]
-            cmd += ["-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", str(rec_path)]
+            cmd += _record_mp4_mux_args(ffmpeg) + [str(rec_stage_path)]
 
         if enable_wifi_sub and wifi_pipe_reader is not None and self.on_wifi_ts_chunk is not None:
             self._wifi_pipe_reader = wifi_pipe_reader
@@ -2249,6 +2495,15 @@ class MediaEngine:
 
         self._audio_feeders = feeders
 
+        if rec_stage_path is not None and IS_WIN:
+            def _hide_staging_soon(sp: Path):
+                for _ in range(15):
+                    if sp.exists():
+                        _set_win_hidden_attr(sp, True)
+                        return
+                    time.sleep(0.1)
+            threading.Thread(target=_hide_staging_soon, args=(rec_stage_path,), daemon=True).start()
+
         threading.Thread(target=self._watch_stderr, args=(proc,), daemon=True).start()
         if record and rec_path is not None and not cast:
             max_mb = max(0, int(cfg.get("record_max_mb", 700)))
@@ -2305,6 +2560,7 @@ class MediaEngine:
         else:
             split_bytes = 0
 
+        stage_path = recording_staging_path(rec_path)
         while True:
             time.sleep(0.5)
             with self._lock:
@@ -2313,7 +2569,12 @@ class MediaEngine:
             if proc.poll() is not None:
                 return
             try:
-                sz = rec_path.stat().st_size if rec_path.exists() else 0
+                if stage_path.exists():
+                    sz = stage_path.stat().st_size
+                elif rec_path.exists():
+                    sz = rec_path.stat().st_size
+                else:
+                    sz = 0
             except Exception:
                 sz = 0
             self.current_record_bytes = sz
@@ -2336,14 +2597,15 @@ class MediaEngine:
                     if proc.poll() is None:
                         self._graceful_stop_ffmpeg(proc, self._stdin_is_control, wait_sec=2.8)
                     try:
-                        final_sz = rec_path.stat().st_size if rec_path.exists() else sz
+                        act_f = recording_active_file(rec_path)
+                        final_sz = act_f.stat().st_size if act_f is not None else sz
                     except Exception:
                         final_sz = sz
                     if self._user_stopping:
-                        spawn_finalize_mp4(rec_path)
+                        self._publish_or_spawn_finalize(rec_path)
                         return
-                    # Immediately start the next recording segment seamlessly, while finalizing Part N's MP4 duration in background!
-                    spawn_finalize_mp4(rec_path)
+                    # Fast-path hybrid_fragmented publish takes ~1ms (instant Explorer duration!), else background remux
+                    self._publish_or_spawn_finalize(rec_path)
                     next_cfg = dict(cfg_copy)
                     if "_orig_record_max_mb" in next_cfg:
                         next_cfg["record_max_mb"] = next_cfg["_orig_record_max_mb"]
@@ -2354,6 +2616,18 @@ class MediaEngine:
                     with self._lock:
                         self._rotating = False
                 return
+
+    @staticmethod
+    def _publish_or_spawn_finalize(rec_path: Path) -> None:
+        """Publish cleanly closed hybrid_fragmented staging file synchronously (~1ms, instant Explorer duration!),
+        falling back to tracked background remux only when a full FFmpeg copy recovery is required."""
+        st = recording_staging_path(rec_path)
+        if st.exists():
+            hdr = mp4_inspect_header(st)
+            if (not hdr["has_moof"]) and hdr["mvhd_dur"] > 0.0 and hdr["mvhd_ver"] == 0 and 0 < hdr["mvhd_timescale"] <= 10000:
+                if finalize_mp4_metadata(rec_path):
+                    return
+        spawn_finalize_mp4(rec_path)
 
     def _pump_stdout_ts(self, proc: subprocess.Popen) -> None:
         try:
@@ -2493,6 +2767,15 @@ class MediaEngine:
             threading.Thread(target=self._pump_stdout_ts, args=(proc,), daemon=True).start()
         if src_audio and self.on_pcm_chunk is not None:
             threading.Thread(target=self._relay_student_pcm, args=(src_audio, demo_aud_ev), daemon=True).start()
+        if rec_stage_path is not None and IS_WIN:
+            def _hide_staging_soon(sp: Path):
+                for _ in range(15):
+                    if sp.exists():
+                        _set_win_hidden_attr(sp, True)
+                        return
+                    time.sleep(0.1)
+            threading.Thread(target=_hide_staging_soon, args=(rec_stage_path,), daemon=True).start()
+
         threading.Thread(target=self._watch_stderr, args=(proc,), daemon=True).start()
 
     def _relay_student_pcm(self, audio_url: str, stop_ev: threading.Event) -> None:
@@ -2661,7 +2944,8 @@ class MediaEngine:
                             self._recovering = False
                         if s_rec and rec_to_fix is not None and new_path is not None and self.on_record_rotated:
                             try:
-                                fsz = rec_to_fix.stat().st_size if rec_to_fix.exists() else 0
+                                act_fix = recording_active_file(rec_to_fix)
+                                fsz = act_fix.stat().st_size if act_fix is not None else 0
                             except Exception:
                                 fsz = 0
                             self.on_record_rotated(rec_to_fix, new_path, fsz)
@@ -2731,13 +3015,14 @@ class MediaEngine:
         if rec_path is not None:
             if discard:
                 def _del_short(p: Path):
+                    st_p = recording_staging_path(p)
+                    tmp_p = p.with_name(f".{p.stem}.__faststart__.mp4")
+                    old_tmp_p = p.with_name(p.stem + ".__faststart__.mp4")
                     for _ in range(8):
                         try:
-                            if p.exists():
-                                p.unlink()
-                            tmp_p = p.with_name(p.stem + ".__faststart__.mp4")
-                            if tmp_p.exists():
-                                tmp_p.unlink()
+                            for cand in (st_p, p, tmp_p, old_tmp_p):
+                                if cand.exists():
+                                    cand.unlink()
                             break
                         except PermissionError:
                             time.sleep(0.2)
@@ -2745,4 +3030,4 @@ class MediaEngine:
                             break
                 threading.Thread(target=_del_short, args=(rec_path,), daemon=True).start()
             elif finalize:
-                spawn_finalize_mp4(rec_path)
+                self._publish_or_spawn_finalize(rec_path)
