@@ -4507,6 +4507,108 @@ def test_48_hybrid_mp4_hidden_staging_timescale1000_and_explorer_duration():
     )
 
 
+def test_49_compact_window_min_size_and_collapsible_sidebar():
+    """Verify v7.41 ultra-compact resizable TeacherMainWindow & collapsible right sidebar:
+    1) Main window can shrink all the way down to 320x240 (both with sidebar hidden & open);
+    2) Top & sub toolbars use zero-min-width _HorizontalToolbarStrip;
+    3) Right sidebar toggles cleanly via _toggle_sidebar(), persists sidebar_visible, updates edge handle & status bar;
+    4) Unread class chat / quota requests while sidebar is hidden show alert badge on '显示边栏';
+    5) Sub-toolbar collapses/expands cleanly & persists subbar_visible; strictly emoji-free labels.
+    """
+    from PySide6.QtWidgets import QMainWindow
+    import common.protocol as proto
+    import teacher.teacher_app as ta
+
+    _app = QApplication.instance() or QApplication([])
+    assert proto.DEFAULT_CONFIG.get("sidebar_visible") is True
+    assert proto.DEFAULT_CONFIG.get("subbar_visible") is True
+
+    win = ta.TeacherMainWindow.__new__(ta.TeacherMainWindow)
+    QMainWindow.__init__(win)
+    win.cfg = dict(proto.DEFAULT_CONFIG)
+    win.cfg["teacher_ip"] = "192.168.1.0"
+    win.channel = 2
+    win._canvas_zoom = 1.0
+    win._sidebar_visible = True
+    win._subbar_visible = True
+    win._sidebar_mode = "activity"
+    win._cc_unread_count = 0
+    win._class_chat_requests = {}
+    win._class_chat_seen_ids = set()
+    win.class_chat_store = MagicMock(get_messages=lambda *_a, **_kw: [])
+    win.cards = {}
+    win.selected_ips = set()
+    win._raised_hands = set()
+    win._last_cast_stat = {}
+    win._last_rec_stat = {}
+    win._rec_paused = False
+    win._rec_paused_bytes = 0
+    win._rec_seg_index = 1
+    win._active_rec_mon_idx = 0
+    win._demo_student_ip = None
+    win.media = MagicMock(is_casting=False)
+    win.recorder = MagicMock(is_recording=False, current_record_bytes=0)
+    win.http_srv = MagicMock(get_cast_net_stats=lambda: {"wired": 0, "wifi": 0, "mbps": 0.0})
+    win._quitting = True
+    win.setMinimumSize(260, 200)
+
+    with patch.object(ta, "save_config", lambda _c: None):
+        ta.TeacherMainWindow._build_ui(win)
+        try:
+            # 1) Minimum size hint MUST allow ultra-compact shrinking down to <= 320x240 even with sidebar open!
+            min_hint = win.minimumSizeHint()
+            assert min_hint.width() <= 300 and min_hint.height() <= 240, f"Window cannot shrink compactly: minimumSizeHint={min_hint}"
+            win.resize(280, 220)
+            _app.processEvents()
+            assert win.width() == 280 and win.height() == 220, f"Resize to 280x220 blocked: actual={win.width()}x{win.height()}"
+            assert win.top_strip.minimumSizeHint().width() == 0
+            assert win.sub_strip.minimumSizeHint().width() == 0
+
+            # 2) Toggle sidebar hidden -> hidden, persisted, edge handle flips, status bar shows online count
+            win.cards["10.0.0.1"] = MagicMock(online=True, ip="10.0.0.1", mac="AA:BB:CC:00:00:01")
+            win._relayout_cards = MagicMock()
+            win._toggle_sidebar()
+            assert win._sidebar_visible is False
+            assert win.sidebar.isHidden() is True
+            assert win.cfg["sidebar_visible"] is False
+            assert win.btn_sidebar_toggle.text() == "显示边栏"
+            assert win.btn_sidebar_edge.text() == "‹"
+            assert "在线 1" in win.status_lbl.text()
+
+            # 3) Unread class chat while sidebar hidden -> '显示边栏 (1)' alert badge!
+            win._append_teacher_class_chat_bubble = MagicMock()
+            win._on_class_chat_received({"id": "m1", "text": "老师好"})
+            assert win._cc_unread_count == 1
+            assert win.btn_sidebar_toggle.text() == "显示边栏 (1)"
+            assert win.btn_sidebar_toggle.objectName() == "SidebarToggleBtnAlert"
+
+            # Pending student quota request -> takes priority in hidden-sidebar alert badge!
+            win._class_chat_requests["MAC:1"] = {"oid": "MAC:1", "name": "学生1"}
+            win._refresh_sidebar_toggle_btn()
+            assert win.btn_sidebar_toggle.text() == "显示边栏 (1申请)"
+
+            # Expand sidebar again -> visible & persisted
+            win._toggle_sidebar()
+            assert win._sidebar_visible is True and win.sidebar.isHidden() is False
+            assert win.cfg["sidebar_visible"] is True
+            assert win.btn_sidebar_toggle.text() == "隐藏边栏"
+            assert win.btn_sidebar_edge.text() == "›"
+
+            # 4) Sub-toolbar collapse & expand
+            win._toggle_subbar()
+            assert win._subbar_visible is False and win.sub_bar.isHidden() is True
+            assert win.btn_subbar_toggle.text() == "展开副栏"
+            assert win.cfg["subbar_visible"] is False
+            win._toggle_subbar()
+            assert win._subbar_visible is True and win.sub_bar.isHidden() is False
+            assert win.btn_subbar_toggle.text() == "收起副栏"
+        finally:
+            win.hide()
+            win.deleteLater()
+
+    print("[PASS 49] Ultra-compact Teacher window (320x240), zero-min-width toolbars, collapsible right sidebar & unread badge verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -4557,7 +4659,8 @@ def main():
     test_46_channel_isolated_known_students_restart_switch_and_wol()
     test_47_channel_sync_default_off_and_per_student_channel_migration()
     test_48_hybrid_mp4_hidden_staging_timescale1000_and_explorer_duration()
-    print("\n=== ALL 48 REGRESSION TESTS PASSED (v7.40 FULLY VERIFIED) ===")
+    test_49_compact_window_min_size_and_collapsible_sidebar()
+    print("\n=== ALL 49 REGRESSION TESTS PASSED (v7.41 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

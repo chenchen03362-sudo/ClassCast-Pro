@@ -24,6 +24,72 @@ QFrame#RightSidebar {
     background-color: #FFFFFF;
     border-left: 1px solid #E5E5EA;
 }
+QScrollArea#ToolbarStrip {
+    background: transparent;
+    border: none;
+}
+QScrollArea#ToolbarStrip > QWidget > QWidget {
+    background: transparent;
+}
+QScrollArea#ToolbarStrip QScrollBar:horizontal {
+    height: 4px;
+    background: transparent;
+    margin: 0px 4px 1px 4px;
+}
+QScrollArea#ToolbarStrip QScrollBar::handle:horizontal {
+    background: rgba(29, 29, 31, 0.22);
+    border-radius: 2px;
+    min-width: 28px;
+}
+QScrollArea#ToolbarStrip QScrollBar::handle:horizontal:hover {
+    background: rgba(29, 29, 31, 0.42);
+}
+QScrollArea#ToolbarStrip QScrollBar::add-line:horizontal,
+QScrollArea#ToolbarStrip QScrollBar::sub-line:horizontal,
+QScrollArea#ToolbarStrip QScrollBar::add-page:horizontal,
+QScrollArea#ToolbarStrip QScrollBar::sub-page:horizontal {
+    background: transparent;
+    width: 0px;
+}
+QPushButton#SidebarToggleBtn {
+    background-color: #F2F2F7;
+    color: #1D1D1F;
+    border: 1px solid #D2D2D7;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton#SidebarToggleBtn:hover {
+    background-color: #E5E5EA;
+    border-color: #AEAEB2;
+}
+QPushButton#SidebarToggleBtnAlert {
+    background-color: #EAF3FF;
+    color: #007AFF;
+    border: 1px solid #99C7FF;
+    border-radius: 7px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 700;
+}
+QPushButton#SidebarToggleBtnAlert:hover {
+    background-color: #D9EBFF;
+}
+QPushButton#SidebarEdgeHandle {
+    background-color: #EFEFF4;
+    color: #8E8E93;
+    border: none;
+    border-left: 1px solid #E5E5EA;
+    border-radius: 0px;
+    padding: 0px;
+    font-size: 13px;
+    font-weight: 700;
+}
+QPushButton#SidebarEdgeHandle:hover {
+    background-color: #E2E8F0;
+    color: #007AFF;
+}
 QFrame#SidebarSegHost {
     background-color: #F2F2F7;
     border: 1px solid #E5E5EA;

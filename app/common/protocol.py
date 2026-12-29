@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.40"
+APP_VERSION = "v7.41"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -132,6 +132,8 @@ DEFAULT_CONFIG = {
     "known_students": {},
     "student_order": [],
     "canvas_zoom": 1.0,
+    "sidebar_visible": True,
+    "subbar_visible": True,
     "student_dock_enabled": True,
     "student_dock_auto_hide": True,
     "student_dock_pos": "top",

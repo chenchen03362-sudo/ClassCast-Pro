@@ -22,7 +22,7 @@ APP_DIR = Path(__file__).resolve().parent.parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from PySide6.QtCore import QMimeData, QPoint, Qt, QTimer, Signal, QObject
+from PySide6.QtCore import QMimeData, QPoint, QSize, Qt, QTimer, Signal, QObject
 from PySide6.QtGui import QAction, QColor, QDrag, QGuiApplication, QIcon, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QTextEdit,
@@ -703,6 +704,67 @@ class StudentCard(QFrame):
         event.accept()
 
 
+class _HorizontalToolbarStrip(QScrollArea):
+    """Frameless horizontal scroll strip with ZERO minimum width so the Teacher window can shrink
+    all the way down to a compact floating monitor without stacking toolbars vertically.
+    At normal desktop width it looks 100% identical to a standard bar; when narrower, mouse-wheel
+    scrolling glides horizontally across overflowing controls.
+    """
+
+    def __init__(self, height: int = 48, parent=None):
+        super().__init__(parent)
+        self._strip_h = int(height)
+        self.setObjectName("ToolbarStrip")
+        self.setFrameShape(QFrame.NoFrame)
+        self.setWidgetResizable(True)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setMinimumWidth(0)
+        self.setFixedHeight(self._strip_h)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, self._strip_h)
+
+    def wheelEvent(self, event):
+        sb = self.horizontalScrollBar()
+        if sb is not None and sb.maximum() > 0:
+            dy = event.angleDelta().y()
+            dx = event.angleDelta().x()
+            delta = dx if dx != 0 else dy
+            if delta != 0:
+                sb.setValue(sb.value() - int(round(delta * 0.6)))
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+
+class _CollapsibleSidebar(QFrame):
+    """Apple right inspector sidebar with preferred 332px width on desktop, but zero minimum width
+    so dragging the main window down to 300x220 is NEVER blocked even while the sidebar is visible.
+    """
+
+    def __init__(self, pref_width: int = 332, parent=None):
+        super().__init__(parent)
+        self._pref_w = int(pref_width)
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(self._pref_w)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+
+    def set_preferred_width(self, w: int) -> None:
+        w = max(0, min(332, int(w)))
+        if w != self._pref_w or self.maximumWidth() != w:
+            self._pref_w = w
+            self.setMaximumWidth(w)
+            self.updateGeometry()
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(0, 0)
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._pref_w, 0)
+
+
 class TeacherMainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -739,6 +801,8 @@ class TeacherMainWindow(QMainWindow):
             self.cfg["student_free_positions"] = {}
         self._canvas_zoom: float = _clamp_canvas_zoom(self.cfg.get("canvas_zoom", 1.0))
         self.cfg["canvas_zoom"] = self._canvas_zoom
+        self._sidebar_visible: bool = bool(self.cfg.get("sidebar_visible", True))
+        self._subbar_visible: bool = bool(self.cfg.get("subbar_visible", True))
         self._zoom_save_timer = QTimer(self)
         self._zoom_save_timer.setSingleShot(True)
         self._zoom_save_timer.setInterval(350)
@@ -756,6 +820,7 @@ class TeacherMainWindow(QMainWindow):
         self._mac_resolved_ips: set[str] = set()
 
         self.setWindowTitle(f"ClassCast Pro 教师端 {APP_VERSION} [频道 {self.channel}] - 60FPS 高清教室系统")
+        self.setMinimumSize(260, 200)
         self.resize(1380, 840)
         self._apply_theme()
 
@@ -935,11 +1000,19 @@ class TeacherMainWindow(QMainWindow):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # 1. Unified Apple macOS Top Toolbar
+        # 1. Unified Apple macOS Top Toolbar (scrollable strip + right-pinned compact controls so window shrinks freely!)
         top_bar = QFrame()
         top_bar.setObjectName("TopToolbar")
-        bar1 = QHBoxLayout(top_bar)
-        bar1.setContentsMargins(16, 10, 16, 10)
+        top_bar.setMinimumWidth(0)
+        top_outer = QHBoxLayout(top_bar)
+        top_outer.setContentsMargins(0, 0, 10, 0)
+        top_outer.setSpacing(6)
+
+        self.top_strip = _HorizontalToolbarStrip(height=52)
+        top_inner = QWidget()
+        top_inner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        bar1 = QHBoxLayout(top_inner)
+        bar1.setContentsMargins(14, 7, 8, 7)
         bar1.setSpacing(7)
 
         brand = QLabel("ClassCast Pro")
@@ -1044,14 +1117,41 @@ class TeacherMainWindow(QMainWindow):
         self.settings_btn.clicked.connect(self._open_unified_settings)
         bar1.addWidget(self.settings_btn)
 
+        self.top_strip.setWidget(top_inner)
+        top_outer.addWidget(self.top_strip, 1)
+
+        # Always-reachable right-pinned view controls (never scrolled out even at 300px compact width!)
+        top_outer.addWidget(self._make_divider())
+
+        self.btn_subbar_toggle = QPushButton("收起副栏" if self._subbar_visible else "展开副栏")
+        self.btn_subbar_toggle.setObjectName("GhostBtn")
+        self.btn_subbar_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_subbar_toggle.setToolTip("显示或隐藏第二排画质/声音/视图工具栏，让窗口进一步变小")
+        self.btn_subbar_toggle.clicked.connect(self._toggle_subbar)
+        top_outer.addWidget(self.btn_subbar_toggle)
+
+        self.btn_sidebar_toggle = QPushButton("隐藏边栏" if self._sidebar_visible else "显示边栏")
+        self.btn_sidebar_toggle.setObjectName("SidebarToggleBtn")
+        self.btn_sidebar_toggle.setCursor(Qt.PointingHandCursor)
+        self.btn_sidebar_toggle.setToolTip("隐藏或展开右侧「教室动态 / 班级聊天」边栏 (快捷键 Ctrl+\\)")
+        self.btn_sidebar_toggle.clicked.connect(self._toggle_sidebar)
+        top_outer.addWidget(self.btn_sidebar_toggle)
+
         root.addWidget(top_bar)
 
-        # 2. Sleek macOS Sub-Toolbar (Broadcast & View Controls)
-        sub_bar = QFrame()
-        sub_bar.setObjectName("SubToolbar")
-        bar2 = QHBoxLayout(sub_bar)
-        bar2.setContentsMargins(16, 7, 16, 7)
-        bar2.setSpacing(12)
+        # 2. Sleek macOS Sub-Toolbar (Broadcast & View Controls — scrollable strip & collapsible!)
+        self.sub_bar = QFrame()
+        self.sub_bar.setObjectName("SubToolbar")
+        self.sub_bar.setMinimumWidth(0)
+        sub_outer = QHBoxLayout(self.sub_bar)
+        sub_outer.setContentsMargins(0, 0, 0, 0)
+        sub_outer.setSpacing(0)
+        self.sub_strip = _HorizontalToolbarStrip(height=42)
+        sub_inner = QWidget()
+        sub_inner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        bar2 = QHBoxLayout(sub_inner)
+        bar2.setContentsMargins(14, 5, 14, 5)
+        bar2.setSpacing(10)
 
         self.chk_force_fs = QCheckBox("强制全屏防切屏")
         self.chk_force_fs.setChecked(bool(self.cfg.get("force_fullscreen", True)))
@@ -1137,9 +1237,12 @@ class TeacherMainWindow(QMainWindow):
         btn_open_hw.clicked.connect(self._open_homework_dir)
         bar2.addWidget(btn_open_hw)
 
-        root.addWidget(sub_bar)
+        self.sub_strip.setWidget(sub_inner)
+        sub_outer.addWidget(self.sub_strip, 1)
+        self.sub_bar.setVisible(self._subbar_visible)
+        root.addWidget(self.sub_bar)
 
-        # 3. Main Body: Spacious Apple Classroom Canvas + Clean Right Inspector Sidebar
+        # 3. Main Body: Spacious Apple Classroom Canvas + Slim Edge Handle + Collapsible Right Inspector Sidebar
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -1147,6 +1250,7 @@ class TeacherMainWindow(QMainWindow):
         self.scroll = _ZoomableScrollArea()
         self.scroll.setObjectName("StudentScroll")
         self.scroll.setWidgetResizable(True)
+        self.scroll.setMinimumSize(80, 60)
         self.scroll.zoom_requested.connect(self._on_canvas_wheel_zoom)
         self.grid_host = _StudentGridCanvas()
         self.grid_host.zoom_scale = self._canvas_zoom
@@ -1174,11 +1278,22 @@ class TeacherMainWindow(QMainWindow):
         self._sc_zoom_out.activated.connect(lambda: self._on_zoom_shortcut(-CANVAS_ZOOM_STEP))
         self._sc_zoom_reset = QShortcut(QKeySequence("Ctrl+0"), self)
         self._sc_zoom_reset.activated.connect(lambda: self._on_zoom_shortcut(0.0))
+        self._sc_sidebar = QShortcut(QKeySequence("Ctrl+\\"), self)
+        self._sc_sidebar.activated.connect(self._toggle_sidebar)
 
-        sidebar = QFrame()
-        sidebar.setObjectName("RightSidebar")
-        sidebar.setFixedWidth(332)
-        right_panel = QVBoxLayout(sidebar)
+        self.btn_sidebar_edge = QPushButton("›" if self._sidebar_visible else "‹")
+        self.btn_sidebar_edge.setObjectName("SidebarEdgeHandle")
+        self.btn_sidebar_edge.setFixedWidth(12)
+        self.btn_sidebar_edge.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.btn_sidebar_edge.setCursor(Qt.PointingHandCursor)
+        self.btn_sidebar_edge.setToolTip("隐藏右侧边栏 (Ctrl+\\)" if self._sidebar_visible else "展开右侧边栏 (Ctrl+\\)")
+        self.btn_sidebar_edge.clicked.connect(self._toggle_sidebar)
+        body.addWidget(self.btn_sidebar_edge)
+
+        self.sidebar = _CollapsibleSidebar(332)
+        self.sidebar.setObjectName("RightSidebar")
+        right_panel = QVBoxLayout(self.sidebar)
+        right_panel.setSizeConstraint(QVBoxLayout.SetNoConstraint)
         right_panel.setContentsMargins(14, 12, 14, 12)
         right_panel.setSpacing(9)
 
@@ -1216,6 +1331,7 @@ class TeacherMainWindow(QMainWindow):
         right_panel.addLayout(pills_row)
 
         self.sidebar_stack = QStackedWidget()
+        self.sidebar_stack.setMinimumSize(0, 0)
 
         # Page 0: 教室动态 (existing log feed)
         page_act = QWidget()
@@ -1227,6 +1343,7 @@ class TeacherMainWindow(QMainWindow):
         act_lay.addWidget(self.online_lbl)
         self.log_list = QListWidget()
         self.log_list.setObjectName("LogList")
+        self.log_list.setMinimumSize(0, 40)
         self.log_list.setWordWrap(True)
         self.log_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         act_lay.addWidget(self.log_list, 1)
@@ -1254,6 +1371,7 @@ class TeacherMainWindow(QMainWindow):
         cc_lay.addWidget(self.cc_req_frame)
 
         self.cc_scroll = QScrollArea()
+        self.cc_scroll.setMinimumSize(0, 40)
         self.cc_scroll.setWidgetResizable(True)
         self.cc_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.cc_scroll.setStyleSheet("QScrollArea { background: #FBFBFD; border: 1px solid #E5E5EA; border-radius: 10px; }")
@@ -1276,6 +1394,7 @@ class TeacherMainWindow(QMainWindow):
         cc_inp_row.addWidget(self.btn_cc_file)
 
         self.ed_class_chat = QLineEdit()
+        self.ed_class_chat.setMinimumWidth(40)
         self.ed_class_chat.setObjectName("CCInput")
         self.ed_class_chat.setPlaceholderText("全班发言 (Enter 发送)...")
         self.ed_class_chat.returnPressed.connect(self._send_teacher_class_chat)
@@ -1294,13 +1413,101 @@ class TeacherMainWindow(QMainWindow):
         # Load recent 24h class chat history immediately into Teacher sidebar
         self._load_initial_class_chat()
 
-        body.addWidget(sidebar)
+        self.sidebar.setVisible(self._sidebar_visible)
+        body.addWidget(self.sidebar)
         root.addLayout(body, 1)
 
-        # 4. Bottom macOS Status Bar
+        # 4. Bottom macOS Status Bar (minimumWidth=0 + Ignored horizontal policy so long text never blocks window shrink!)
         self.status_lbl = QLabel(f"就绪  |  本机 {self.cfg['teacher_ip']}  |  频道 {self.channel}")
+        self.status_lbl.setMinimumWidth(0)
+        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status_lbl.setStyleSheet("color: #6E6E73; font-size: 12px; padding: 3px 10px;")
+        self.statusBar().setSizeGripEnabled(True)
         self.statusBar().addWidget(self.status_lbl, 1)
+        self._refresh_sidebar_toggle_btn()
+
+    def _update_sidebar_width(self):
+        """Keep right sidebar at 332px on desktop widths, and shrink proportionally on narrow windows."""
+        sb = getattr(self, "sidebar", None)
+        if sb is None or not getattr(self, "_sidebar_visible", True):
+            return
+        win_w = self.width() if self.width() > 0 else 1380
+        target_w = 332 if win_w >= 760 else max(120, min(332, int(win_w * 0.44)))
+        if hasattr(sb, "set_preferred_width"):
+            sb.set_preferred_width(target_w)
+        else:
+            sb.setMaximumWidth(target_w)
+
+    def _refresh_sidebar_toggle_btn(self):
+        vis = bool(getattr(self, "_sidebar_visible", True))
+        btn = getattr(self, "btn_sidebar_toggle", None)
+        edge = getattr(self, "btn_sidebar_edge", None)
+        req_cnt = len(getattr(self, "_class_chat_requests", {}) or {})
+        unread = int(getattr(self, "_cc_unread_count", 0) or 0)
+        if btn is not None:
+            if vis:
+                btn.setText("隐藏边栏")
+                btn.setObjectName("SidebarToggleBtn")
+            else:
+                if req_cnt > 0:
+                    btn.setText(f"显示边栏 ({req_cnt}申请)")
+                    btn.setObjectName("SidebarToggleBtnAlert")
+                elif unread > 0:
+                    btn.setText(f"显示边栏 ({unread})")
+                    btn.setObjectName("SidebarToggleBtnAlert")
+                else:
+                    btn.setText("显示边栏")
+                    btn.setObjectName("SidebarToggleBtn")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if edge is not None:
+            edge.setText("›" if vis else "‹")
+            edge.setToolTip("隐藏右侧边栏 (Ctrl+\\)" if vis else "展开右侧边栏 (Ctrl+\\)")
+
+    def _set_sidebar_visible(self, visible: bool, persist: bool = True):
+        vis = bool(visible)
+        self._sidebar_visible = vis
+        if hasattr(self, "sidebar") and self.sidebar is not None:
+            self.sidebar.setVisible(vis)
+        if vis:
+            self._update_sidebar_width()
+            if getattr(self, "_sidebar_mode", "activity") == "class_chat":
+                self._cc_unread_count = 0
+                self._refresh_sidebar_tab_buttons()
+        self._refresh_sidebar_toggle_btn()
+        if persist and isinstance(getattr(self, "cfg", None), dict):
+            self.cfg["sidebar_visible"] = vis
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        if hasattr(self, "recorder") and hasattr(self, "media") and hasattr(self, "status_lbl"):
+            self._refresh_status_bar()
+        if hasattr(self, "cards"):
+            self._relayout_cards()
+            QTimer.singleShot(0, self._relayout_cards)
+
+    def _toggle_sidebar(self):
+        self._set_sidebar_visible(not getattr(self, "_sidebar_visible", True), persist=True)
+
+    def _set_subbar_visible(self, visible: bool, persist: bool = True):
+        vis = bool(visible)
+        self._subbar_visible = vis
+        if hasattr(self, "sub_bar") and self.sub_bar is not None:
+            self.sub_bar.setVisible(vis)
+        if hasattr(self, "btn_subbar_toggle") and self.btn_subbar_toggle is not None:
+            self.btn_subbar_toggle.setText("收起副栏" if vis else "展开副栏")
+        if persist and isinstance(getattr(self, "cfg", None), dict):
+            self.cfg["subbar_visible"] = vis
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+        if hasattr(self, "cards"):
+            QTimer.singleShot(0, self._relayout_cards)
+
+    def _toggle_subbar(self):
+        self._set_subbar_visible(not getattr(self, "_subbar_visible", True), persist=True)
 
     def _build_tray(self):
         self.tray = QSystemTrayIcon(self)
@@ -3345,6 +3552,7 @@ class TeacherMainWindow(QMainWindow):
         for b in (self.btn_tab_activity, self.btn_tab_class_chat):
             b.style().unpolish(b)
             b.style().polish(b)
+        self._refresh_sidebar_toggle_btn()
 
     def _load_initial_class_chat(self):
         for m in self.class_chat_store.get_messages("class_public"):
@@ -3358,7 +3566,7 @@ class TeacherMainWindow(QMainWindow):
 
     def _on_class_chat_received(self, entry: dict):
         self._append_teacher_class_chat_bubble(entry, auto_scroll=True)
-        if self._sidebar_mode != "class_chat":
+        if self._sidebar_mode != "class_chat" or not getattr(self, "_sidebar_visible", True):
             self._cc_unread_count += 1
             self._refresh_sidebar_tab_buttons()
 
@@ -5530,8 +5738,8 @@ class TeacherMainWindow(QMainWindow):
     def _update_free_canvas_bounds(self):
         if not hasattr(self, "grid_host") or not hasattr(self, "scroll"):
             return
-        max_r = max(600, self.scroll.viewport().width())
-        max_b = max(460, self.scroll.viewport().height())
+        max_r = max(200, self.scroll.viewport().width())
+        max_b = max(140, self.scroll.viewport().height())
         for c in self.cards.values():
             max_r = max(max_r, c.x() + c.width() + 180)
             max_b = max(max_b, c.y() + c.height() + 180)
@@ -5600,6 +5808,7 @@ class TeacherMainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._update_sidebar_width()
         if hasattr(self, "cards") and self.cards:
             self._relayout_cards()
 
@@ -5692,6 +5901,8 @@ class TeacherMainWindow(QMainWindow):
         self.pill_hand.setVisible(hands > 0)
         hint = f"已选中 {sel} 台学生机" if sel else "未选中时默认操作全班在线学生"
         self.online_lbl.setText(hint)
+        if not getattr(self, "_sidebar_visible", True) and hasattr(self, "recorder") and hasattr(self, "media"):
+            self._refresh_status_bar()
 
     def _on_file_uploaded(self, student: str, path_str: str):
         self._log(f"收到作业 [{student}]：{Path(path_str).name}（目录：{self.homework_dir}）")
@@ -5737,7 +5948,13 @@ class TeacherMainWindow(QMainWindow):
         if parts:
             self.status_lbl.setText("  |  ".join(parts))
         else:
-            self.status_lbl.setText(f"就绪  |  本机 {self.cfg['teacher_ip']}  |  频道 {self.channel}")
+            if not getattr(self, "_sidebar_visible", True) and hasattr(self, "cards"):
+                on_n = sum(1 for c in self.cards.values() if c.online)
+                h_n = len(getattr(self, "_raised_hands", set()))
+                cnt_txt = f"在线 {on_n}" + (f" · 举手 {h_n}" if h_n > 0 else "")
+                self.status_lbl.setText(f"{cnt_txt}  |  频道 {self.channel}  |  本机 {self.cfg['teacher_ip']}")
+            else:
+                self.status_lbl.setText(f"就绪  |  本机 {self.cfg['teacher_ip']}  |  频道 {self.channel}")
 
     def _on_rec_rotated(self, old_path_str: str, new_path_str: str, final_bytes: int):
         old_p = Path(old_path_str)
