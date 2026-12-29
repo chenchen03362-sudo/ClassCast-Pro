@@ -27,8 +27,8 @@
     Boolean(button.classList?.contains("is-disabled"));
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-  function sendBridge(path, method = "GET", body = null, timeoutMs = 2400) {
-    return new Promise((resolve) => {
+  async function sendBridge(path, method = "GET", body = null, timeoutMs = 2400) {
+    const viaBg = await new Promise((resolve) => {
       try {
         if (!chrome?.runtime?.id) {
           resolve({ ok: false, status: 0, error: "extension_reloaded" });
@@ -48,6 +48,34 @@
         resolve({ ok: false, status: 0, error: String(err) });
       }
     });
+    if (viaBg && (viaBg.ok || (viaBg.status && viaBg.status > 0))) return viaBg;
+
+    // Fallback: direct local CORS fetch (works on HTTP teaching page even before reloading MV3 service worker)
+    const cleanPath = String(path || "").startsWith("/") ? path : `/${path}`;
+    const url = `http://127.0.0.1:12345${cleanPath}`;
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), Math.max(800, Number(timeoutMs) || 2400)) : null;
+    try {
+      const opts = { method, mode: "cors", cache: "no-store", headers: { Accept: "application/json" } };
+      if (controller) opts.signal = controller.signal;
+      if (body !== null && method !== "GET") {
+        opts.headers["Content-Type"] = "application/json";
+        opts.body = JSON.stringify(body);
+      }
+      const resp = await fetch(url, opts);
+      const rawText = await resp.text();
+      let data = null;
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+      return { ok: resp.ok, status: resp.status, data };
+    } catch (err) {
+      return { ok: false, status: 0, error: String(err?.message || err) };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   function locate() {
