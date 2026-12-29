@@ -438,6 +438,14 @@ QComboBox::drop-down {
     border: none;
     width: 20px;
 }
+QComboBox#CompactCombo {
+    padding: 3px 6px 3px 8px;
+    font-size: 12px;
+}
+QComboBox#CompactCombo::drop-down {
+    border: none;
+    width: 18px;
+}
 QComboBox QAbstractItemView {
     background-color: #FFFFFF;
     color: #1D1D1F;

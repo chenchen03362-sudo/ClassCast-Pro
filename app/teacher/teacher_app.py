@@ -1288,28 +1288,6 @@ class TeacherMainWindow(QMainWindow):
         bar2.addWidget(self.btn_cast_mic_audio)
         self._refresh_cast_audio_buttons()
 
-        lbl_q = QLabel("画质")
-        lbl_q.setObjectName("MutedLabel")
-        bar2.addWidget(lbl_q)
-        self.cmb_quality = QComboBox()
-        self.cmb_quality.addItems([
-            "极速零延迟 1080p60 (8M GPU直通)",
-            "高清均衡 1080p60 (12M)",
-            "超清锐利 1080p60 (16M)",
-            "原画极清 1080p60 (24M)",
-            "Wi-Fi 省流 720p60 (5M)",
-        ])
-        saved_q_idx = int(self.cfg.get("cast_quality_idx", 0))
-        self.cmb_quality.setCurrentIndex(saved_q_idx if 0 <= saved_q_idx < 5 else 0)
-        bar2.addWidget(self.cmb_quality)
-
-        lbl_mon = QLabel("屏幕")
-        lbl_mon.setObjectName("MutedLabel")
-        bar2.addWidget(lbl_mon)
-        self.cmb_monitor = QComboBox()
-        self._populate_monitors()
-        bar2.addWidget(self.cmb_monitor)
-
         self.btn_region = QPushButton("划区选择")
         self.btn_region.setObjectName("GhostBtn")
         self.btn_region.setCursor(Qt.PointingHandCursor)
@@ -1317,41 +1295,62 @@ class TeacherMainWindow(QMainWindow):
         bar2.addWidget(self.btn_region)
         self._refresh_region_btn()
 
+        lbl_q = QLabel("画质")
+        lbl_q.setObjectName("MutedLabel")
+        bar2.addWidget(lbl_q)
+        self.cmb_quality = QComboBox()
+        self.cmb_quality.setObjectName("CompactCombo")
+        self.cmb_quality.setFixedWidth(96)
+        self.cmb_quality.view().setMinimumWidth(116)
+        _q_presets = [
+            ("极速 8M", "极速零延迟 · 1080p60 · 8M GPU直通"),
+            ("高清 12M", "高清均衡 · 1080p60 · 12M"),
+            ("超清 16M", "超清锐利 · 1080p60 · 16M"),
+            ("原画 24M", "原画极清 · 1080p60 · 24M"),
+            ("省流 5M", "Wi-Fi 省流 · 720p60 · 5M"),
+        ]
+        for idx_item, (short_lbl, full_tip) in enumerate(_q_presets):
+            self.cmb_quality.addItem(short_lbl)
+            self.cmb_quality.setItemData(idx_item, full_tip, Qt.ToolTipRole)
+        saved_q_idx = int(self.cfg.get("cast_quality_idx", 0))
+        self.cmb_quality.setCurrentIndex(saved_q_idx if 0 <= saved_q_idx < 5 else 0)
+        self.cmb_quality.currentIndexChanged.connect(self._refresh_compact_combo_tooltips)
+        bar2.addWidget(self.cmb_quality)
+
+        lbl_mon = QLabel("屏幕")
+        lbl_mon.setObjectName("MutedLabel")
+        bar2.addWidget(lbl_mon)
+        self.cmb_monitor = QComboBox()
+        self.cmb_monitor.setObjectName("CompactCombo")
+        self.cmb_monitor.setFixedWidth(88)
+        self.cmb_monitor.view().setMinimumWidth(112)
+        self._populate_monitors()
+        self.cmb_monitor.currentIndexChanged.connect(self._refresh_compact_combo_tooltips)
+        self._refresh_compact_combo_tooltips()
+        bar2.addWidget(self.cmb_monitor)
+
         bar2.addStretch()
-
-        btn_sel_all = QPushButton("全选")
-        btn_sel_all.setObjectName("GhostBtn")
-        btn_sel_all.clicked.connect(self._select_all)
-        bar2.addWidget(btn_sel_all)
-
-        btn_sel_none = QPushButton("取消全选")
-        btn_sel_none.setObjectName("GhostBtn")
-        btn_sel_none.clicked.connect(self._select_none)
-        bar2.addWidget(btn_sel_none)
 
         self.btn_layout_mode = QPushButton("自定义布局")
         self.btn_layout_mode.setObjectName("GhostBtn")
+        self.btn_layout_mode.setCursor(Qt.PointingHandCursor)
         self.btn_layout_mode.clicked.connect(self._toggle_layout_mode)
         bar2.addWidget(self.btn_layout_mode)
         self._refresh_layout_mode_btn()
 
-        self.btn_zoom_reset = QPushButton(f"{int(round(self._canvas_zoom * 100))}%")
-        self.btn_zoom_reset.setObjectName("GhostBtn")
-        self.btn_zoom_reset.setToolTip("画布缩放比例（按住 Ctrl + 鼠标滚轮放大缩小，快捷键 Ctrl+加减号 / Ctrl+0，点击恢复 100%）")
-        self.btn_zoom_reset.clicked.connect(lambda: self._set_canvas_zoom(1.0))
-        bar2.addWidget(self.btn_zoom_reset)
-
         bar2.addWidget(self._make_divider())
 
-        btn_open_rec = QPushButton("录屏目录")
-        btn_open_rec.setObjectName("GhostBtn")
-        btn_open_rec.clicked.connect(self._open_record_dir)
-        bar2.addWidget(btn_open_rec)
+        self.btn_open_rec = QPushButton("录屏目录")
+        self.btn_open_rec.setObjectName("GhostBtn")
+        self.btn_open_rec.setCursor(Qt.PointingHandCursor)
+        self.btn_open_rec.clicked.connect(self._open_record_dir)
+        bar2.addWidget(self.btn_open_rec)
 
-        btn_open_hw = QPushButton("作业目录")
-        btn_open_hw.setObjectName("GhostBtn")
-        btn_open_hw.clicked.connect(self._open_homework_dir)
-        bar2.addWidget(btn_open_hw)
+        self.btn_open_hw = QPushButton("作业目录")
+        self.btn_open_hw.setObjectName("GhostBtn")
+        self.btn_open_hw.setCursor(Qt.PointingHandCursor)
+        self.btn_open_hw.clicked.connect(self._open_homework_dir)
+        bar2.addWidget(self.btn_open_hw)
 
         self.sub_strip.setWidget(sub_inner)
         sub_outer.addWidget(self.sub_strip, 1)
@@ -1986,16 +1985,30 @@ class TeacherMainWindow(QMainWindow):
         screens = QGuiApplication.screens()
         primary = QGuiApplication.primaryScreen()
         if not screens:
-            self.cmb_monitor.addItem("显示器 #0 (默认)", 0)
+            self.cmb_monitor.addItem("主屏 #0", 0)
+            self.cmb_monitor.setItemData(0, "显示器 #0 (默认)", Qt.ToolTipRole)
             return
         for i, sc in enumerate(screens):
             g = sc.geometry()
-            tag = " [主屏]" if sc == primary else ""
-            label = f"显示器 #{i} ({g.width()}x{g.height()}){tag}"
-            self.cmb_monitor.addItem(label, i)
+            is_pri = (sc == primary)
+            short_lbl = f"主屏 #{i}" if is_pri else f"副屏 #{i}"
+            tag = " [主屏]" if is_pri else ""
+            full_tip = f"显示器 #{i} ({g.width()}x{g.height()}){tag}"
+            self.cmb_monitor.addItem(short_lbl, i)
+            self.cmb_monitor.setItemData(i, full_tip, Qt.ToolTipRole)
         saved_idx = int(self.cfg.get("monitor_index", 0))
         if 0 <= saved_idx < self.cmb_monitor.count():
             self.cmb_monitor.setCurrentIndex(saved_idx)
+
+    def _refresh_compact_combo_tooltips(self, *_args):
+        if hasattr(self, "cmb_quality") and self.cmb_quality is not None:
+            qi = self.cmb_quality.currentIndex()
+            qtip = self.cmb_quality.itemData(qi, Qt.ToolTipRole) or self.cmb_quality.currentText()
+            self.cmb_quality.setToolTip(f"投屏画质：{qtip}")
+        if hasattr(self, "cmb_monitor") and self.cmb_monitor is not None:
+            mi = self.cmb_monitor.currentIndex()
+            mtip = self.cmb_monitor.itemData(mi, Qt.ToolTipRole) or self.cmb_monitor.currentText()
+            self.cmb_monitor.setToolTip(f"采集屏幕：{mtip}")
 
     def _save_default_monitor(self):
         idx = self.cmb_monitor.currentData()

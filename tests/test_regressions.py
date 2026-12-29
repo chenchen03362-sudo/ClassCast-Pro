@@ -5693,6 +5693,31 @@ def test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles():
             assert win.btn_subbar_toggle.text() == "" and not win.btn_subbar_toggle.icon().isNull()
             assert win.btn_sidebar_toggle.text() == "" and not win.btn_sidebar_toggle.icon().isNull()
             assert win.btn_sidebar_edge.text() == "" and not win.btn_sidebar_edge.icon().isNull()
+
+            # 5) Compact quality & monitor dropdowns + exact sub-toolbar layout
+            q_labels = [win.cmb_quality.itemText(i) for i in range(win.cmb_quality.count())]
+            assert q_labels == ["极速 8M", "高清 12M", "超清 16M", "原画 24M", "省流 5M"], q_labels
+            assert win.cmb_quality.maximumWidth() <= 104
+            assert "1080p60" in win.cmb_quality.toolTip()
+            assert win.cmb_monitor.maximumWidth() <= 96
+            assert win.cmb_monitor.itemText(0).startswith(("主屏 #", "副屏 #"))
+            assert "显示器 #" in win.cmb_monitor.toolTip()
+
+            sub_lay = win.sub_strip.widget().layout()
+            sub_widgets = [
+                sub_lay.itemAt(i).widget()
+                for i in range(sub_lay.count())
+                if sub_lay.itemAt(i).widget() is not None and sub_lay.itemAt(i).widget().objectName() != "ToolbarDivider"
+            ]
+            # 划区选择 sits strictly between 麦克风开关 and 画质 label
+            mic_i = sub_widgets.index(win.btn_cast_mic_audio)
+            reg_i = sub_widgets.index(win.btn_region)
+            q_i = sub_widgets.index(win.cmb_quality)
+            assert mic_i + 1 == reg_i and reg_i + 2 == q_i, (mic_i, reg_i, q_i)
+            # Trailing controls after 屏幕 combo are ONLY 自定义布局, 录屏目录, 作业目录 (no 全选/取消全选/100%)
+            mon_i = sub_widgets.index(win.cmb_monitor)
+            assert sub_widgets[mon_i + 1 :] == [win.btn_layout_mode, win.btn_open_rec, win.btn_open_hw]
+            assert not hasattr(win, "btn_zoom_reset")
             ch_menu.deleteLater()
         finally:
             win.hide()
@@ -5757,7 +5782,7 @@ def main():
     test_52_multi_loopback_audio_and_live_cast_toggles()
     test_53_clipboard_files_folders_and_screenshot_formats()
     test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
-    print("\n=== ALL 54 REGRESSION TESTS PASSED (v7.46 FULLY VERIFIED) ===")
+    print("\n=== ALL 54 REGRESSION TESTS PASSED (v7.47 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
