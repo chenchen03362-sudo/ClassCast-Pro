@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.52"
+APP_VERSION = "v7.53"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -58,14 +58,35 @@ DEFAULT_POLL_PRESETS = [
 
 DEFAULT_OPEN_TARGET_PRESETS = [
     {
-        "title": r"打开教室共享盘 (\\jj)",
+        "title": "王氏教育官网",
+        "mode": "url",
+        "value": "https://cg.wangshijiaoyujituan.cn/",
+        "shell": "auto",
+        "show_window": False,
+    },
+    {
+        "title": r"共享盘 \\jj",
         "mode": "folder",
         "value": r"\\jj",
         "shell": "auto",
         "show_window": False,
     },
     {
-        "title": "桌面创建王氏教育快捷方式",
+        "title": "教师分发文件",
+        "mode": "folder",
+        "value": r"Desktop\教师分发文件",
+        "shell": "auto",
+        "show_window": False,
+    },
+    {
+        "title": "学生桌面",
+        "mode": "folder",
+        "value": "Desktop",
+        "shell": "auto",
+        "show_window": False,
+    },
+    {
+        "title": "王氏教育快捷方式",
         "mode": "cmd",
         "value": (
             "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
@@ -76,21 +97,7 @@ DEFAULT_OPEN_TARGET_PRESETS = [
         "show_window": False,
     },
     {
-        "title": r"打开桌面「教师分发文件」",
-        "mode": "folder",
-        "value": r"Desktop\教师分发文件",
-        "shell": "auto",
-        "show_window": False,
-    },
-    {
-        "title": "打开学生桌面",
-        "mode": "folder",
-        "value": "Desktop",
-        "shell": "auto",
-        "show_window": False,
-    },
-    {
-        "title": "打开 CMD 命令行窗口",
+        "title": "打开 CMD 窗口",
         "mode": "cmd",
         "value": "start cmd.exe",
         "shell": "cmd",

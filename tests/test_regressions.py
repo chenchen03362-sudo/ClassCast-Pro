@@ -5906,46 +5906,61 @@ def test_56_open_target_presets_powershell_cmd_and_unc_share():
         txt = out_url.read_text(encoding="utf-8", errors="ignore")
         assert "https://cg.wangshijiaoyujituan.cn/" in txt, f"Unexpected .url content: {txt!r}"
 
-    # 2) OpenTargetDialog persistent preset workflow (click -> load -> save/update/delete -> restart persistence)
+    # 2) OpenTargetDialog categorized preset dropdown, inline rename/edit, exact tab order & orange CMD tab
     with tempfile.TemporaryDirectory(prefix="cc_open_presets_") as tmp:
         cfg_file = Path(tmp) / "cfg.json"
         with patch.object(proto, "get_config_path", lambda: cfg_file):
             cfg = proto.load_config(cfg_file)
             dlg = dialogs.OpenTargetDialog("全班在线学生", cfg=cfg)
             try:
+                # Exact tab order & concise names: 打开网页 -> 打开文件夹 -> CMD (orange-yellow!)
+                tab_names = [dlg.tabs.tabText(i) for i in range(dlg.tabs.count())]
+                assert tab_names == ["打开网页", "打开文件夹", "CMD"], tab_names
+                assert "#FF9F0A" in dlg.styleSheet() and "QTabBar::tab:last" in dlg.styleSheet()
+
+                # Categorized QComboBox with 3 category headers & concise names (no [PowerShell]/command tail clutter)
+                combo_texts = [dlg.cmb_preset.itemText(i) for i in range(dlg.cmb_preset.count())]
+                assert "— 打开网页 —" in combo_texts and "— 打开文件夹 —" in combo_texts and "— CMD —" in combo_texts
+                assert all("[PowerShell]" not in t and "$s=" not in t for t in combo_texts), combo_texts
+
                 assert len(dlg.presets) == len(proto.DEFAULT_OPEN_TARGET_PRESETS)
-                assert any(p["value"] == r"\\jj" for p in dlg.presets)
-                assert any("王氏教育.url" in p["value"] for p in dlg.presets)
+                jj_idx = next(i for i, p in enumerate(dlg.presets) if p["value"] == r"\\jj")
+                ps_idx = next(i for i, p in enumerate(dlg.presets) if "王氏教育.url" in p["value"])
 
-                # Click preset 0 (\\jj) -> switches to Folder tab & fills \\jj
-                assert dlg.load_preset(0) is True
+                # Select \\jj preset -> switches to 打开文件夹 (Tab 1) & fills concise name + \\jj
+                assert dlg.load_preset(jj_idx) is True
                 assert dlg.tabs.currentIndex() == 1 and dlg.ed_dir.text() == r"\\jj"
+                assert dlg.ed_preset_name.text() == r"共享盘 \\jj"
 
-                # Click preset 1 (PowerShell shortcut) -> switches to Command tab & selects PowerShell
-                assert dlg.load_preset(1) is True
-                assert dlg.tabs.currentIndex() == 0 and dlg.rb_shell_ps.isChecked()
+                # Select PowerShell shortcut preset -> switches to CMD (Tab 2) & selects PowerShell
+                assert dlg.load_preset(ps_idx) is True
+                assert dlg.tabs.currentIndex() == 2 and dlg.rb_shell_ps.isChecked()
                 assert "王氏教育.url" in dlg.ed_cmd.toPlainText()
 
-                # Add a brand-new custom CMD preset and save persistently
-                dlg.tabs.setCurrentIndex(0)
+                # Add a brand-new custom CMD preset using inline name box
+                dlg.tabs.setCurrentIndex(2)
                 dlg.rb_shell_cmd.setChecked(True)
                 dlg.chk_show_win.setChecked(True)
+                dlg.ed_preset_name.setText("学生IP")
                 dlg.ed_cmd.setPlainText("ipconfig /all")
-                assert dlg.save_as_new_preset("查看学生IP配置") is True
-                assert dlg.presets[-1]["title"] == "查看学生IP配置"
+                assert dlg.save_as_new_preset() is True
+                assert dlg.presets[-1]["title"] == "学生IP"
                 assert dlg.presets[-1]["shell"] == "cmd" and dlg.presets[-1]["show_window"] is True
 
-                # Update that preset
+                # Inline rename + edit content of selected preset
+                dlg.ed_preset_name.setText("刷新DNS")
                 dlg.ed_cmd.setPlainText("ipconfig /flushdns")
                 assert dlg.update_selected_preset() is True
-                assert dlg.presets[-1]["value"] == "ipconfig /flushdns"
+                assert dlg.presets[-1]["title"] == "刷新DNS" and dlg.presets[-1]["value"] == "ipconfig /flushdns"
 
-                # Delete built-in preset 4 (打开 CMD 命令行窗口)
-                dlg.lst_presets.setCurrentRow(4)
+                # Delete built-in "打开 CMD 窗口" preset
+                cmd_win_idx = next(i for i, p in enumerate(dlg.presets) if p["value"] == "start cmd.exe")
+                assert dlg.load_preset(cmd_win_idx) is True
                 assert dlg.delete_selected_preset() is True
 
                 # Accept with custom preset selected -> sets mode/value/exec_cmdline
-                dlg.load_preset(len(dlg.presets) - 1)
+                dns_idx = next(i for i, p in enumerate(dlg.presets) if p["title"] == "刷新DNS")
+                dlg.load_preset(dns_idx)
                 dlg._on_go()
                 assert dlg.mode == "cmd" and dlg.value == "ipconfig /flushdns"
                 assert 'cmd.exe /k ipconfig /flushdns' in dlg.exec_cmdline
@@ -5958,9 +5973,9 @@ def test_56_open_target_presets_powershell_cmd_and_unc_share():
             dlg2 = dialogs.OpenTargetDialog("全班在线学生", cfg=cfg2)
             try:
                 titles2 = [p["title"] for p in dlg2.presets]
-                assert "查看学生IP配置" in titles2
-                assert "打开 CMD 命令行窗口" not in titles2
-                saved_p = next(p for p in dlg2.presets if p["title"] == "查看学生IP配置")
+                assert "刷新DNS" in titles2
+                assert "打开 CMD 窗口" not in titles2
+                saved_p = next(p for p in dlg2.presets if p["title"] == "刷新DNS")
                 assert saved_p["value"] == "ipconfig /flushdns" and saved_p["shell"] == "cmd"
             finally:
                 dlg2.close()
@@ -6165,7 +6180,7 @@ def main():
     test_55_live_student_poll_results_realtime_and_close_view()
     test_56_open_target_presets_powershell_cmd_and_unc_share()
     test_57_silent_student_update_tray_red_dot()
-    print("\n=== ALL 57 REGRESSION TESTS PASSED (v7.52 FULLY VERIFIED) ===")
+    print("\n=== ALL 57 REGRESSION TESTS PASSED (v7.53 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
