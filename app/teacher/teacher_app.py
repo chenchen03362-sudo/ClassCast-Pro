@@ -72,6 +72,7 @@ from common.protocol import (
     load_config,
     normalize_mac,
     parse_version_tuple,
+    prepare_student_command,
     resolve_mac_via_arp,
     save_config,
     send_wol_magic_packet,
@@ -4716,7 +4717,7 @@ class TeacherMainWindow(QMainWindow):
             scope = self.cards[targets[0]].student_name
         else:
             scope = f"选中的 {len(targets)} 台学生"
-        dlg = OpenTargetDialog(scope, self)
+        dlg = OpenTargetDialog(scope, self, cfg=self.cfg)
         if dlg.exec() != QDialog.Accepted:
             return
         if dlg.mode == "url":
@@ -4724,10 +4725,25 @@ class TeacherMainWindow(QMainWindow):
             self._log(f"已为【{scope}】打开网页：{dlg.value}")
         elif dlg.mode == "folder":
             self.ctrl_sender.send("OPEN_PATH", targets, repeat=2, path=dlg.value)
-            self._log(f"已为【{scope}】打开文件夹：{dlg.value}")
+            self._log(f"已为【{scope}】打开文件夹/共享：{dlg.value}")
         else:
-            self.ctrl_sender.send("RUN_CMD", targets, repeat=2, cmdline=dlg.value)
-            self._log(f"已向【{scope}】下发命令：{dlg.value}")
+            exec_cmd, resolved_sh = prepare_student_command(
+                dlg.value,
+                shell_mode=getattr(dlg, "cmd_shell", "auto"),
+                show_window=bool(getattr(dlg, "show_window", False)),
+            )
+            self.ctrl_sender.send(
+                "RUN_CMD",
+                targets,
+                repeat=2,
+                cmdline=exec_cmd,
+                shell=resolved_sh,
+                show_window=bool(getattr(dlg, "show_window", False)),
+                raw_cmd=dlg.value,
+            )
+            sh_tag = {"powershell": "PowerShell", "explorer": "资源管理器"}.get(resolved_sh, "CMD")
+            preview = dlg.value.replace("\n", " ")[:120]
+            self._log(f"已向【{scope}】下发 {sh_tag} 命令：{preview}")
         if hasattr(self, "daily_archive"):
             self.daily_archive.record("open_target", {"mode": dlg.mode, "scope": scope, "value": dlg.value})
 

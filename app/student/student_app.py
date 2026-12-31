@@ -11034,15 +11034,19 @@ class StudentAgent:
             if raw_p:
                 try:
                     low = raw_p.lower()
-                    if low == "desktop":
-                        target = Path.home() / "Desktop"
+                    if IS_WIN and raw_p.startswith("\\\\"):
+                        # Launch explorer.exe directly for UNC server/share roots (e.g. \\jj) so it never blocks Qt UI or fails os.startfile
+                        subprocess.Popen(["explorer.exe", raw_p])
+                    elif low == "desktop":
+                        open_path_in_os(Path.home() / "Desktop")
                     elif low.startswith(("desktop\\", "desktop/")):
                         target = Path.home() / "Desktop" / raw_p[8:]
                         if "教师分发文件" in raw_p:
                             target.mkdir(parents=True, exist_ok=True)
+                        open_path_in_os(target)
                     else:
                         target = Path(os.path.expandvars(raw_p))
-                    open_path_in_os(target)
+                        open_path_in_os(target)
                 except Exception as e:
                     self._show_toast("打开目录失败", f"{raw_p}\n{e}")
             return
@@ -11065,10 +11069,20 @@ class StudentAgent:
             return
 
         if cmd == "RUN_CMD":
-            c = msg.get("cmdline") or msg.get("command")
+            c = str(msg.get("cmdline") or msg.get("command") or "").strip()
             if c:
-                cf = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-                subprocess.Popen(c, shell=True, creationflags=cf)
+                try:
+                    sh_mode = str(msg.get("shell") or "auto").strip().lower()
+                    show_win = bool(msg.get("show_window", False))
+                    if IS_WIN:
+                        from common.protocol import prepare_student_command
+                        c, _ = prepare_student_command(c, shell_mode=sh_mode, show_window=show_win)
+                        cf = 0 if show_win else subprocess.CREATE_NO_WINDOW
+                    else:
+                        cf = 0
+                    subprocess.Popen(c, shell=True, creationflags=cf)
+                except Exception as e:
+                    self._show_toast("执行命令失败", f"{e}")
             return
 
         if cmd == "SYNC_POWER_SCHEDULES":

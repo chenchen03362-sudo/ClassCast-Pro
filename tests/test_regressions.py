@@ -5853,6 +5853,134 @@ def test_55_live_student_poll_results_realtime_and_close_view():
     print("[PASS 55] Live student-visible classroom poll results (/api/poll_state, POLL_UPDATE, stay-open & final freeze) verified")
 
 
+def test_56_open_target_presets_powershell_cmd_and_unc_share():
+    """Verify v7.50 direct PowerShell/CMD runner, persistent OpenTargetDialog presets & UNC share (\\\\jj) opening:
+    1) Auto-detects PowerShell syntax (including user's exact WScript.Shell Chinese .url shortcut command),
+       UTF-16LE Base64 encodes cleanly, is idempotent (no double-wrap), and ACTUALLY executes via shell=True!
+    2) Leaves classic CMD commands intact & maps bare UNC paths like \\\\jj cleanly to explorer.exe;
+    3) OpenTargetDialog loads built-in presets (\\\\jj + PowerShell shortcut), supports click->fill->run,
+       save/update/delete/reset presets, and persists across restarts;
+    4) Student OPEN_PATH launches non-blocking explorer.exe for \\\\jj and RUN_CMD supports show_window & shell.
+    """
+    import subprocess
+    from unittest.mock import patch
+    import common.protocol as proto
+    import teacher.dialogs as dialogs
+    import student.student_app as sa
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1) Smart shell auto-detection & real Windows PowerShell execution of Chinese .url shortcut!
+    user_ps_example = (
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
+        "([Environment]::GetFolderPath('Desktop') + '\\王氏教育.url')); "
+        "$s.TargetPath='https://cg.wangshijiaoyujituan.cn/'; $s.Save()"
+    )
+    assert proto.detect_command_shell(user_ps_example) == "powershell"
+    assert proto.detect_command_shell("ipconfig /flushdns") == "cmd"
+    assert proto.detect_command_shell("start cmd.exe") == "cmd"
+    assert proto.detect_command_shell(r"\\jj") == "explorer"
+
+    wrapped, sh = proto.prepare_student_command(user_ps_example, shell_mode="auto", show_window=False)
+    assert sh == "powershell" and "-EncodedCommand " in wrapped and "-WindowStyle Hidden" in wrapped
+    # Idempotency check (Student receiving already-wrapped cmdline from Teacher MUST NOT double-wrap!)
+    wrapped2, sh2 = proto.prepare_student_command(wrapped, shell_mode="powershell", show_window=False)
+    assert wrapped2 == wrapped and sh2 == "powershell"
+
+    unc_cmd, unc_sh = proto.prepare_student_command(r"\\jj", shell_mode="auto")
+    assert unc_sh == "explorer" and unc_cmd == r'explorer.exe "\\jj"'
+
+    # Real end-to-end Windows execution via cmd.exe shell=True creating a real Chinese .url shortcut in temp dir!
+    with tempfile.TemporaryDirectory(prefix="cc_ps_shortcut_") as tmp:
+        out_url = Path(tmp) / "王氏教育.url"
+        real_ps = (
+            f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{str(out_url)}'); "
+            "$s.TargetPath='https://cg.wangshijiaoyujituan.cn/'; $s.Save()"
+        )
+        real_cmd, real_sh = proto.prepare_student_command(real_ps, shell_mode="auto", show_window=False)
+        assert real_sh == "powershell"
+        cp = subprocess.run(real_cmd, shell=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
+        assert cp.returncode == 0, f"PowerShell EncodedCommand failed: rc={cp.returncode}"
+        assert out_url.is_file(), "Chinese .url shortcut file was not created!"
+        txt = out_url.read_text(encoding="utf-8", errors="ignore")
+        assert "https://cg.wangshijiaoyujituan.cn/" in txt, f"Unexpected .url content: {txt!r}"
+
+    # 2) OpenTargetDialog persistent preset workflow (click -> load -> save/update/delete -> restart persistence)
+    with tempfile.TemporaryDirectory(prefix="cc_open_presets_") as tmp:
+        cfg_file = Path(tmp) / "cfg.json"
+        with patch.object(proto, "get_config_path", lambda: cfg_file):
+            cfg = proto.load_config(cfg_file)
+            dlg = dialogs.OpenTargetDialog("全班在线学生", cfg=cfg)
+            try:
+                assert len(dlg.presets) == len(proto.DEFAULT_OPEN_TARGET_PRESETS)
+                assert any(p["value"] == r"\\jj" for p in dlg.presets)
+                assert any("王氏教育.url" in p["value"] for p in dlg.presets)
+
+                # Click preset 0 (\\jj) -> switches to Folder tab & fills \\jj
+                assert dlg.load_preset(0) is True
+                assert dlg.tabs.currentIndex() == 1 and dlg.ed_dir.text() == r"\\jj"
+
+                # Click preset 1 (PowerShell shortcut) -> switches to Command tab & selects PowerShell
+                assert dlg.load_preset(1) is True
+                assert dlg.tabs.currentIndex() == 0 and dlg.rb_shell_ps.isChecked()
+                assert "王氏教育.url" in dlg.ed_cmd.toPlainText()
+
+                # Add a brand-new custom CMD preset and save persistently
+                dlg.tabs.setCurrentIndex(0)
+                dlg.rb_shell_cmd.setChecked(True)
+                dlg.chk_show_win.setChecked(True)
+                dlg.ed_cmd.setPlainText("ipconfig /all")
+                assert dlg.save_as_new_preset("查看学生IP配置") is True
+                assert dlg.presets[-1]["title"] == "查看学生IP配置"
+                assert dlg.presets[-1]["shell"] == "cmd" and dlg.presets[-1]["show_window"] is True
+
+                # Update that preset
+                dlg.ed_cmd.setPlainText("ipconfig /flushdns")
+                assert dlg.update_selected_preset() is True
+                assert dlg.presets[-1]["value"] == "ipconfig /flushdns"
+
+                # Delete built-in preset 4 (打开 CMD 命令行窗口)
+                dlg.lst_presets.setCurrentRow(4)
+                assert dlg.delete_selected_preset() is True
+
+                # Accept with custom preset selected -> sets mode/value/exec_cmdline
+                dlg.load_preset(len(dlg.presets) - 1)
+                dlg._on_go()
+                assert dlg.mode == "cmd" and dlg.value == "ipconfig /flushdns"
+                assert 'cmd.exe /k ipconfig /flushdns' in dlg.exec_cmdline
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+
+            # Simulate Teacher restart: reload config and open fresh OpenTargetDialog!
+            cfg2 = proto.load_config(cfg_file)
+            dlg2 = dialogs.OpenTargetDialog("全班在线学生", cfg=cfg2)
+            try:
+                titles2 = [p["title"] for p in dlg2.presets]
+                assert "查看学生IP配置" in titles2
+                assert "打开 CMD 命令行窗口" not in titles2
+                saved_p = next(p for p in dlg2.presets if p["title"] == "查看学生IP配置")
+                assert saved_p["value"] == "ipconfig /flushdns" and saved_p["shell"] == "cmd"
+            finally:
+                dlg2.close()
+                dlg2.deleteLater()
+
+    # 3) Student OPEN_PATH for \\jj uses non-blocking explorer.exe & RUN_CMD runs cleanly
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent._show_toast = MagicMock()
+    popens = []
+    with patch.object(sa.subprocess, "Popen", side_effect=lambda *a, **kw: popens.append((a, kw))):
+        sa.StudentAgent._handle_cmd_ui(agent, {"cmd": "OPEN_PATH", "path": r"\\jj"})
+        assert len(popens) == 1 and popens[0][0][0] == ["explorer.exe", r"\\jj"]
+
+        popens.clear()
+        sa.StudentAgent._handle_cmd_ui(agent, {"cmd": "RUN_CMD", "cmdline": user_ps_example, "shell": "auto", "show_window": False})
+        assert len(popens) == 1 and "-EncodedCommand " in popens[0][0][0]
+        assert popens[0][1].get("creationflags") == subprocess.CREATE_NO_WINDOW
+
+    print("[PASS 56] Direct PowerShell/CMD runner (real Chinese .url execution), persistent OpenTargetDialog presets & \\\\jj UNC share verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -5910,7 +6038,8 @@ def main():
     test_53_clipboard_files_folders_and_screenshot_formats()
     test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
     test_55_live_student_poll_results_realtime_and_close_view()
-    print("\n=== ALL 55 REGRESSION TESTS PASSED (v7.49 FULLY VERIFIED) ===")
+    test_56_open_target_presets_powershell_cmd_and_unc_share()
+    print("\n=== ALL 56 REGRESSION TESTS PASSED (v7.50 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

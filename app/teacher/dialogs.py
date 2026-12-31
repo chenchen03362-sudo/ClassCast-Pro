@@ -55,12 +55,15 @@ from common.flip_card import FlipCardWidget
 from common.platform_utils import IS_MAC, open_path_in_os
 from common.protocol import (
     APP_VERSION,
+    DEFAULT_OPEN_TARGET_PRESETS,
     DEFAULT_POLL_PRESETS,
     GROUP_PALETTE,
     channel_to_multicast_ip,
+    detect_command_shell,
     get_app_root,
     known_student_matches_channel,
     normalize_mac,
+    prepare_student_command,
     save_config,
     send_wol_magic_packet,
 )
@@ -1188,101 +1191,411 @@ class SendMessageDialog(QDialog):
 
 
 class OpenTargetDialog(QDialog):
-    """Help students open a website URL, local/LAN folder, or run a command."""
+    """Help students open a website URL, local/LAN shared folder (e.g. \\\\jj), or run CMD / PowerShell commands with persistent presets."""
 
-    def __init__(self, scope_text: str, parent=None):
+    def __init__(self, scope_text: str, parent=None, cfg: dict | None = None):
         super().__init__(parent)
+        self.cfg: dict = cfg if isinstance(cfg, dict) else {}
         self.mode = "url"  # "url" | "folder" | "cmd"
         self.value = ""
-        self.setWindowTitle(f"帮学生打开网页 / 文件夹 【{scope_text}】")
-        self.resize(540, 290)
+        self.cmd_shell = "auto"  # "auto" | "powershell" | "cmd"
+        self.show_window = False
+        self.exec_cmdline = ""
+        self._init_presets()
+
+        self.setWindowTitle(f"开网页 / 共享目录 / 运行命令 【{scope_text}】")
+        self.resize(650, 560)
         self.setStyleSheet(DARK_DIALOG_STYLE)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
 
+        # ---- Top Persistent Preset Manager Card ----
+        preset_card = QFrame()
+        preset_card.setObjectName("Card")
+        play = QVBoxLayout(preset_card)
+        play.setContentsMargins(12, 10, 12, 10)
+        play.setSpacing(7)
+
+        phdr = QHBoxLayout()
+        phdr.setSpacing(8)
+        lbl_p = QLabel("<b>常用预设</b>（点击选中即填入下方，点「立即运行」执行，自动保存）")
+        lbl_p.setStyleSheet("font-size: 12.5px; color: #1D1D1F;")
+        phdr.addWidget(lbl_p, 1)
+        play.addLayout(phdr)
+
+        self.lst_presets = QListWidget()
+        self.lst_presets.setMaximumHeight(148)
+        self.lst_presets.setMinimumHeight(112)
+        self.lst_presets.itemClicked.connect(self._on_preset_item_clicked)
+        self.lst_presets.itemDoubleClicked.connect(self._on_preset_item_double_clicked)
+        play.addWidget(self.lst_presets)
+
+        prow = QHBoxLayout()
+        prow.setSpacing(6)
+        self.btn_save_new_preset = QPushButton("+ 保存为新预设...")
+        self.btn_save_new_preset.setToolTip("将下方当前填写的网址、共享目录或 CMD/PowerShell 命令保存为永久预设")
+        self.btn_save_new_preset.clicked.connect(self._on_save_new_preset_clicked)
+        prow.addWidget(self.btn_save_new_preset)
+
+        self.btn_upd_preset = QPushButton("更新选中预设")
+        self.btn_upd_preset.setToolTip("用下方修改后的内容覆盖保存当前选中的预设")
+        self.btn_upd_preset.clicked.connect(self._on_update_preset_clicked)
+        prow.addWidget(self.btn_upd_preset)
+
+        self.btn_del_preset = QPushButton("删除预设")
+        self.btn_del_preset.clicked.connect(self._on_delete_preset_clicked)
+        prow.addWidget(self.btn_del_preset)
+
+        self.btn_rst_preset = QPushButton("恢复默认预设")
+        self.btn_rst_preset.clicked.connect(self._on_reset_presets_clicked)
+        prow.addWidget(self.btn_rst_preset)
+        prow.addStretch()
+        play.addLayout(prow)
+        root.addWidget(preset_card)
+
+        # ---- Tabs: Command / Folder & Share / URL ----
         self.tabs = QTabWidget()
 
-        # Tab 1: URL
-        w_url = QWidget()
-        lu = QVBoxLayout(w_url)
-        lu.addWidget(QLabel("输入要帮学生用默认浏览器打开的网址："))
-        self.ed_url = QLineEdit()
-        self.ed_url.setPlaceholderText("例如：https://www.baidu.com 或 https://liblib.art")
-        lu.addWidget(self.ed_url)
-        lu.addStretch()
-        self.tabs.addTab(w_url, "打开网页")
+        # Tab 0: Command (CMD / PowerShell direct runner)
+        w_cmd = QWidget()
+        lc = QVBoxLayout(w_cmd)
+        lc.setContentsMargins(12, 10, 12, 10)
+        lc.setSpacing(8)
 
-        # Tab 2: Folder / Shared Folder
+        sh_row = QHBoxLayout()
+        sh_row.setSpacing(10)
+        sh_row.addWidget(QLabel("执行环境："))
+        self.rb_shell_auto = QRadioButton("自动识别 (推荐)")
+        self.rb_shell_ps = QRadioButton("PowerShell")
+        self.rb_shell_cmd = QRadioButton("CMD")
+        self.rb_shell_auto.setChecked(True)
+        for rb in (self.rb_shell_auto, self.rb_shell_ps, self.rb_shell_cmd):
+            rb.toggled.connect(self._refresh_cmd_hint)
+            sh_row.addWidget(rb)
+        sh_row.addStretch()
+        self.chk_show_win = QCheckBox("显示命令窗口")
+        self.chk_show_win.setChecked(False)
+        self.chk_show_win.setToolTip("默认后台静默执行不弹黑框；如需在学生机弹出可见窗口请勾选")
+        self.chk_show_win.toggled.connect(self._refresh_cmd_hint)
+        sh_row.addWidget(self.chk_show_win)
+        lc.addLayout(sh_row)
+
+        self.ed_cmd = QPlainTextEdit()
+        self.ed_cmd.setMinimumHeight(110)
+        self.ed_cmd.setFont(QFont("Consolas", 10))
+        self.ed_cmd.setPlaceholderText(
+            "直接粘贴 CMD 或 PowerShell 命令即可运行，支持多行与中文路径，例如：\n"
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(([Environment]::GetFolderPath('Desktop') + '\\王氏教育.url')); "
+            "$s.TargetPath='https://cg.wangshijiaoyujituan.cn/'; $s.Save()\n"
+            "或 CMD：start cmd.exe / notepad.exe / ipconfig /flushdns"
+        )
+        self.ed_cmd.textChanged.connect(self._refresh_cmd_hint)
+        lc.addWidget(self.ed_cmd, 1)
+
+        self.lbl_cmd_hint = QLabel("提示：自动识别支持直接粘贴 PowerShell 脚本（含 $ 变量与中文）和经典 CMD 命令。")
+        self.lbl_cmd_hint.setWordWrap(True)
+        self.lbl_cmd_hint.setStyleSheet("color: #6E6E73; font-size: 12px;")
+        lc.addWidget(self.lbl_cmd_hint)
+        self.tabs.addTab(w_cmd, "执行命令 (CMD / PowerShell)")
+
+        # Tab 1: Folder / Shared Drive
         w_dir = QWidget()
         ld = QVBoxLayout(w_dir)
-        ld.addWidget(QLabel("输入要帮学生打开的本地文件夹路径或局域网共享目录："))
+        ld.setContentsMargins(12, 10, 12, 10)
+        ld.setSpacing(8)
+        ld.addWidget(QLabel("输入要帮学生打开的本地文件夹路径或局域网共享盘："))
         self.ed_dir = QLineEdit()
-        self.ed_dir.setPlaceholderText(r"例如：\\aijj\veydep 或 Desktop\教师分发文件 或 D:\素材")
+        self.ed_dir.setPlaceholderText(r"例如：\\jj 或 \\server\share 或 Desktop\教师分发文件 或 D:\素材")
         ld.addWidget(self.ed_dir)
 
         qrow = QHBoxLayout()
+        qrow.setSpacing(6)
         for lbl, val in [
-            ("桌面\\教师分发文件", r"Desktop\教师分发文件"),
+            (r"共享盘 \\jj", r"\\jj"),
+            (r"桌面\教师分发文件", r"Desktop\教师分发文件"),
             ("桌面", "Desktop"),
-            ("教室共享 \\\\aijj\\veydep", r"\\aijj\veydep"),
         ]:
             b = QPushButton(lbl)
             b.clicked.connect(lambda _=False, v=val: self.ed_dir.setText(v))
             qrow.addWidget(b)
+        qrow.addStretch()
         ld.addLayout(qrow)
         ld.addStretch()
-        self.tabs.addTab(w_dir, "打开文件夹 / 共享")
+        self.tabs.addTab(w_dir, "打开文件夹 / 共享盘")
 
-        # Tab 3: Command
-        w_cmd = QWidget()
-        lc = QVBoxLayout(w_cmd)
-        lc.addWidget(QLabel("输入要在学生机执行的 Windows 命令或程序路径："))
-        self.ed_cmd = QLineEdit()
-        self.ed_cmd.setPlaceholderText("例如：notepad.exe 或 calc.exe")
-        lc.addWidget(self.ed_cmd)
-        lc.addStretch()
-        self.tabs.addTab(w_cmd, "执行命令")
+        # Tab 2: URL
+        w_url = QWidget()
+        lu = QVBoxLayout(w_url)
+        lu.setContentsMargins(12, 10, 12, 10)
+        lu.setSpacing(8)
+        lu.addWidget(QLabel("输入要帮学生用默认浏览器打开的网址："))
+        self.ed_url = QLineEdit()
+        self.ed_url.setPlaceholderText("例如：https://cg.wangshijiaoyujituan.cn/ 或 https://liblib.art")
+        lu.addWidget(self.ed_url)
+        lu.addStretch()
+        self.tabs.addTab(w_url, "打开网页")
 
+        last_tab = int(self.cfg.get("open_target_last_tab", 0) or 0)
+        self.tabs.setCurrentIndex(last_tab if 0 <= last_tab < 3 else 0)
         root.addWidget(self.tabs, 1)
 
         btns = QHBoxLayout()
         btns.addStretch()
         b_cancel = QPushButton("取消")
         b_cancel.clicked.connect(self.reject)
-        b_go = QPushButton("立即为学生打开")
-        b_go.setObjectName("PrimaryBtn")
-        b_go.clicked.connect(self._on_go)
+        self.btn_go = QPushButton("立即运行")
+        self.btn_go.setObjectName("PrimaryBtn")
+        self.btn_go.setDefault(True)
+        self.btn_go.clicked.connect(self._on_go)
         btns.addWidget(b_cancel)
-        btns.addWidget(b_go)
+        btns.addWidget(self.btn_go)
         root.addLayout(btns)
 
-    def _on_go(self):
+        self._refresh_preset_list()
+        self._refresh_cmd_hint()
+
+    def _init_presets(self):
+        raw = self.cfg.get("open_target_presets")
+        if isinstance(raw, list) and raw:
+            valid = []
+            for p in raw:
+                if isinstance(p, dict) and p.get("title") and p.get("value"):
+                    m = str(p.get("mode") or "cmd").strip().lower()
+                    if m not in ("url", "folder", "cmd"):
+                        m = "cmd"
+                    sh = str(p.get("shell") or "auto").strip().lower()
+                    if sh not in ("auto", "powershell", "cmd"):
+                        sh = "auto"
+                    valid.append({
+                        "title": str(p["title"]).strip()[:48],
+                        "mode": m,
+                        "value": str(p["value"]),
+                        "shell": sh,
+                        "show_window": bool(p.get("show_window", False)),
+                    })
+            self.presets: list[dict] = valid if valid else copy.deepcopy(DEFAULT_OPEN_TARGET_PRESETS)
+        else:
+            self.presets = copy.deepcopy(DEFAULT_OPEN_TARGET_PRESETS)
+
+    def _persist_presets(self):
+        self.cfg["open_target_presets"] = copy.deepcopy(self.presets)
+        if self.cfg:
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
+
+    def _preset_tag(self, p: dict) -> str:
+        m = p.get("mode", "cmd")
+        if m == "url":
+            return "[网页]"
+        if m == "folder":
+            return "[共享/目录]"
+        sh = p.get("shell", "auto")
+        if sh == "powershell":
+            return "[PowerShell]"
+        if sh == "cmd":
+            return "[CMD]"
+        return "[命令]"
+
+    def _refresh_preset_list(self, select_row: int = -1):
+        self.lst_presets.clear()
+        for p in self.presets:
+            preview = str(p.get("value", "")).replace("\n", " ").strip()
+            if len(preview) > 54:
+                preview = preview[:51] + "..."
+            item = QListWidgetItem(f"{self._preset_tag(p)}  {p['title']}    —  {preview}")
+            item.setToolTip(f"{p['title']}\n类型：{self._preset_tag(p)}\n内容：{p.get('value', '')}")
+            self.lst_presets.addItem(item)
+        if 0 <= select_row < self.lst_presets.count():
+            self.lst_presets.setCurrentRow(select_row)
+        self.btn_del_preset.setEnabled(len(self.presets) > 0)
+
+    def _current_shell_mode(self) -> str:
+        if self.rb_shell_ps.isChecked():
+            return "powershell"
+        if self.rb_shell_cmd.isChecked():
+            return "cmd"
+        return "auto"
+
+    def _set_shell_mode(self, sh: str):
+        if sh == "powershell":
+            self.rb_shell_ps.setChecked(True)
+        elif sh == "cmd":
+            self.rb_shell_cmd.setChecked(True)
+        else:
+            self.rb_shell_auto.setChecked(True)
+
+    def _refresh_cmd_hint(self, *_args):
+        raw = self.ed_cmd.toPlainText().strip()
+        sh = self._current_shell_mode()
+        show_w = self.chk_show_win.isChecked()
+        if not raw:
+            self.lbl_cmd_hint.setText("提示：可直接粘贴 PowerShell 脚本（含 $ 变量与中文）或经典 CMD 命令；选中上方预设可一键填入。")
+            return
+        resolved = detect_command_shell(raw) if sh == "auto" else sh
+        vis_txt = "显示窗口" if show_w else "后台静默"
+        if resolved == "powershell":
+            self.lbl_cmd_hint.setText(f"执行方式：PowerShell（UTF-16 编码防乱码 · {vis_txt}执行，完整兼容所有学生端版本）")
+        elif resolved == "explorer":
+            self.lbl_cmd_hint.setText("执行方式：Windows 资源管理器（直接打开该局域网共享路径）")
+        else:
+            self.lbl_cmd_hint.setText(f"执行方式：Windows CMD（{vis_txt}执行）")
+
+    def load_preset(self, idx: int) -> bool:
+        if not (0 <= idx < len(self.presets)):
+            return False
+        p = self.presets[idx]
+        m = p.get("mode", "cmd")
+        val = str(p.get("value", ""))
+        if m == "cmd":
+            self.tabs.setCurrentIndex(0)
+            self._set_shell_mode(str(p.get("shell", "auto")))
+            self.chk_show_win.setChecked(bool(p.get("show_window", False)))
+            self.ed_cmd.setPlainText(val)
+            self._refresh_cmd_hint()
+        elif m == "folder":
+            self.tabs.setCurrentIndex(1)
+            self.ed_dir.setText(val)
+        else:
+            self.tabs.setCurrentIndex(2)
+            self.ed_url.setText(val)
+        self.lst_presets.setCurrentRow(idx)
+        return True
+
+    def _on_preset_item_clicked(self, item: QListWidgetItem):
+        row = self.lst_presets.row(item)
+        self.load_preset(row)
+
+    def _on_preset_item_double_clicked(self, item: QListWidgetItem):
+        row = self.lst_presets.row(item)
+        if self.load_preset(row):
+            self._on_go()
+
+    def _collect_current_form(self) -> dict | None:
         idx = self.tabs.currentIndex()
         if idx == 0:
-            v = self.ed_url.text().strip()
+            v = self.ed_cmd.toPlainText().strip()
             if not v:
-                QMessageBox.information(self, "提示", "请输入网址。")
-                return
-            if not v.startswith(("http://", "https://")):
-                v = "https://" + v
-            self.mode = "url"
-            self.value = v
-        elif idx == 1:
+                return None
+            return {
+                "mode": "cmd",
+                "value": v,
+                "shell": self._current_shell_mode(),
+                "show_window": bool(self.chk_show_win.isChecked()),
+            }
+        if idx == 1:
             v = self.ed_dir.text().strip()
             if not v:
-                QMessageBox.information(self, "提示", "请输入文件夹路径或共享路径。")
-                return
-            self.mode = "folder"
-            self.value = v
+                return None
+            return {"mode": "folder", "value": v, "shell": "auto", "show_window": False}
+        v = self.ed_url.text().strip()
+        if not v:
+            return None
+        if not v.startswith(("http://", "https://")):
+            v = "https://" + v
+        return {"mode": "url", "value": v, "shell": "auto", "show_window": False}
+
+    def save_as_new_preset(self, title: str) -> bool:
+        clean_title = str(title or "").strip()[:48]
+        form = self._collect_current_form()
+        if not clean_title or form is None:
+            return False
+        self.presets.append({"title": clean_title, **form})
+        self._persist_presets()
+        self._refresh_preset_list(select_row=len(self.presets) - 1)
+        return True
+
+    def update_selected_preset(self) -> bool:
+        row = self.lst_presets.currentRow()
+        form = self._collect_current_form()
+        if not (0 <= row < len(self.presets)) or form is None:
+            return False
+        self.presets[row].update(form)
+        self._persist_presets()
+        self._refresh_preset_list(select_row=row)
+        return True
+
+    def delete_selected_preset(self) -> bool:
+        row = self.lst_presets.currentRow()
+        if not (0 <= row < len(self.presets)):
+            return False
+        self.presets.pop(row)
+        self._persist_presets()
+        next_row = min(row, len(self.presets) - 1)
+        self._refresh_preset_list(select_row=next_row)
+        return True
+
+    def reset_default_presets(self) -> None:
+        self.presets = copy.deepcopy(DEFAULT_OPEN_TARGET_PRESETS)
+        self._persist_presets()
+        self._refresh_preset_list(select_row=0)
+
+    def _on_save_new_preset_clicked(self):
+        form = self._collect_current_form()
+        if form is None:
+            QMessageBox.information(self, "提示", "请先在下方填写要运行的命令、共享目录或网址。")
+            return
+        suggested = form["value"].replace("\n", " ").strip()[:24]
+        title, ok = QInputDialog.getText(self, "保存为新预设", "请输入预设名称：", text=suggested)
+        if not ok or not title.strip():
+            return
+        if self.save_as_new_preset(title.strip()):
+            QMessageBox.information(self, "已保存预设", f"已保存预设「{title.strip()}」，下次打开可一键选中并运行。")
+
+    def _on_update_preset_clicked(self):
+        row = self.lst_presets.currentRow()
+        if not (0 <= row < len(self.presets)):
+            QMessageBox.information(self, "提示", "请先在上方列表点击选中一条要更新的预设。")
+            return
+        if not self.update_selected_preset():
+            QMessageBox.information(self, "提示", "请先在下方填写有效的命令、目录或网址。")
+            return
+        QMessageBox.information(self, "预设已更新", f"已更新预设「{self.presets[row]['title']}」。")
+
+    def _on_delete_preset_clicked(self):
+        row = self.lst_presets.currentRow()
+        if not (0 <= row < len(self.presets)):
+            QMessageBox.information(self, "提示", "请先选中一条要删除的预设。")
+            return
+        name = self.presets[row]["title"]
+        ans = QMessageBox.question(self, "删除预设", f"确定删除预设「{name}」吗？", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans == QMessageBox.Yes:
+            self.delete_selected_preset()
+
+    def _on_reset_presets_clicked(self):
+        ans = QMessageBox.question(
+            self, "恢复默认预设", "确定恢复为系统内置预设吗？（当前自定义预设将被替换）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if ans == QMessageBox.Yes:
+            self.reset_default_presets()
+
+    def _on_go(self):
+        form = self._collect_current_form()
+        if form is None:
+            idx = self.tabs.currentIndex()
+            tips = {0: "请输入要执行的命令。", 1: "请输入文件夹路径或共享盘路径（如 \\\\jj）。", 2: "请输入网址。"}
+            QMessageBox.information(self, "提示", tips.get(idx, "请输入有效内容。"))
+            return
+        self.mode = form["mode"]
+        self.value = form["value"]
+        self.cmd_shell = form["shell"]
+        self.show_window = bool(form["show_window"])
+        if self.mode == "cmd":
+            self.exec_cmdline, _ = prepare_student_command(
+                self.value, shell_mode=self.cmd_shell, show_window=self.show_window
+            )
         else:
-            v = self.ed_cmd.text().strip()
-            if not v:
-                QMessageBox.information(self, "提示", "请输入命令。")
-                return
-            self.mode = "cmd"
-            self.value = v
+            self.exec_cmdline = self.value
+        if self.cfg:
+            self.cfg["open_target_last_tab"] = self.tabs.currentIndex()
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
         self.accept()
 
 

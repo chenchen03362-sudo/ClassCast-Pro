@@ -1,3 +1,4 @@
+import base64
 import collections
 import ctypes
 import json
@@ -11,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-APP_VERSION = "v7.49"
+APP_VERSION = "v7.50"
 
 GROUP_PALETTE = [
     "#007AFF",  # Apple Blue
@@ -54,6 +55,117 @@ DEFAULT_POLL_PRESETS = [
         "options": ["案例实操演示", "核心技巧拆解", "学生作品点评", "自由创作答疑"],
     },
 ]
+
+DEFAULT_OPEN_TARGET_PRESETS = [
+    {
+        "title": r"打开教室共享盘 (\\jj)",
+        "mode": "folder",
+        "value": r"\\jj",
+        "shell": "auto",
+        "show_window": False,
+    },
+    {
+        "title": "桌面创建王氏教育快捷方式",
+        "mode": "cmd",
+        "value": (
+            "$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
+            "([Environment]::GetFolderPath('Desktop') + '\\王氏教育.url')); "
+            "$s.TargetPath='https://cg.wangshijiaoyujituan.cn/'; $s.Save()"
+        ),
+        "shell": "powershell",
+        "show_window": False,
+    },
+    {
+        "title": r"打开桌面「教师分发文件」",
+        "mode": "folder",
+        "value": r"Desktop\教师分发文件",
+        "shell": "auto",
+        "show_window": False,
+    },
+    {
+        "title": "打开学生桌面",
+        "mode": "folder",
+        "value": "Desktop",
+        "shell": "auto",
+        "show_window": False,
+    },
+    {
+        "title": "打开 CMD 命令行窗口",
+        "mode": "cmd",
+        "value": "start cmd.exe",
+        "shell": "cmd",
+        "show_window": True,
+    },
+]
+
+_PS_CMD_RE = re.compile(
+    r"(?:^|\s|;)\$[A-Za-z_]\w*\s*="
+    r"|\[(?:Environment|System|IO|Net|Convert|Text)\b[^\]]*\]::"
+    r"|\b(?:New-Object|Get-Item|Set-Item|New-Item|Copy-Item|Move-Item|Remove-Item|"
+    r"Get-ChildItem|Get-Process|Stop-Process|Start-Process|Test-Path|Invoke-WebRequest|"
+    r"Invoke-RestMethod|Invoke-Expression|Write-Host|Write-Output|Out-File|Add-Content|"
+    r"Set-Content|Get-Content|ForEach-Object|Where-Object|Select-Object|Clear-RecycleBin|"
+    r"Set-ExecutionPolicy|New-Shortcut)\b"
+    r"|\s-(?:ComObject|ErrorAction|ExecutionPolicy|WindowStyle|NoProfile)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_command_shell(raw_cmd: str) -> str:
+    """Detect whether a Windows command string is PowerShell, a bare UNC share, or standard CMD."""
+    s = str(raw_cmd or "").strip()
+    if not s:
+        return "cmd"
+    low = s.lower()
+    if low.startswith(("powershell", "pwsh", "cmd ", "cmd.exe")):
+        return "cmd"
+    if re.match(r"^\\\\[^\\\s]+(?:\\[^\r\n]*)?$", s):
+        return "explorer"
+    if _PS_CMD_RE.search(s):
+        return "powershell"
+    return "cmd"
+
+
+def prepare_student_command(
+    raw_cmd: str,
+    shell_mode: str = "auto",
+    show_window: bool = False,
+) -> tuple[str, str]:
+    """Prepare a student-side Windows command line that runs reliably with Unicode, quotes & PowerShell syntax.
+
+    Returns (executable_cmdline, resolved_shell) where resolved_shell is 'powershell' | 'cmd' | 'explorer'.
+    PowerShell commands are encoded as UTF-16LE Base64 (-EncodedCommand) so they execute cleanly
+    through both cmd.exe (even on older student builds!) and native PowerShell without quote or CJK corruption.
+    """
+    s = str(raw_cmd or "").strip()
+    if not s:
+        return "", "cmd"
+    mode = str(shell_mode or "auto").strip().lower()
+    if mode not in ("auto", "powershell", "cmd"):
+        mode = "auto"
+
+    low = s.lower()
+    if low.startswith(("powershell ", "powershell.exe ", "pwsh ", "pwsh.exe ")):
+        return s, "powershell"
+
+    resolved = detect_command_shell(s) if mode == "auto" else mode
+
+    if resolved == "explorer":
+        safe_unc = s.replace('"', "")
+        return f'explorer.exe "{safe_unc}"', "explorer"
+
+    if resolved == "powershell":
+        b64 = base64.b64encode(s.encode("utf-16le")).decode("ascii")
+        if show_window:
+            return f"powershell.exe -NoProfile -ExecutionPolicy Bypass -NoExit -EncodedCommand {b64}", "powershell"
+        return f"powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {b64}", "powershell"
+
+    # Standard CMD: join multi-line scripts safely with ' & '
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    cmd_joined = " & ".join(lines) if len(lines) > 1 else s
+    if show_window and not cmd_joined.lower().startswith(("start ", "cmd ", "cmd.exe ")):
+        return f'start "" cmd.exe /k {cmd_joined}', "cmd"
+    return cmd_joined, "cmd"
 
 
 def parse_version_tuple(ver: str) -> tuple[int, ...]:
@@ -142,6 +254,8 @@ DEFAULT_CONFIG = {
     "student_dock_collapsed": False,
     "poll_presets": [],
     "default_poll_preset_idx": 0,
+    "open_target_presets": [],
+    "open_target_last_tab": 0,
     "active_grouping": {"active": False},
     "active_group_info": {},
     "checkin_duration_sec": 60,
