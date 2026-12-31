@@ -5982,6 +5982,130 @@ def test_56_open_target_presets_powershell_cmd_and_unc_share():
     print("[PASS 56] Direct PowerShell/CMD runner (real Chinese .url execution), persistent OpenTargetDialog presets & \\\\jj UNC share verified")
 
 
+def test_57_silent_student_update_tray_red_dot():
+    """Verify v7.52 silent Student self-update with taskbar tray red-dot indicator (zero popup toasts):
+    1) _make_student_tray_icon paints a crisp top-right red dot when show_red_dot=True and omits it when False;
+    2) _run_self_update NEVER emits bridge.notify popup/toast (neither on start, success, nor failure);
+    3) _run_self_update activates the tray red-dot badge during download/install and clears it cleanly once done/failed.
+    """
+    from unittest.mock import patch
+    from PySide6.QtGui import QColor, QIcon, QPixmap
+    import student.student_app as sa
+
+    app = QApplication.instance() or QApplication([])
+
+    # 1) Verify red-dot badge rendering on top-right corner of base tray icon
+    base_px = QPixmap(32, 32)
+    base_px.fill(QColor("#10B981"))
+    base_icon = QIcon(base_px)
+
+    plain_icon = sa._make_student_tray_icon(base_icon, show_red_dot=False)
+    plain_img = plain_icon.pixmap(32, 32).toImage()
+    dot_icon = sa._make_student_tray_icon(base_icon, show_red_dot=True)
+    dot_img = dot_icon.pixmap(32, 32).toImage()
+
+    def _count_red_pixels_top_right(img) -> int:
+        cnt = 0
+        for y in range(0, 16):
+            for x in range(16, 32):
+                c = img.pixelColor(x, y)
+                if c.red() > 210 and c.green() < 90 and c.blue() < 90:
+                    cnt += 1
+        return cnt
+
+    assert _count_red_pixels_top_right(plain_img) == 0, "Plain icon must have no red dot!"
+    assert _count_red_pixels_top_right(dot_img) >= 20, "Red-dot tray icon must paint crisp top-right red dot!"
+
+    # 2) Verify StudentAgent._run_self_update emits ZERO popups & toggles tray red dot cleanly
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent.bridge = sa._CmdBridge()
+    agent._base_tray_icon = base_icon
+    agent._updating_active = False
+    agent._updating_detail = ""
+    agent._update_in_progress = False
+    agent.tray = MagicMock()
+    agent.tray.icon.return_value = base_icon
+
+    notify_calls = []
+    badge_events = []
+    agent.bridge.notify.connect(lambda t, m: notify_calls.append((t, m)))
+    agent.bridge.update_badge_changed.connect(
+        lambda active, detail: (badge_events.append((active, detail)), sa.StudentAgent._set_tray_update_badge(agent, active, detail))
+    )
+
+    # Simulate download & silent installer handoff
+    class _FakeResp:
+        def __init__(self, payload: bytes):
+            self._buf = payload
+            self._pos = 0
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            return False
+        def read(self, n=-1):
+            if self._pos >= len(self._buf):
+                return b""
+            chunk = self._buf[self._pos : self._pos + (n if n > 0 else len(self._buf))]
+            self._pos += len(chunk)
+            return chunk
+
+    done_ev = threading.Event()
+
+    class _FakeProc:
+        def wait(self):
+            done_ev.wait(timeout=3.0)
+            return 0
+
+    with tempfile.TemporaryDirectory(prefix="cc_upd_dot_") as tmp:
+        old_temp = os.environ.get("TEMP")
+        os.environ["TEMP"] = tmp
+        try:
+            big_payload = b"MZ" + (b"\x00" * 1_100_000)
+            with patch.object(sa.urllib.request, "urlopen", side_effect=lambda *_a, **_kw: _FakeResp(big_payload)), \
+                 patch.object(sa, "write_student_maintenance_flag", lambda: None), \
+                 patch.object(sa.subprocess, "Popen", return_value=_FakeProc()):
+                sa.StudentAgent._run_self_update(agent, "http://127.0.0.1:12345/files/s.exe", "v7.52")
+                app.processEvents()
+
+                # ZERO popup notifications! Red dot IS active while updating!
+                assert notify_calls == [], f"Self-update MUST NOT show popup notifications: {notify_calls}"
+                assert agent._updating_active is True
+                assert badge_events and badge_events[0][0] is True
+                last_icon = agent.tray.setIcon.call_args[0][0]
+                assert _count_red_pixels_top_right(last_icon.pixmap(32, 32).toImage()) >= 20
+
+                # Installer finishes -> watcher clears red dot cleanly!
+                done_ev.set()
+                t_end = time.perf_counter() + 3.0
+                while agent._updating_active and time.perf_counter() < t_end:
+                    app.processEvents()
+                    time.sleep(0.02)
+                assert agent._updating_active is False
+                cleared_icon = agent.tray.setIcon.call_args[0][0]
+                assert _count_red_pixels_top_right(cleared_icon.pixmap(32, 32).toImage()) == 0
+
+            # Failure case -> still ZERO popup notifications & red dot cleared cleanly!
+            badge_events.clear()
+            with patch.object(sa.urllib.request, "urlopen", side_effect=RuntimeError("network error")):
+                sa.StudentAgent._run_self_update(agent, "http://127.0.0.1:12345/files/bad.exe", "v7.52")
+                app.processEvents()
+                assert notify_calls == [], f"Failed update MUST NOT popup toast: {notify_calls}"
+                assert agent._updating_active is False
+                assert badge_events[0][0] is True and badge_events[-1][0] is False
+        finally:
+            if old_temp is None:
+                os.environ.pop("TEMP", None)
+            else:
+                os.environ["TEMP"] = old_temp
+            try:
+                agent.bridge.notify.disconnect()
+                agent.bridge.update_badge_changed.disconnect()
+            except Exception:
+                pass
+
+    print("[PASS 57] Silent Student self-update (zero popups) + taskbar tray red-dot indicator lifecycle verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -6040,7 +6164,8 @@ def main():
     test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
     test_55_live_student_poll_results_realtime_and_close_view()
     test_56_open_target_presets_powershell_cmd_and_unc_share()
-    print("\n=== ALL 56 REGRESSION TESTS PASSED (v7.51 FULLY VERIFIED) ===")
+    test_57_silent_student_update_tray_red_dot()
+    print("\n=== ALL 57 REGRESSION TESTS PASSED (v7.52 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

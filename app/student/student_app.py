@@ -8632,6 +8632,36 @@ class _CmdBridge(QObject):
     team_action_result = Signal(dict)
     remote_ctrl_mode = Signal(str)
     clip_op = Signal(object)
+    update_badge_changed = Signal(bool, str)
+
+
+def _make_student_tray_icon(base_icon: QIcon, show_red_dot: bool = False) -> QIcon:
+    """Return the Student taskbar tray icon, optionally overlaid with a crisp top-right red dot while updating."""
+    if not show_red_dot:
+        return base_icon
+    out = QIcon()
+    for sz in (16, 24, 32, 48, 64):
+        src = base_icon.pixmap(sz, sz)
+        if src.isNull():
+            src = QPixmap(sz, sz)
+            src.fill(Qt.transparent)
+        canvas = QPixmap(sz, sz)
+        canvas.fill(Qt.transparent)
+        p = QPainter(canvas)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        p.drawPixmap(0, 0, sz, sz, src)
+        # Crisp Apple-style red dot with thin white halo at top-right corner so it pops on dark & light taskbars
+        r = max(2.8, sz * 0.21)
+        halo_w = max(1.0, sz * 0.065)
+        cx = sz - r - halo_w * 0.85
+        cy = r + halo_w * 0.85
+        p.setPen(QPen(QColor("#FFFFFF"), halo_w))
+        p.setBrush(QColor("#FF3B30"))
+        p.drawEllipse(QPointF(cx, cy), r, r)
+        p.end()
+        out.addPixmap(canvas)
+    return out
 
 
 class PcmAudioPlayer:
@@ -8931,6 +8961,10 @@ class StudentAgent:
         self._seen_cmd_order: collections.deque = collections.deque(maxlen=256)
         self._seen_cmd_ts: set = set()
         self._cmd_dedup_lock = threading.Lock()
+        self._update_in_progress = False
+        self._updating_active = False
+        self._updating_detail = ""
+        self._base_tray_icon: QIcon | None = None
 
         self.overlay = BlackScreenOverlay()
         self._excl_banner = ExclusiveControlBanner()
@@ -8940,6 +8974,7 @@ class StudentAgent:
         self.bridge.team_action_result.connect(self._on_popup_team_action_result)
         self.bridge.remote_ctrl_mode.connect(self._on_remote_ctrl_mode)
         self.bridge.clip_op.connect(self._handle_clip_op_ui)
+        self.bridge.update_badge_changed.connect(self._set_tray_update_badge)
         set_remote_control_mode_callback(lambda m: self.bridge.remote_ctrl_mode.emit(m))
         set_clipboard_sync_callback(self._on_clip_sync_event)
         try:
@@ -9520,7 +9555,8 @@ class StudentAgent:
         self.tray = QSystemTrayIcon(self.app)
         ico_path = get_app_icon_path("student.ico")
         icon = QIcon(str(ico_path)) if ico_path.exists() else self.app.style().standardIcon(self.app.style().StandardPixmap.SP_DesktopIcon)
-        self.tray.setIcon(icon)
+        self._base_tray_icon = icon
+        self.tray.setIcon(_make_student_tray_icon(icon, show_red_dot=bool(getattr(self, "_updating_active", False))))
         priv_txt = "管理员高权限" if is_admin() else "标准权限"
         self.tray.setToolTip(
             f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]\n"
@@ -9594,15 +9630,32 @@ class StudentAgent:
         )
         self.tray.show()
 
+    def _set_tray_update_badge(self, active: bool, detail: str = ""):
+        """Show/hide a small red dot on the bottom-right taskbar tray icon during silent updates (zero popups)."""
+        self._updating_active = bool(active)
+        self._updating_detail = str(detail or "").strip()
+        if hasattr(self, "tray") and self.tray is not None:
+            base = getattr(self, "_base_tray_icon", None)
+            if base is None:
+                base = self.tray.icon()
+                self._base_tray_icon = base
+            self.tray.setIcon(_make_student_tray_icon(base, show_red_dot=self._updating_active))
+        if hasattr(self, "act_hand") and hasattr(self, "act_channel"):
+            try:
+                self._refresh_tray_labels()
+            except Exception:
+                pass
+
     def _refresh_tray_labels(self):
         priv_txt = "管理员高权限" if is_admin() else "标准权限"
         hand_tag = " [✋ 已举手]" if self.hand_raised else ""
+        upd_line = f"\n{self._updating_detail}" if (getattr(self, "_updating_active", False) and getattr(self, "_updating_detail", "")) else ""
         self.act_hand.setText("✋ 取消举手（已举手）" if self.hand_raised else "✋ 举手提问 (Ctrl+Alt+H)")
         self.act_channel.setText(f"📡 切换班级频道 (当前：频道 {self.channel})")
         note_tag = f"（备注：{self.student_note}）" if self.student_note else ""
         self.tray.setToolTip(
             f"ClassCast Pro 学生端 {APP_VERSION} [频道 {self.channel}]{hand_tag}\n"
-            f"{self.computer_name}{note_tag} ({self.my_ip} · {priv_txt})\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
+            f"{self.computer_name}{note_tag} ({self.my_ip} · {priv_txt}){upd_line}\n双击图标或按 Ctrl+Alt+H 举手 / Ctrl+Alt+M 发消息"
         )
         if hasattr(self, "act_cast_toggle"):
             can_toggle = bool(self.teacher_casting and not self.cast_locked)
@@ -11473,10 +11526,15 @@ class StudentAgent:
                     pass
 
     def _run_self_update(self, url: str, ver: str):
+        if getattr(self, "_update_in_progress", False):
+            return
+        self._update_in_progress = True
+        handed_off = False
         try:
+            # Silent background update: NEVER show popup/balloon notifications; display red dot on taskbar tray icon only!
+            self.bridge.update_badge_changed.emit(True, f"正在后台静默更新至 {ver or '最新版本'}...")
             if IS_MAC:
                 if url.lower().endswith(".dmg"):
-                    self.bridge.notify.emit("正在下载 macOS 更新", f"正在下载最新版本 {ver or ''}...")
                     dst = Path.home() / "Downloads" / f"ClassCastPro_Student_{ver or 'latest'}.dmg"
                     with urllib.request.urlopen(url, timeout=180) as resp, open(dst, "wb") as fp:
                         while True:
@@ -11485,10 +11543,7 @@ class StudentAgent:
                                 break
                             fp.write(chunk)
                     open_path_in_os(dst)
-                else:
-                    self.bridge.notify.emit("发现新版本", f"教师端推送了 {ver or '新版本'}，macOS 请安装最新 .dmg 安装包。")
                 return
-            self.bridge.notify.emit("正在更新学生端", f"正在下载最新版本 {ver or ''}，完成后将自动重启...")
             tmp_dir = Path(os.environ.get("TEMP", str(Path.home())))
             # Clean up older downloaded setup files if unlocked, and always use a unique filename
             # so Windows PermissionError / AV lock on a previous file NEVER blocks an update!
@@ -11520,9 +11575,29 @@ class StudentAgent:
                 self.bridge.remote_ctrl_mode.emit("shared")
                 write_student_maintenance_flag()
                 cf = SUBPROCESS_FLAGS
-                subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)
-        except Exception as e:
-            self.bridge.notify.emit("学生端更新失败", str(e))
+                proc = subprocess.Popen([str(setup_exe), "--silent"], creationflags=cf)
+                handed_off = True
+                # If the installer finishes without terminating this process (rare edge case), clear the red dot automatically
+                def _watch_installer(_p=proc):
+                    try:
+                        _p.wait()
+                    except Exception:
+                        pass
+                    self._update_in_progress = False
+                    try:
+                        self.bridge.update_badge_changed.emit(False, "")
+                    except Exception:
+                        pass
+                threading.Thread(target=_watch_installer, daemon=True).start()
+        except Exception:
+            pass
+        finally:
+            if not handed_off:
+                self._update_in_progress = False
+                try:
+                    self.bridge.update_badge_changed.emit(False, "")
+                except Exception:
+                    pass
 
     def _download_file(self, url: str, fname: str):
         try:
