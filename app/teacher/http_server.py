@@ -169,6 +169,10 @@ class TeacherHttpServer:
         self._rev_clipboards: dict[str, tuple[int, dict]] = {}  # ip -> (seq, normalized clip payload)
         self._rev_clip_files: dict[str, dict[str, dict[int, Path]]] = {}  # ip -> {token -> {id -> Path}}
         self._teacher_clip_files: dict[str, tuple[str, dict[int, Path]]] = {}  # token -> (student_ip, {id -> Path})
+        # Real-time classroom poll state (v7.49: visible live to every student from poll start!)
+        self._poll_lock = threading.Lock()
+        self._poll_state: Optional[dict] = None
+        self._poll_votes: dict[str, list[int]] = {}  # ip -> [choice_indices]
         self._server: Optional[ThreadingHTTPServer] = None
 
     def _get_mcp_engine(self):
@@ -430,6 +434,9 @@ class TeacherHttpServer:
             elif cmd == "START_CAST":
                 # Keep only the newest START_CAST in queue so rapid mode switches never replay outdated cast targets
                 self._cmd_log = [(s, e, m) for (s, e, m) in self._cmd_log if m.get("cmd") != "START_CAST"]
+            elif cmd == "POLL_UPDATE":
+                # Coalesce rapid live poll tallies so _cmd_log only carries the freshest snapshot
+                self._cmd_log = [(s, e, m) for (s, e, m) in self._cmd_log if m.get("cmd") != "POLL_UPDATE"]
             self._cmd_seq += 1
             seq = self._cmd_seq
             self._cmd_log.append((seq, now + ttl_sec, msg))
@@ -459,6 +466,96 @@ class TeacherHttpServer:
                 if "ALL" in targets or student_ip in targets or (student_name and student_name in targets):
                     out.append(msg)
             return cur_seq, out
+
+    # ---- Real-time Classroom Poll State (v7.49) ----
+    def start_poll_state(
+        self,
+        poll_id: str,
+        question: str,
+        options: list[str],
+        multi: bool,
+        total_students: int,
+    ) -> dict:
+        opts = [str(o) for o in (options or [])]
+        with self._poll_lock:
+            self._poll_votes = {}
+            self._poll_state = {
+                "poll_id": str(poll_id or ""),
+                "question": str(question or ""),
+                "options": opts,
+                "multi": bool(multi),
+                "counts": [0] * len(opts),
+                "total_votes": 0,
+                "total_students": max(1, int(total_students or 1)),
+                "closed": False,
+                "rev": 1,
+            }
+            return {**self._poll_state, "options": list(opts), "counts": list(self._poll_state["counts"])}
+
+    def record_poll_vote_state(self, vote: dict) -> Optional[dict]:
+        with self._poll_lock:
+            st = self._poll_state
+            if not st or st.get("closed"):
+                return None
+            pid = str(vote.get("poll_id") or "")
+            if not pid or pid != st.get("poll_id"):
+                return None
+            opts = st.get("options") or []
+            n_opts = len(opts)
+            if n_opts <= 0:
+                return None
+            raw_choices = vote.get("choices") or []
+            clean_choices: list[int] = []
+            seen: set[int] = set()
+            for c in raw_choices:
+                try:
+                    ci = int(c)
+                except Exception:
+                    continue
+                if 0 <= ci < n_opts and ci not in seen:
+                    seen.add(ci)
+                    clean_choices.append(ci)
+            if not clean_choices:
+                return None
+            if not st.get("multi"):
+                clean_choices = clean_choices[:1]
+            ip = str(vote.get("ip") or "").strip() or f"anon_{len(self._poll_votes)}"
+            self._poll_votes[ip] = clean_choices
+            counts = [0] * n_opts
+            for chs in self._poll_votes.values():
+                for ci in chs:
+                    if 0 <= ci < n_opts:
+                        counts[ci] += 1
+            st["counts"] = counts
+            st["total_votes"] = len(self._poll_votes)
+            st["rev"] = int(st.get("rev", 0)) + 1
+            return {**st, "options": list(opts), "counts": list(counts)}
+
+    def close_poll_state(self, poll_id: str) -> Optional[dict]:
+        with self._poll_lock:
+            st = self._poll_state
+            if not st:
+                return None
+            if poll_id and str(poll_id) != st.get("poll_id"):
+                return None
+            st["closed"] = True
+            st["rev"] = int(st.get("rev", 0)) + 1
+            return {**st, "options": list(st["options"]), "counts": list(st["counts"])}
+
+    def get_poll_state(self, poll_id: str = "") -> dict:
+        with self._poll_lock:
+            st = self._poll_state
+            if not st:
+                return {"ok": True, "active": False}
+            if poll_id and str(poll_id) != st.get("poll_id"):
+                return {"ok": True, "active": False}
+            return {
+                "ok": True,
+                "active": True,
+                **st,
+                "options": list(st["options"]),
+                "counts": list(st["counts"]),
+            }
 
     def start_student_relay(self, student_ip: str, remote_port: int = 12346, quality: str = "hd") -> None:
         with self._stu_lock:
@@ -1139,6 +1236,19 @@ class TeacherHttpServer:
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
+                    return
+
+                if parsed.path == "/api/poll_state":
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    pid = (qs.get("poll_id", [""])[0] or "").strip()
+                    res = parent.get_poll_state(pid)
+                    resp_bytes = json.dumps(res, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(resp_bytes)))
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
                     return
 
                 if parsed.path == "/api/checkin_state":
@@ -2130,11 +2240,16 @@ class TeacherHttpServer:
                     try:
                         vote = json.loads(body.decode("utf-8"))
                         vote["ip"] = vote.get("ip") or self.client_address[0]
+                        snap = parent.record_poll_vote_state(vote)
                         if parent.on_poll_vote:
                             parent.on_poll_vote(vote)
-                        ok_b = b'{"ok":true}'
+                        resp_obj = {"ok": True}
+                        if snap is not None:
+                            resp_obj["state"] = snap
+                        ok_b = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
                         self.send_response(200)
-                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(len(ok_b)))
                         self.end_headers()
                         self.wfile.write(ok_b)

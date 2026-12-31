@@ -5730,6 +5730,129 @@ def test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles():
     print("[PASS 54] Compact nav bar order, clickable 32-ch pill, blue 投屏/red 录屏, dropdown menu & icon toggles verified")
 
 
+def test_55_live_student_poll_results_realtime_and_close_view():
+    """Verify v7.49 real-time student-visible classroom poll results:
+    1) TeacherHttpServer /api/poll_state & /api/poll_vote return live tallies synchronously,
+       deduplicate per-IP votes, coalesce POLL_UPDATE in _cmd_log, and freeze after close;
+    2) Student PollVoteDialog shows live result bars immediately upon START_POLL (even BEFORE voting),
+       updates live via POLL_UPDATE push & HTTP /api/poll_state fallback, rejects stale rev regression;
+    3) Submitting a vote keeps PollVoteDialog OPEN with live results updating;
+    4) Receiving CLOSE_POLL freezes final counts on Student PC instead of abruptly closing the window.
+    """
+    import http.client
+    import socket
+    from teacher.http_server import TeacherHttpServer
+    import student.student_app as sa
+
+    app = QApplication.instance() or QApplication([])
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    port = _free_port()
+    got_votes: list[dict] = []
+    hsrv = TeacherHttpServer(port=port, channel=2, on_poll_vote=lambda v: got_votes.append(dict(v)))
+    hsrv.start()
+
+    try:
+        # 1) Start poll state -> live /api/poll_state immediately active with 0 counts
+        init_st = hsrv.start_poll_state("poll99", "案例节奏合适吗？", ["太快了", "刚刚好", "可以更快"], False, 20)
+        assert init_st["counts"] == [0, 0, 0] and init_st["total_votes"] == 0 and init_st["total_students"] == 20
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+        conn.request("GET", "/api/poll_state?poll_id=poll99")
+        r = conn.getresponse()
+        body = json.loads(r.read().decode("utf-8"))
+        conn.close()
+        assert r.status == 200 and body["active"] is True and body["counts"] == [0, 0, 0]
+
+        # Coalescing POLL_UPDATE in command queue keeps only the newest entry
+        hsrv.enqueue_command({"cmd": "POLL_UPDATE", "targets": ["ALL"], "poll_id": "poll99", "rev": 2})
+        hsrv.enqueue_command({"cmd": "POLL_UPDATE", "targets": ["ALL"], "poll_id": "poll99", "rev": 3})
+        pu_cmds = [m for (_s, _e, m) in hsrv._cmd_log if m.get("cmd") == "POLL_UPDATE"]
+        assert len(pu_cmds) == 1 and pu_cmds[0]["rev"] == 3
+
+        # 2) Student PollVoteDialog opens with live results visible BEFORE voting!
+        vote_url = f"http://127.0.0.1:{port}/api/poll_vote"
+        results_url = f"http://127.0.0.1:{port}/api/poll_state?poll_id=poll99"
+        dlg = sa.PollVoteDialog(
+            "poll99",
+            "案例节奏合适吗？",
+            ["太快了", "刚刚好", "可以更快"],
+            False,
+            vote_url,
+            "学生A",
+            "10.0.0.11",
+            results_url=results_url,
+            initial_state=init_st,
+        )
+        try:
+            assert dlg.lbl_live_summary.text() == "实时统计：已参与 0 / 20 人"
+            assert [b.value() for b in dlg._opt_bars] == [0, 0, 0]
+            assert dlg.lbl_state_badge.text() == "进行中 · 实时结果"
+
+            # Another classmate votes via HTTP /api/poll_vote BEFORE this student votes!
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+            c2.request(
+                "POST",
+                "/api/poll_vote",
+                body=json.dumps({"poll_id": "poll99", "ip": "10.0.0.12", "name": "学生B", "choices": [1]}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            r2 = c2.getresponse()
+            j2 = json.loads(r2.read().decode("utf-8"))
+            c2.close()
+            assert r2.status == 200 and j2["ok"] is True and j2["state"]["counts"] == [0, 1, 0]
+            assert len(got_votes) == 1
+
+            # Student dialog receives live POLL_UPDATE push BEFORE voting -> bars update immediately!
+            dlg.apply_live_results(j2["state"])
+            assert dlg.lbl_live_summary.text() == "实时统计：已参与 1 / 20 人"
+            assert [b.value() for b in dlg._opt_bars] == [0, 100, 0]
+            assert dlg._opt_cnt_labels[1].text() == "1 票 · 100%"
+
+            # Stale lower rev MUST NOT overwrite newer counts!
+            dlg.apply_live_results({"poll_id": "poll99", "counts": [0, 0, 0], "total_votes": 0, "rev": 1})
+            assert dlg._live_counts == [0, 1, 0]
+
+            # 3) This student votes option A (index 0) -> dialog MUST STAY OPEN and immediately show [1, 1, 0] (50%/50%)!
+            dlg.choice_widgets[0].setChecked(True)
+            dlg._submit()
+            deadline = time.perf_counter() + 4.0
+            while not dlg._voted and time.perf_counter() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            assert dlg._voted is True
+            assert dlg._dialog_closed is False, "PollVoteDialog MUST stay open after voting to show live results!"
+            assert dlg.btn_submit.isEnabled() is False and dlg.btn_submit.text() == "已提交投票"
+            assert all(not w.isEnabled() for w in dlg.choice_widgets)
+            assert dlg._live_counts == [1, 1, 0] and dlg._live_total_votes == 2
+            assert [b.value() for b in dlg._opt_bars] == [50, 50, 0]
+            assert dlg.lbl_state_badge.text() == "已投票 · 实时同步"
+
+            # 4) Teacher closes poll -> late votes ignored; Student dialog freezes on FINAL results (does NOT auto-close)!
+            final_st = hsrv.close_poll_state("poll99")
+            assert final_st is not None and final_st["closed"] is True
+            assert hsrv.record_poll_vote_state({"poll_id": "poll99", "ip": "10.0.0.19", "choices": [2]}) is None
+
+            dlg.mark_closed(final_st)
+            assert dlg._poll_closed is True and dlg._dialog_closed is False
+            assert dlg._live_timer.isActive() is False
+            assert dlg.lbl_state_badge.text() == "已结束 · 最终结果"
+            assert "共 2 人参与" in dlg.lbl_status.text()
+            assert dlg._live_counts == [1, 1, 0]
+        finally:
+            dlg.close()
+            dlg.deleteLater()
+            app.processEvents()
+    finally:
+        hsrv.stop()
+
+    print("[PASS 55] Live student-visible classroom poll results (/api/poll_state, POLL_UPDATE, stay-open & final freeze) verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -5786,7 +5909,8 @@ def main():
     test_52_multi_loopback_audio_and_live_cast_toggles()
     test_53_clipboard_files_folders_and_screenshot_formats()
     test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
-    print("\n=== ALL 54 REGRESSION TESTS PASSED (v7.48 FULLY VERIFIED) ===")
+    test_55_live_student_poll_results_realtime_and_close_view()
+    print("\n=== ALL 55 REGRESSION TESTS PASSED (v7.49 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

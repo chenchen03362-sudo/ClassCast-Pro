@@ -2806,7 +2806,13 @@ class TeacherMainWindow(QMainWindow):
 
         def _launch(poll_id: str, question: str, options: list[str], multi: bool):
             targets = self._get_targets()
+            online_cnt = max(1, sum(1 for c in self.cards.values() if c.online) or len(self.cards))
+            if self._poll_dlg is not None:
+                self._poll_dlg.total_students = online_cnt
             vote_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/poll_vote"
+            results_url = f"http://{self.cfg['teacher_ip']}:{self.cfg['http_port']}/api/poll_state?poll_id={urllib.parse.quote(poll_id)}"
+            poll_state = self.http_srv.start_poll_state(poll_id, question, options, multi, online_cnt)
+            self._last_poll_push_mono = time.monotonic()
             self.ctrl_sender.send(
                 "START_POLL",
                 targets,
@@ -2816,15 +2822,21 @@ class TeacherMainWindow(QMainWindow):
                 options=options,
                 multi=multi,
                 vote_url=vote_url,
+                results_url=results_url,
+                poll_state=poll_state,
             )
             scope = "全班" if targets == ["ALL"] else f"{len(targets)} 台学生"
-            self._log(f"已向{scope}发起投票：{question}")
+            self._log(f"已向{scope}发起投票（实时结果全班可见）：{question}")
             if hasattr(self, "daily_archive"):
                 self.daily_archive.record("poll", {"poll_id": poll_id, "scope": scope, "question": question, "options": list(options), "multi": bool(multi)})
 
         def _close(poll_id: str):
-            self.ctrl_sender.send("CLOSE_POLL", ["ALL"], repeat=2, poll_id=poll_id)
-            self._log("已结束当前课堂投票。")
+            final_state = self.http_srv.close_poll_state(poll_id)
+            t_push = getattr(self, "_poll_push_timer", None)
+            if t_push is not None and t_push.isActive():
+                t_push.stop()
+            self.ctrl_sender.send("CLOSE_POLL", ["ALL"], repeat=2, poll_id=poll_id, poll_state=final_state)
+            self._log("已结束当前课堂投票（最终结果已同步给学生）。")
             if hasattr(self, "daily_archive") and self._poll_dlg is not None:
                 try:
                     counts: dict[str, int] = {opt: 0 for opt in (self._poll_dlg.options_list or [])}
@@ -2849,16 +2861,53 @@ class TeacherMainWindow(QMainWindow):
         self._poll_dlg = PollDialog(
             _launch,
             _close,
-            max(1, len(self.cards)),
+            max(1, sum(1 for c in self.cards.values() if c.online) or len(self.cards)),
             self._resolve_student_name,
             self,
             cfg=self.cfg,
         )
         self._poll_dlg.show()
 
+    def _broadcast_poll_update_now(self):
+        st = self.http_srv.get_poll_state() if hasattr(self, "http_srv") and self.http_srv is not None else None
+        if not st or not st.get("active") or not st.get("poll_id"):
+            return
+        self._last_poll_push_mono = time.monotonic()
+        self.ctrl_sender.send(
+            "POLL_UPDATE",
+            ["ALL"],
+            repeat=1,
+            poll_id=st["poll_id"],
+            poll_state={
+                "poll_id": st["poll_id"],
+                "counts": list(st.get("counts") or []),
+                "total_votes": int(st.get("total_votes", 0)),
+                "total_students": int(st.get("total_students", 1)),
+                "closed": bool(st.get("closed", False)),
+                "rev": int(st.get("rev", 0)),
+            },
+        )
+
+    def _schedule_poll_update_broadcast(self):
+        now = time.monotonic()
+        last = float(getattr(self, "_last_poll_push_mono", 0.0) or 0.0)
+        if now - last >= 0.12:
+            self._broadcast_poll_update_now()
+            return
+        t_push = getattr(self, "_poll_push_timer", None)
+        if t_push is None:
+            t_push = QTimer(self)
+            t_push.setSingleShot(True)
+            t_push.setInterval(120)
+            t_push.timeout.connect(self._broadcast_poll_update_now)
+            self._poll_push_timer = t_push
+        if not t_push.isActive():
+            t_push.start()
+
     def _on_poll_vote(self, vote: dict):
         if self._poll_dlg is not None:
             self._poll_dlg.record_vote(vote)
+        self._schedule_poll_update_broadcast()
 
     # ---- Classroom Timed Check-In & Zhima Attendance Extension Bridge (v7.43) ----
     def _persist_checkin_name_map(self, name_map: dict[str, str]):

@@ -3671,9 +3671,12 @@ class MessagePopupDialog(QDialog):
 
 
 class PollVoteDialog(QDialog):
-    """Top-most classroom poll voting dialog on Student PC."""
+    """Apple-minimalist always-on-top classroom poll dialog with real-time live results (v7.49)."""
 
-    vote_done = Signal(bool, str)
+    vote_done = Signal(bool, str, object)
+    live_results_ready = Signal(dict)
+
+    SHADOW_PAD = 12
 
     def __init__(
         self,
@@ -3685,63 +3688,401 @@ class PollVoteDialog(QDialog):
         student_name: str,
         student_ip: str,
         parent=None,
+        results_url: str = "",
+        initial_state: dict | None = None,
     ):
         super().__init__(parent)
-        self.poll_id = poll_id
-        self.vote_url = vote_url
-        self.student_name = student_name
-        self.student_ip = student_ip
-        self.multi = multi
+        self.poll_id = str(poll_id or "")
+        self.question = str(question or "")
+        self.options_list = [str(o) for o in (options or [])]
+        self.vote_url = str(vote_url or "")
+        self.results_url = str(results_url or "")
+        if not self.results_url and self.vote_url and "/api/poll_vote" in self.vote_url:
+            base = self.vote_url.rsplit("/api/poll_vote", 1)[0]
+            self.results_url = f"{base}/api/poll_state?poll_id={urllib.parse.quote(self.poll_id)}"
+        self.student_name = str(student_name or "")
+        self.student_ip = str(student_ip or "")
+        self.multi = bool(multi)
         self.choice_widgets: list = []
+        self._opt_cards: list[QFrame] = []
+        self._opt_bars: list[QProgressBar] = []
+        self._opt_cnt_labels: list[QLabel] = []
+        self._voted: bool = False
+        self._voted_choices: set[int] = set()
+        self._poll_closed: bool = False
+        self._dialog_closed: bool = False
+        self._last_rev: int = -1
+        self._live_counts: list[int] = [0] * len(self.options_list)
+        self._live_total_votes: int = 0
+        self._live_total_students: int = 0
+        self._polling_inflight: bool = False
+        self._drag_pos: QPoint | None = None
 
-        self.setWindowTitle("📊 课堂投票")
-        self.resize(460, 320)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowStaysOnTopHint)
-        self.setStyleSheet(
-            "QDialog { background: #0f172a; color: #f8fafc; font-family: 'Microsoft YaHei UI'; }"
-            "QRadioButton, QCheckBox { color: #f1f5f9; font-size: 14px; padding: 6px 4px; spacing: 8px; }"
-            "QPushButton { background: #2563eb; color: #ffffff; border: none; border-radius: 6px; padding: 9px 22px; font-size: 14px; font-weight: bold; }"
-            "QPushButton:hover { background: #1d4ed8; }"
-            "QPushButton:disabled { background: #475569; }"
+        self.setWindowTitle("课堂投票")
+        self.setWindowFlags(Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint | Qt.Dialog)
+        self.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.setFixedWidth(480)
+
+        outer = QVBoxLayout(self)
+        p = self.SHADOW_PAD
+        outer.setContentsMargins(p + 20, p + 18, p + 20, p + 18)
+        outer.setSpacing(10)
+
+        # Header row: Title + Single/Multi tag + Live status badge + Close button
+        hdr = QHBoxLayout()
+        hdr.setSpacing(8)
+        lbl_t = QLabel("课堂投票")
+        lbl_t.setStyleSheet(
+            "font-size: 16px; font-weight: 700; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; background: transparent;"
         )
+        hdr.addWidget(lbl_t)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 16)
-        root.setSpacing(10)
+        tag_lbl = QLabel("多选" if self.multi else "单选")
+        tag_lbl.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #475569; background: #F1F5F9; "
+            "border-radius: 6px; padding: 2px 7px; font-family: 'Microsoft YaHei UI';"
+        )
+        hdr.addWidget(tag_lbl)
 
-        tag = "多选" if multi else "单选"
-        lbl_q = QLabel(f"<b>[{tag}] {question}</b>")
-        lbl_q.setWordWrap(True)
-        lbl_q.setStyleSheet("color: #38bdf8; font-size: 16px;")
-        root.addWidget(lbl_q)
+        self.lbl_state_badge = QLabel("进行中 · 实时结果")
+        self.lbl_state_badge.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #007AFF; background: #EFF6FF; "
+            "border-radius: 8px; padding: 3px 8px; font-family: 'Microsoft YaHei UI';"
+        )
+        hdr.addWidget(self.lbl_state_badge)
+        hdr.addStretch()
 
-        self._btn_group = QButtonGroup(self) if not multi else None
-        for i, opt in enumerate(options):
+        btn_x = QPushButton("×")
+        btn_x.setFixedSize(26, 26)
+        btn_x.setCursor(Qt.PointingHandCursor)
+        btn_x.setToolTip("关闭窗口")
+        btn_x.setStyleSheet(
+            "QPushButton { background: transparent; color: #8E8E93; border: none; border-radius: 13px; font-size: 17px; font-weight: 600; }"
+            "QPushButton:hover { background: #F2F2F7; color: #1D1D1F; }"
+        )
+        btn_x.clicked.connect(self.close)
+        hdr.addWidget(btn_x)
+        outer.addLayout(hdr)
+
+        # Question text
+        self.lbl_question = QLabel(self.question)
+        self.lbl_question.setWordWrap(True)
+        self.lbl_question.setStyleSheet(
+            "font-size: 15px; font-weight: 700; color: #1D1D1F; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
+        outer.addWidget(self.lbl_question)
+
+        # Live participation counter bar
+        self.lbl_live_summary = QLabel("实时统计：已参与 0 人")
+        self.lbl_live_summary.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #6E6E73; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
+        outer.addWidget(self.lbl_live_summary)
+
+        # Scrollable options with embedded live real-time progress bars
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; }"
+            "QScrollBar::handle:vertical { background: #D1D5DB; border-radius: 3px; min-height: 24px; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+        )
+        opt_host = QWidget()
+        opt_host.setStyleSheet("background: transparent;")
+        opt_lay = QVBoxLayout(opt_host)
+        opt_lay.setContentsMargins(0, 2, 2, 2)
+        opt_lay.setSpacing(8)
+
+        self._btn_group = QButtonGroup(self) if not self.multi else None
+        for i, opt in enumerate(self.options_list):
+            card = QFrame()
+            card.setObjectName("PollOptCard")
+            clay = QVBoxLayout(card)
+            clay.setContentsMargins(11, 9, 11, 9)
+            clay.setSpacing(6)
+
+            top_r = QHBoxLayout()
+            top_r.setSpacing(8)
             label = f"{chr(65 + i)}. {opt}"
-            if multi:
+            if self.multi:
                 w = QCheckBox(label)
             else:
                 w = QRadioButton(label)
                 self._btn_group.addButton(w, i)
+            w.setCursor(Qt.PointingHandCursor)
+            w.setStyleSheet(
+                "QRadioButton, QCheckBox { color: #1D1D1F; font-size: 13.5px; font-weight: 600; "
+                "font-family: 'Microsoft YaHei UI'; spacing: 8px; background: transparent; }"
+                "QRadioButton:disabled, QCheckBox:disabled { color: #374151; }"
+            )
+            w.toggled.connect(self._refresh_option_card_styles)
+            top_r.addWidget(w, 1)
+
+            lbl_cnt = QLabel("0 票 · 0%")
+            lbl_cnt.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lbl_cnt.setStyleSheet(
+                "font-size: 12px; font-weight: 700; color: #475569; font-family: 'Microsoft YaHei UI'; background: transparent;"
+            )
+            top_r.addWidget(lbl_cnt)
+            clay.addLayout(top_r)
+
+            bar = QProgressBar()
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setTextVisible(False)
+            bar.setFixedHeight(6)
+            bar.setStyleSheet(
+                "QProgressBar { background: #E5E7EB; border: none; border-radius: 3px; }"
+                "QProgressBar::chunk { background: #007AFF; border-radius: 3px; }"
+            )
+            clay.addWidget(bar)
+
             self.choice_widgets.append(w)
-            root.addWidget(w)
+            self._opt_cards.append(card)
+            self._opt_bars.append(bar)
+            self._opt_cnt_labels.append(lbl_cnt)
+            opt_lay.addWidget(card)
 
-        root.addStretch()
-        self.lbl_status = QLabel("")
-        self.lbl_status.setStyleSheet("color: #94a3b8; font-size: 12px;")
-        root.addWidget(self.lbl_status)
+        opt_lay.addStretch()
+        scroll.setWidget(opt_host)
+        est_h = min(330, max(126, len(self.options_list) * 62 + 8))
+        scroll.setMinimumHeight(min(est_h, 240))
+        scroll.setMaximumHeight(340)
+        outer.addWidget(scroll, 1)
 
-        self.btn_submit = QPushButton("🗳️ 提交投票")
+        self.lbl_status = QLabel("选择选项后点击提交，投票结果实时同步展示")
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet(
+            "font-size: 12px; color: #6E6E73; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
+        outer.addWidget(self.lbl_status)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_submit = QPushButton("提交投票")
+        self.btn_submit.setDefault(True)
+        self.btn_submit.setCursor(Qt.PointingHandCursor)
+        self.btn_submit.setFixedHeight(40)
+        self.btn_submit.setStyleSheet(
+            "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 10px; "
+            "font-size: 14px; font-weight: 700; font-family: 'Microsoft YaHei UI'; padding: 0 18px; }"
+            "QPushButton:hover { background: #0062CC; }"
+            "QPushButton:disabled { background: #E5E7EB; color: #6B7280; }"
+        )
         self.btn_submit.clicked.connect(self._submit)
-        root.addWidget(self.btn_submit)
+        btn_row.addWidget(self.btn_submit, 1)
+
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.setFixedHeight(40)
+        self.btn_close.setFixedWidth(84)
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: #F2F2F7; color: #1D1D1F; border: 1px solid #D2D2D7; border-radius: 10px; "
+            "font-size: 13px; font-weight: 600; font-family: 'Microsoft YaHei UI'; }"
+            "QPushButton:hover { background: #E5E5EA; }"
+        )
+        self.btn_close.clicked.connect(self.close)
+        btn_row.addWidget(self.btn_close)
+        outer.addLayout(btn_row)
+
         self.vote_done.connect(self._on_vote_done)
+        self.live_results_ready.connect(self.apply_live_results)
+
+        self._refresh_option_card_styles()
+        if isinstance(initial_state, dict):
+            self.apply_live_results(initial_state)
+
+        # Fallback HTTP live poll (1.5s) so Wi-Fi laptops & UDP-loss PCs stay 100% real-time
+        self._live_timer = QTimer(self)
+        self._live_timer.setInterval(1500)
+        self._live_timer.timeout.connect(self._poll_live_state_async)
+        if self.results_url and not self._poll_closed:
+            self._live_timer.start()
+            QTimer.singleShot(150, self._poll_live_state_async)
+        self.adjustSize()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pad = float(self.SHADOW_PAD)
+        rect = QRectF(pad, pad, max(20.0, self.width() - pad * 2.0), max(20.0, self.height() - pad * 2.0))
+        radius = 16.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(15, 23, 42, 12))
+        p.drawRoundedRect(rect.adjusted(-3.0, 2.0, 3.0, 6.0), radius + 3.0, radius + 3.0)
+        p.setBrush(QColor(15, 23, 42, 20))
+        p.drawRoundedRect(rect.adjusted(-1.0, 0.5, 1.0, 3.0), radius + 1.0, radius + 1.0)
+        p.setBrush(QColor(255, 255, 255, 252))
+        if self._poll_closed:
+            border_col = QColor(148, 163, 184, 185)
+        elif self._voted:
+            border_col = QColor(52, 199, 89, 190)
+        else:
+            border_col = QColor(0, 122, 255, 150)
+        p.setPen(QPen(border_col, 1.4))
+        p.drawRoundedRect(rect, radius, radius)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_pos is not None and (event.buttons() & Qt.LeftButton):
+            self.move(event.globalPosition().toPoint() - self._drag_pos)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_pos = None
+        super().mouseReleaseEvent(event)
+
+    def closeEvent(self, event):
+        self._dialog_closed = True
+        try:
+            self._live_timer.stop()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    def _refresh_option_card_styles(self, *_args):
+        for i, card in enumerate(self._opt_cards):
+            sel = bool(self.choice_widgets[i].isChecked()) or (i in self._voted_choices)
+            if sel and self._voted:
+                card.setStyleSheet(
+                    "QFrame#PollOptCard { background: #F0FDF4; border: 1.5px solid #22C55E; border-radius: 10px; }"
+                )
+            elif sel:
+                card.setStyleSheet(
+                    "QFrame#PollOptCard { background: #EFF6FF; border: 1.5px solid #007AFF; border-radius: 10px; }"
+                )
+            else:
+                card.setStyleSheet(
+                    "QFrame#PollOptCard { background: #F8FAFC; border: 1px solid #E5E7EB; border-radius: 10px; }"
+                )
+
+    def _poll_live_state_async(self):
+        if self._dialog_closed or self._poll_closed or not self.results_url or self._polling_inflight:
+            return
+        self._polling_inflight = True
+        url = self.results_url
+
+        def _worker():
+            try:
+                raw = urllib.request.urlopen(url, timeout=2.5).read()
+                data = json.loads(raw.decode("utf-8")) if raw else {}
+                if isinstance(data, dict) and data.get("active"):
+                    self.live_results_ready.emit(data)
+            except Exception:
+                pass
+            finally:
+                self._polling_inflight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apply_live_results(self, state: dict):
+        if not isinstance(state, dict):
+            return
+        pid = str(state.get("poll_id") or "")
+        if pid and self.poll_id and pid != self.poll_id:
+            return
+        incoming_closed = bool(state.get("closed", False))
+        incoming_rev = int(state.get("rev", -1) or -1)
+        if incoming_rev >= 0 and incoming_rev < self._last_rev and not (incoming_closed and not self._poll_closed):
+            return
+        if incoming_rev >= 0:
+            self._last_rev = incoming_rev
+
+        raw_counts = state.get("counts")
+        n_opts = len(self.options_list)
+        if isinstance(raw_counts, list) and len(raw_counts) >= n_opts:
+            self._live_counts = [max(0, int(raw_counts[i] or 0)) for i in range(n_opts)]
+        if "total_votes" in state:
+            self._live_total_votes = max(0, int(state.get("total_votes") or 0))
+        if "total_students" in state:
+            self._live_total_students = max(0, int(state.get("total_students") or 0))
+
+        total_v = self._live_total_votes
+        total_s = self._live_total_students
+        max_c = max(self._live_counts) if self._live_counts else 0
+        if total_s > 0:
+            self.lbl_live_summary.setText(f"实时统计：已参与 {total_v} / {total_s} 人")
+        else:
+            self.lbl_live_summary.setText(f"实时统计：已参与 {total_v} 人")
+
+        for i in range(n_opts):
+            cnt = self._live_counts[i] if i < len(self._live_counts) else 0
+            pct = int(round(cnt * 100.0 / max(1, total_v))) if total_v > 0 else 0
+            self._opt_bars[i].setValue(pct)
+            self._opt_cnt_labels[i].setText(f"{cnt} 票 · {pct}%")
+            if i in self._voted_choices:
+                chunk_col = "#16A34A"
+                txt_col = "#15803D"
+            elif max_c > 0 and cnt == max_c:
+                chunk_col = "#007AFF"
+                txt_col = "#007AFF"
+            else:
+                chunk_col = "#93C5FD"
+                txt_col = "#475569"
+            self._opt_bars[i].setStyleSheet(
+                f"QProgressBar {{ background: #E5E7EB; border: none; border-radius: 3px; }}"
+                f"QProgressBar::chunk {{ background: {chunk_col}; border-radius: 3px; }}"
+            )
+            self._opt_cnt_labels[i].setStyleSheet(
+                f"font-size: 12px; font-weight: 700; color: {txt_col}; font-family: 'Microsoft YaHei UI'; background: transparent;"
+            )
+
+        if incoming_closed and not self._poll_closed:
+            self.mark_closed(None)
+
+    def mark_closed(self, final_state: dict | None = None):
+        if isinstance(final_state, dict):
+            # Apply final counts first without recursing
+            st_copy = dict(final_state)
+            st_copy["closed"] = False
+            self.apply_live_results(st_copy)
+        self._poll_closed = True
+        try:
+            self._live_timer.stop()
+        except Exception:
+            pass
+        for w in self.choice_widgets:
+            w.setEnabled(False)
+        self.btn_submit.setEnabled(False)
+        self.btn_submit.setText("已投票 · 投票结束" if self._voted else "投票已结束")
+        self.lbl_state_badge.setText("已结束 · 最终结果")
+        self.lbl_state_badge.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #475569; background: #F1F5F9; "
+            "border-radius: 8px; padding: 3px 8px; font-family: 'Microsoft YaHei UI';"
+        )
+        self.lbl_status.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #475569; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
+        self.lbl_status.setText(f"本次投票已结束（共 {self._live_total_votes} 人参与），查看最终结果后可关闭窗口。")
+        self.btn_close.setStyleSheet(
+            "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 10px; "
+            "font-size: 13px; font-weight: 700; font-family: 'Microsoft YaHei UI'; }"
+            "QPushButton:hover { background: #0062CC; }"
+        )
+        self._refresh_option_card_styles()
+        self.update()
 
     def _submit(self):
+        if self._voted or self._poll_closed:
+            return
         choices = [i for i, w in enumerate(self.choice_widgets) if w.isChecked()]
         if not choices:
+            self.lbl_status.setStyleSheet(
+                "font-size: 12px; font-weight: 600; color: #DC2626; font-family: 'Microsoft YaHei UI'; background: transparent;"
+            )
             self.lbl_status.setText("请至少选择一项再提交。")
             return
         self.btn_submit.setEnabled(False)
+        self.btn_submit.setText("正在提交...")
+        self.lbl_status.setStyleSheet(
+            "font-size: 12px; color: #6E6E73; font-family: 'Microsoft YaHei UI'; background: transparent;"
+        )
         self.lbl_status.setText("正在提交投票...")
 
         def _worker():
@@ -3758,18 +4099,49 @@ class PollVoteDialog(QDialog):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                urllib.request.urlopen(req, timeout=5.0).read()
-                self.vote_done.emit(True, "投票已提交！")
+                raw = urllib.request.urlopen(req, timeout=5.0).read()
+                resp = json.loads(raw.decode("utf-8")) if raw else {}
+                st = resp.get("state") if isinstance(resp, dict) else None
+                self.vote_done.emit(True, "投票已提交，正在实时同步全班结果。", st)
             except Exception as e:
-                self.vote_done.emit(False, f"提交失败：{e}")
+                self.vote_done.emit(False, f"提交失败：{e}", None)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_vote_done(self, ok: bool, msg: str):
+    def _on_vote_done(self, ok: bool, msg: str, state_obj):
         if ok:
-            self.accept()
+            self._voted = True
+            self._voted_choices = {i for i, w in enumerate(self.choice_widgets) if w.isChecked()}
+            for w in self.choice_widgets:
+                w.setEnabled(False)
+            self.btn_submit.setEnabled(False)
+            self.btn_submit.setText("已提交投票")
+            self.btn_submit.setStyleSheet(
+                "QPushButton { background: #DCFCE7; color: #15803D; border: 1px solid #86EFAC; border-radius: 10px; "
+                "font-size: 14px; font-weight: 700; font-family: 'Microsoft YaHei UI'; padding: 0 18px; }"
+            )
+            if not self._poll_closed:
+                self.lbl_state_badge.setText("已投票 · 实时同步")
+                self.lbl_state_badge.setStyleSheet(
+                    "font-size: 11px; font-weight: 700; color: #15803D; background: #DCFCE7; "
+                    "border-radius: 8px; padding: 3px 8px; font-family: 'Microsoft YaHei UI';"
+                )
+            self.lbl_status.setStyleSheet(
+                "font-size: 12px; font-weight: 600; color: #15803D; font-family: 'Microsoft YaHei UI'; background: transparent;"
+            )
+            picked = "、".join(chr(65 + i) for i in sorted(self._voted_choices))
+            self.lbl_status.setText(f"已投 {picked}，全班投票结果实时更新中（可随时关闭）。")
+            self._refresh_option_card_styles()
+            if isinstance(state_obj, dict):
+                self.apply_live_results(state_obj)
+            self.update()
         else:
-            self.btn_submit.setEnabled(True)
+            if not self._poll_closed:
+                self.btn_submit.setEnabled(True)
+                self.btn_submit.setText("提交投票")
+            self.lbl_status.setStyleSheet(
+                "font-size: 12px; font-weight: 600; color: #DC2626; font-family: 'Microsoft YaHei UI'; background: transparent;"
+            )
             self.lbl_status.setText(msg)
 
 
@@ -10604,6 +10976,11 @@ class StudentAgent:
             options = list(msg.get("options") or [])
             multi = bool(msg.get("multi", False))
             vote_url = str(msg.get("vote_url") or f"{self.teacher_http}/api/poll_vote")
+            results_url = str(
+                msg.get("results_url")
+                or (f"{self.teacher_http}/api/poll_state?poll_id={urllib.parse.quote(poll_id)}" if self.teacher_http else "")
+            )
+            poll_state = msg.get("poll_state") if isinstance(msg.get("poll_state"), dict) else None
             if poll_id and question and options:
                 self._demote_mpv_topmost()
                 if self._poll_dlg is not None:
@@ -10611,19 +10988,39 @@ class StudentAgent:
                         self._poll_dlg.close()
                     except Exception:
                         pass
-                dlg = PollVoteDialog(poll_id, question, options, multi, vote_url, self.computer_name, self.my_ip)
+                dlg = PollVoteDialog(
+                    poll_id,
+                    question,
+                    options,
+                    multi,
+                    vote_url,
+                    self.computer_name,
+                    self.my_ip,
+                    results_url=results_url,
+                    initial_state=poll_state,
+                )
                 self._poll_dlg = dlg
                 _bring_dialog_to_front(dlg)
             return
 
-        if cmd == "CLOSE_POLL":
+        if cmd == "POLL_UPDATE":
             poll_id = str(msg.get("poll_id", ""))
+            poll_state = msg.get("poll_state") if isinstance(msg.get("poll_state"), dict) else msg
             if self._poll_dlg is not None and (not poll_id or self._poll_dlg.poll_id == poll_id):
                 try:
-                    self._poll_dlg.close()
+                    self._poll_dlg.apply_live_results(poll_state)
                 except Exception:
                     pass
-                self._poll_dlg = None
+            return
+
+        if cmd == "CLOSE_POLL":
+            poll_id = str(msg.get("poll_id", ""))
+            poll_state = msg.get("poll_state") if isinstance(msg.get("poll_state"), dict) else None
+            if self._poll_dlg is not None and (not poll_id or self._poll_dlg.poll_id == poll_id):
+                try:
+                    self._poll_dlg.mark_closed(poll_state)
+                except Exception:
+                    pass
             return
 
         if cmd == "OPEN_URL":
