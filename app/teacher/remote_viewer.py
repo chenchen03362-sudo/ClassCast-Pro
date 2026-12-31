@@ -640,16 +640,20 @@ class RemoteControlDialog(QDialog):
         self.setAttribute(Qt.WA_InputMethodEnabled, False)
         self.resize(1280, 760)
         self.setMinimumSize(640, 400)
-        self.setStyleSheet("background-color: #1C1C1E; color: #F5F5F7; font-family: 'Microsoft YaHei UI', sans-serif;")
+        self.setStyleSheet("background-color: #0E0E10; color: #F5F5F7; font-family: 'Microsoft YaHei UI', sans-serif;")
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        bar = QHBoxLayout()
+        # High-contrast full-bleed accent top bar so Teacher controls NEVER blend into dark or light student apps
+        self.top_bar = QFrame()
+        self.top_bar.setObjectName("RemoteTopBar")
+        bar = QHBoxLayout(self.top_bar)
+        bar.setContentsMargins(12, 8, 12, 8)
         bar.setSpacing(8)
         self.status_lbl = QLabel(f"[共同操作] 连接中 · {student_name} ({student_ip})")
-        self.status_lbl.setStyleSheet("color: #34C759; font-weight: 600; font-size: 13px;")
+        self.status_lbl.setStyleSheet("background: transparent; color: #FFFFFF; font-weight: 700; font-size: 13px;")
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         bar.addWidget(self.status_lbl, 1)
 
@@ -658,20 +662,27 @@ class RemoteControlDialog(QDialog):
         self.qual_cmb.addItems(["极速零延迟 (720p)", "高清零延迟 (1080p)", "原画超清 (1080p)"])
         self.qual_cmb.setCurrentIndex(1)
         self.qual_cmb.setStyleSheet(
-            "QComboBox { background: #2C2C2E; color: #F5F5F7; border: 1px solid #3A3A3C; border-radius: 7px; padding: 5px 10px; font-size: 12px; }"
-            "QComboBox QAbstractItemView { background: #2C2C2E; color: #F5F5F7; selection-background-color: #007AFF; }"
+            "QComboBox { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.30); border-radius: 7px; padding: 5px 10px; font-size: 12px; font-weight: 500; }"
+            "QComboBox:hover { background: rgba(255, 255, 255, 0.24); }"
+            "QComboBox::drop-down { border: none; width: 20px; }"
+            "QComboBox QAbstractItemView { background: #1F2937; color: #F9FAFB; selection-background-color: #2563EB; border: 1px solid #374151; }"
         )
         self.qual_cmb.currentIndexChanged.connect(self._on_quality_changed)
         bar.addWidget(self.qual_cmb)
+
+        _bar_btn_qss = (
+            "QPushButton { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.30); border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.26); }"
+            "QPushButton:pressed { background: rgba(255, 255, 255, 0.34); }"
+        )
 
         self.demo_btn = QPushButton("投屏给全班看 (30FPS)")
         self.demo_btn.setCheckable(True)
         self.demo_btn.setChecked(False)
         self.demo_btn.setFocusPolicy(Qt.NoFocus)
         self.demo_btn.setStyleSheet(
-            "QPushButton { background: #2C2C2E; color: #F5F5F7; border: 1px solid #3A3A3C; border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 500; }"
-            "QPushButton:hover { background: #3A3A3C; }"
-            "QPushButton:checked { background: #FF9500; border: none; color: #FFFFFF; font-weight: 600; }"
+            _bar_btn_qss
+            + "QPushButton:checked { background: #FF9500; border: 1px solid rgba(255, 255, 255, 0.35); color: #FFFFFF; font-weight: 700; }"
         )
         self.demo_btn.toggled.connect(self._toggle_demo)
         bar.addWidget(self.demo_btn)
@@ -679,10 +690,7 @@ class RemoteControlDialog(QDialog):
         self.snap_btn = QPushButton("截屏")
         self.snap_btn.setFocusPolicy(Qt.NoFocus)
         self.snap_btn.setToolTip("抓取该学生当前原画高清截屏并保存到作业目录")
-        self.snap_btn.setStyleSheet(
-            "QPushButton { background: #2C2C2E; color: #F5F5F7; border: 1px solid #3A3A3C; border-radius: 7px; padding: 6px 12px; font-size: 12px; }"
-            "QPushButton:hover { background: #3A3A3C; }"
-        )
+        self.snap_btn.setStyleSheet(_bar_btn_qss)
         self.snap_btn.clicked.connect(self._take_snapshot)
         bar.addWidget(self.snap_btn)
 
@@ -690,8 +698,9 @@ class RemoteControlDialog(QDialog):
         self.reset_input_btn.setFocusPolicy(Qt.NoFocus)
         self.reset_input_btn.setToolTip("释放学生端所有卡住的鼠标/快捷键并重连控制通道")
         self.reset_input_btn.setStyleSheet(
-            "QPushButton { background: #2C2C2E; color: #F5F5F7; border: 1px solid #3A3A3C; border-radius: 7px; padding: 6px 10px; font-size: 12px; }"
-            "QPushButton:hover { background: #3A3A3C; }"
+            "QPushButton { background: rgba(255, 255, 255, 0.16); color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.30); border-radius: 7px; padding: 6px 10px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.26); }"
+            "QPushButton:pressed { background: rgba(255, 255, 255, 0.34); }"
         )
         self.reset_input_btn.clicked.connect(self._reset_remote_input)
         bar.addWidget(self.reset_input_btn)
@@ -701,8 +710,9 @@ class RemoteControlDialog(QDialog):
         self.audio_btn.setChecked(True)
         self.audio_btn.setFocusPolicy(Qt.NoFocus)
         self.audio_btn.setStyleSheet(
-            "QPushButton { background: #34C759; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:!checked { background: #2C2C2E; color: #AEAEB2; border: 1px solid #3A3A3C; font-weight: 500; }"
+            "QPushButton { background: #16A34A; color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.32); border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+            "QPushButton:hover { background: #15803D; }"
+            "QPushButton:!checked { background: rgba(255, 255, 255, 0.14); color: rgba(255, 255, 255, 0.78); border: 1px solid rgba(255, 255, 255, 0.26); font-weight: 500; }"
         )
         self.audio_btn.toggled.connect(self._toggle_audio)
         bar.addWidget(self.audio_btn)
@@ -710,7 +720,7 @@ class RemoteControlDialog(QDialog):
         self.mode_seg = QFrame()
         self.mode_seg.setObjectName("CtrlModeSeg")
         self.mode_seg.setStyleSheet(
-            "QFrame#CtrlModeSeg { background: #2C2C2E; border: 1px solid #3A3A3C; border-radius: 8px; }"
+            "QFrame#CtrlModeSeg { background: rgba(0, 0, 0, 0.26); border: 1px solid rgba(255, 255, 255, 0.26); border-radius: 8px; }"
         )
         seg_lay = QHBoxLayout(self.mode_seg)
         seg_lay.setContentsMargins(2, 2, 2, 2)
@@ -735,15 +745,20 @@ class RemoteControlDialog(QDialog):
         seg_lay.addWidget(self.btn_mode_exclusive)
         bar.addWidget(self.mode_seg)
 
+        bar_sep = QFrame()
+        bar_sep.setFixedSize(1, 20)
+        bar_sep.setStyleSheet("background: rgba(255, 255, 255, 0.30); border: none;")
+        bar.addWidget(bar_sep)
+
         close_btn = QPushButton("关闭")
         close_btn.setFocusPolicy(Qt.NoFocus)
         close_btn.setStyleSheet(
-            "QPushButton { background: #FF3B30; color: #FFFFFF; border: none; border-radius: 7px; padding: 6px 14px; font-size: 12px; font-weight: 600; }"
-            "QPushButton:hover { background: #E02B20; }"
+            "QPushButton { background: #EF4444; color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.32); border-radius: 7px; padding: 6px 14px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: #DC2626; }"
         )
         close_btn.clicked.connect(self.close)
         bar.addWidget(close_btn)
-        layout.addLayout(bar)
+        layout.addWidget(self.top_bar)
 
         self.video_box = LiveScreenCanvas(self)
         self.video_box.installEventFilter(self)
@@ -808,16 +823,24 @@ class RemoteControlDialog(QDialog):
         if self.audio_enabled:
             QTimer.singleShot(80, self._start_audio_player)
 
-    def _set_status_msg(self, text: str, color: str = "#34C759"):
+    def _set_status_msg(self, text: str, color: str = "#FFFFFF"):
+        # Ensure high-contrast legibility on vibrant accent top bar (avoid low-contrast green/cyan on blue/rust)
+        mapped = {
+            "#34C759": "#FFFFFF",
+            "#38bdf8": "#E0F2FE",
+            "#64D2FF": "#E0E7FF",
+            "#FF9F0A": "#FEF3C7",
+            "#fbbf24": "#FEF08A",
+        }.get(str(color or ""), color or "#FFFFFF")
         self.status_lbl.setText(text)
-        self.status_lbl.setStyleSheet(f"color: {color}; font-weight: 600; font-size: 13px;")
+        self.status_lbl.setStyleSheet(f"background: transparent; color: {mapped}; font-weight: 700; font-size: 13px;")
 
     def _mode_badge_info(self) -> tuple[str, str]:
         if self.control_mode == "exclusive":
-            return "全权控制 · 学生已锁定 · 剪贴板共享", "#FF9F0A"
+            return "全权控制 · 学生已锁定 · 剪贴板共享", "#FFFBEB"
         if self.control_mode == "view":
-            return "观看模式 · 仅查看", "#64D2FF"
-        return "共同操作 · 剪贴板共享", "#34C759"
+            return "观看模式 · 仅查看", "#E0E7FF"
+        return "共同操作 · 剪贴板共享", "#FFFFFF"
 
     def _default_status_text(self) -> str:
         fps_str = f"{self._live_fps:.0f}FPS" if self._live_fps > 0.5 else "连接中"
@@ -1542,28 +1565,29 @@ class RemoteControlDialog(QDialog):
         self.control_mode = mode
         self.control_enabled = mode != "view"
 
-        idle_qss = (
-            "QPushButton { background: transparent; color: #AEAEB2; border: none; border-radius: 6px; "
-            "padding: 4px 10px; font-size: 12px; font-weight: 500; }"
-            "QPushButton:hover { background: rgba(255, 255, 255, 0.08); color: #F5F5F7; }"
-        )
-        active_styles = {
-            "view": (
-                "QPushButton { background: #5E5CE6; color: #FFFFFF; border: none; border-radius: 6px; "
-                "padding: 4px 10px; font-size: 12px; font-weight: 600; }"
-            ),
-            "shared": (
-                "QPushButton { background: #007AFF; color: #FFFFFF; border: none; border-radius: 6px; "
-                "padding: 4px 10px; font-size: 12px; font-weight: 600; }"
-            ),
-            "exclusive": (
-                "QPushButton { background: #FF453A; color: #FFFFFF; border: none; border-radius: 6px; "
-                "padding: 4px 10px; font-size: 12px; font-weight: 700; }"
-            ),
+        # Mode-synced vivid accent top bar (distinct from both dark student apps like JianyingPro/PS and light apps)
+        topbar_palettes = {
+            "shared": ("#174EA6", "#60A5FA", "#174EA6"),
+            "exclusive": ("#9A3412", "#FDBA74", "#9A3412"),
+            "view": ("#3730A3", "#A5B4FC", "#3730A3"),
         }
-        self.btn_mode_view.setStyleSheet(active_styles["view"] if mode == "view" else idle_qss)
-        self.btn_mode_shared.setStyleSheet(active_styles["shared"] if mode == "shared" else idle_qss)
-        self.btn_mode_exclusive.setStyleSheet(active_styles["exclusive"] if mode == "exclusive" else idle_qss)
+        bg_hex, border_hex, seg_fg = topbar_palettes[mode]
+        self.top_bar.setStyleSheet(
+            f"QFrame#RemoteTopBar {{ background-color: {bg_hex}; border-bottom: 2px solid {border_hex}; }}"
+        )
+
+        idle_qss = (
+            "QPushButton { background: transparent; color: rgba(255, 255, 255, 0.80); border: none; border-radius: 6px; "
+            "padding: 4px 10px; font-size: 12px; font-weight: 500; }"
+            "QPushButton:hover { background: rgba(255, 255, 255, 0.14); color: #FFFFFF; }"
+        )
+        active_qss = (
+            f"QPushButton {{ background: #FFFFFF; color: {seg_fg}; border: none; border-radius: 6px; "
+            "padding: 4px 10px; font-size: 12px; font-weight: 700; }"
+        )
+        self.btn_mode_view.setStyleSheet(active_qss if mode == "view" else idle_qss)
+        self.btn_mode_shared.setStyleSheet(active_qss if mode == "shared" else idle_qss)
+        self.btn_mode_exclusive.setStyleSheet(active_qss if mode == "exclusive" else idle_qss)
 
         mode_lbl, mode_col = self._mode_badge_info()
         self.setWindowTitle(f"远程控制 - {self.student_name} ({self.student_ip}) [{mode_lbl}]")

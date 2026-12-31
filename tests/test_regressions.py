@@ -2115,12 +2115,14 @@ def test_30_remote_control_three_modes_and_exclusive_lock():
 
     assert dlg.control_mode == "shared" and dlg.control_enabled is True
     assert dlg._exclusive_keepalive_timer.isActive() is False
+    assert "#174EA6" in dlg.top_bar.styleSheet()
 
     # Switch to Exclusive Control -> locks student input & starts keepalive timer
     dlg.btn_mode_exclusive.click()
     assert dlg.control_mode == "exclusive" and dlg.control_enabled is True
     assert dlg._exclusive_keepalive_timer.isActive() is True
     assert "全权控制" in dlg.status_lbl.text()
+    assert "#9A3412" in dlg.top_bar.styleSheet()
     assert any(p.get("type") == "control_mode" and p.get("mode") == "exclusive" for p, f in sent_events if f)
 
     # Switch to View Mode -> stops keepalive, releases mods, blocks teacher input
@@ -2129,6 +2131,7 @@ def test_30_remote_control_three_modes_and_exclusive_lock():
     assert dlg.control_mode == "view" and dlg.control_enabled is False
     assert dlg._exclusive_keepalive_timer.isActive() is False
     assert "观看模式" in dlg.status_lbl.text()
+    assert "#3730A3" in dlg.top_bar.styleSheet()
     assert any(p.get("type") == "release_all_mods" for p, f in sent_events if f)
     assert any(p.get("type") == "control_mode" and p.get("mode") == "view" for p, f in sent_events if f)
     before_cnt = len(sent_events)
@@ -2139,6 +2142,7 @@ def test_30_remote_control_three_modes_and_exclusive_lock():
     sent_events.clear()
     dlg.btn_mode_shared.click()
     assert dlg.control_mode == "shared" and dlg.control_enabled is True
+    assert "#174EA6" in dlg.top_bar.styleSheet()
     assert any(p.get("type") == "control_mode" and p.get("mode") == "shared" for p, f in sent_events if f)
 
     # Close must send unlock (control_mode=shared) cleanly
@@ -5782,7 +5786,7 @@ def main():
     test_52_multi_loopback_audio_and_live_cast_toggles()
     test_53_clipboard_files_folders_and_screenshot_formats()
     test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
-    print("\n=== ALL 54 REGRESSION TESTS PASSED (v7.47 FULLY VERIFIED) ===")
+    print("\n=== ALL 54 REGRESSION TESTS PASSED (v7.48 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
