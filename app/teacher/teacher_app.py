@@ -1208,6 +1208,12 @@ class TeacherMainWindow(QMainWindow):
         self.url_btn.clicked.connect(lambda _=False: self._open_target_dialog())
         bar1.addWidget(self.url_btn)
 
+        self.upd_btn = QPushButton("更新学生端")
+        self.upd_btn.setCursor(Qt.PointingHandCursor)
+        self.upd_btn.setToolTip("向选中（或全班）学生机一键推送最新学生端完整安装与开机自启")
+        self.upd_btn.clicked.connect(lambda _=False: self._push_student_update())
+        bar1.addWidget(self.upd_btn)
+
         # Collapsible dropdown holding secondary classroom controls, interactive tools & system ops
         self._build_more_tools_menu()
         self.btn_more_tools = QPushButton("")
@@ -1598,10 +1604,6 @@ class TeacherMainWindow(QMainWindow):
         self.act_power.triggered.connect(lambda _=False: self._power_menu())
         menu.addAction(self.act_power)
 
-        self.act_upd = QAction("更新学生端", self)
-        self.act_upd.triggered.connect(lambda _=False: self._push_student_update())
-        menu.addAction(self.act_upd)
-
         self.act_settings = QAction("设置", self)
         self.act_settings.triggered.connect(lambda _=False: self._open_unified_settings())
         menu.addAction(self.act_settings)
@@ -1632,7 +1634,7 @@ class TeacherMainWindow(QMainWindow):
             notes.append(f"已启用 {pwr_cnt} 条定时开关机")
         dot = "#007AFF" if notes else ""
         btn.setIcon(_make_toolbar_icon("chevron_down", "#1D1D1F", 15, badge_dot=dot))
-        base_tip = "更多功能：黑屏安静、解除黑屏、远程控制、随机分组、课堂投票、发消息、远程开机、关机/重启、更新学生端、设置"
+        base_tip = "更多功能：黑屏安静、解除黑屏、远程控制、随机分组、课堂投票、发消息、远程开机、关机/重启、设置"
         btn.setToolTip(f"{base_tip}\n状态：{'；'.join(notes)}" if notes else base_tip)
 
     def _build_channel_picker_menu(self) -> QMenu:

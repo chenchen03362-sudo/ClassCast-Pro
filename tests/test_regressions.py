@@ -5617,6 +5617,7 @@ def test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles():
                 win.collect_btn,
                 win.checkin_btn,
                 win.url_btn,
+                win.upd_btn,
                 win.btn_more_tools,
             ]
             # First item is BrandTitle ("ClassCast Pro"), followed strictly by expected_widgets!
@@ -5633,6 +5634,7 @@ def test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles():
             assert win.collect_btn.text() == "收集作业"
             assert win.checkin_btn.text() == "课堂签到"
             assert win.url_btn.text() == "开网页目录"
+            assert win.upd_btn.text() == "更新学生端"
             assert win.btn_more_tools.text() == "" and not win.btn_more_tools.icon().isNull()
 
             # Active/idle button text transitions preserve exact idle labels "投屏" & "录屏"
@@ -5658,7 +5660,6 @@ def test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles():
                 "发消息",
                 "远程开机",
                 "关机/重启",
-                "更新学生端",
                 "设置",
             ], f"Unexpected dropdown actions: {action_texts}"
 
@@ -6039,7 +6040,7 @@ def main():
     test_54_compact_nav_bar_channel_picker_dropdown_and_icon_toggles()
     test_55_live_student_poll_results_realtime_and_close_view()
     test_56_open_target_presets_powershell_cmd_and_unc_share()
-    print("\n=== ALL 56 REGRESSION TESTS PASSED (v7.50 FULLY VERIFIED) ===")
+    print("\n=== ALL 56 REGRESSION TESTS PASSED (v7.51 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":
