@@ -5,6 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from common.platform_utils import detect_is_laptop_os
 from common.protocol import get_app_root
 
 TEACHER_TASK_NAME = "ClassCastProTeacher"
@@ -266,8 +267,21 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
     def _xml_esc(s: str) -> str:
         return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
+    is_student_task = (task_name == STUDENT_TASK_NAME)
     if use_highest:
-        principal_xml = """    <Principal id="Author">
+        # On personal Windows 10/11 laptops, bind HighestAvailable directly to the logged-in user with
+        # InteractiveToken so Task Scheduler ALWAYS grants High IL (0x3000) on logon (avoids GroupId=Users staying Medium IL!).
+        cur_user = os.environ.get("USERNAME", "")
+        cur_dom = os.environ.get("USERDOMAIN", "")
+        full_user = f"{cur_dom}\\{cur_user}" if cur_dom and cur_user else cur_user
+        if is_student_task and detect_is_laptop_os() and full_user:
+            principal_xml = f"""    <Principal id="Author">
+      <UserId>{_xml_esc(full_user)}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>"""
+        else:
+            principal_xml = """    <Principal id="Author">
       <GroupId>S-1-5-32-545</GroupId>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>"""
@@ -280,8 +294,6 @@ def register_autostart_task(task_name: str, exe_path: Path, highest: bool = True
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>"""
-
-    is_student_task = (task_name == STUDENT_TASK_NAME)
     triggers_xml = (
         """  <Triggers>
     <LogonTrigger>

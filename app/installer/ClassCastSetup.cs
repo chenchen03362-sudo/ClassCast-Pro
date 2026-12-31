@@ -21,8 +21,8 @@ using Microsoft.Win32;
 [assembly: AssemblyCompany("ClassCast Classroom Systems")]
 [assembly: AssemblyProduct("ClassCast Pro 高清多媒体电子教室系统")]
 [assembly: AssemblyCopyright("Copyright (C) 2026 ClassCast Classroom Systems")]
-[assembly: AssemblyVersion("7.53.0.0")]
-[assembly: AssemblyFileVersion("7.53.0.0")]
+[assembly: AssemblyVersion("7.54.0.0")]
+[assembly: AssemblyFileVersion("7.54.0.0")]
 
 namespace ClassCastSetup
 {
@@ -33,7 +33,7 @@ namespace ClassCastSetup
 
 #if ROLE_TEACHER
         public const bool IsTeacher = true;
-        public const string RoleTitle = "ClassCast Pro 教师端 v7.53";
+        public const string RoleTitle = "ClassCast Pro 教师端 v7.54";
         public const string SubFolder = "Teacher";
         public const string ExeName = "ClassCast教师端.exe";
         public const string TaskName = "ClassCastProTeacher";
@@ -41,7 +41,7 @@ namespace ClassCastSetup
         public const string ShortcutName = "ClassCast Pro 教师端";
 #else
         public const bool IsTeacher = false;
-        public const string RoleTitle = "ClassCast Pro 学生端 v7.53";
+        public const string RoleTitle = "ClassCast Pro 学生端 v7.54";
         public const string SubFolder = "Student";
         public const string ExeName = "ClassCast学生端.exe";
         public const string TaskName = "ClassCastProStudent";
@@ -276,6 +276,37 @@ namespace ClassCastSetup
                 string restartXml = IsTeacher
                     ? ""
                     : "    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>\r\n";
+                string principalXml;
+                if (!IsTeacher && IsLaptopDevice())
+                {
+                    string userSid = "";
+                    try { userSid = WindowsIdentity.GetCurrent().User.Value; } catch { }
+                    if (!string.IsNullOrEmpty(userSid))
+                    {
+                        principalXml =
+                            "    <Principal id=\"Author\">\r\n" +
+                            "      <UserId>" + userSid + "</UserId>\r\n" +
+                            "      <LogonType>InteractiveToken</LogonType>\r\n" +
+                            "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                            "    </Principal>\r\n";
+                    }
+                    else
+                    {
+                        principalXml =
+                            "    <Principal id=\"Author\">\r\n" +
+                            "      <GroupId>S-1-5-32-545</GroupId>\r\n" +
+                            "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                            "    </Principal>\r\n";
+                    }
+                }
+                else
+                {
+                    principalXml =
+                        "    <Principal id=\"Author\">\r\n" +
+                        "      <GroupId>S-1-5-32-545</GroupId>\r\n" +
+                        "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                        "    </Principal>\r\n";
+                }
                 string xml = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
                     "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
                     "  <RegistrationInfo>\r\n" +
@@ -284,10 +315,7 @@ namespace ClassCastSetup
                     "  </RegistrationInfo>\r\n" +
                     triggersXml +
                     "  <Principals>\r\n" +
-                    "    <Principal id=\"Author\">\r\n" +
-                    "      <GroupId>S-1-5-32-545</GroupId>\r\n" +
-                    "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
-                    "    </Principal>\r\n" +
+                    principalXml +
                     "  </Principals>\r\n" +
                     "  <Settings>\r\n" +
                     "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
@@ -413,7 +441,7 @@ namespace ClassCastSetup
                     if (uk != null)
                     {
                         uk.SetValue("DisplayName", RoleTitle);
-                        uk.SetValue("DisplayVersion", "7.53.0.0");
+                        uk.SetValue("DisplayVersion", "7.54.0.0");
                         uk.SetValue("Publisher", "ClassCast Classroom Systems");
                         uk.SetValue("DisplayIcon", mainExe);
                         uk.SetValue("InstallLocation", installDir);
@@ -715,8 +743,8 @@ namespace ClassCastSetup
             Label lblSub = new Label();
             lblSub.Text = InstallerCore.IsAdmin()
                 ? "当前已获管理员权限：将安装到标准 Program Files 目录并配置最高权限计划任务自启"
-                : "标准用户模式安装";
-            lblSub.ForeColor = Color.FromArgb(148, 163, 184);
+                : "当前为标准权限：建议右键以管理员身份运行，否则老师远程无法操控软件安装界面";
+            lblSub.ForeColor = InstallerCore.IsAdmin() ? Color.FromArgb(148, 163, 184) : Color.FromArgb(251, 191, 36);
             lblSub.Location = new Point(26, 52);
             lblSub.AutoSize = true;
             Controls.Add(lblSub);

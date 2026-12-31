@@ -117,6 +117,7 @@ from common.win_integration import (
     load_student_boot_config,
     register_autostart_task,
     register_desktop_boot_task,
+    relaunch_as_admin,
     remove_legacy_run_key,
     save_student_boot_config,
     sync_student_power_tasks,
@@ -1361,6 +1362,120 @@ def _collect_foreground_context() -> dict:
     return ctx
 
 
+_SELF_IL_CACHE: tuple[int, int] | None = None
+
+
+def _get_self_il_cached() -> tuple[int, int]:
+    global _SELF_IL_CACHE
+    if _SELF_IL_CACHE is not None and _SELF_IL_CACHE[0] > 0:
+        return _SELF_IL_CACHE
+    il, uia, _ = _inspect_pid_security(os.getpid())
+    if il > 0:
+        _SELF_IL_CACHE = (il, uia)
+    return il, uia
+
+
+def _detect_silent_uipi_mismatch(evt: dict) -> dict | None:
+    """Detect when Windows kernel UIPI silently drops SendInput (even though SendInput returns 1!).
+    Occurs whenever a Medium-IL (0x2000) Student clicks/types into an elevated High-IL (0x3000) installer
+    window (e.g. ChromeSetup.exe, Clash Verge setup.exe, 360/Jianying installer), or when a High-IL
+    Student hits a SYSTEM (0x4000) / UAC Secure Desktop (Winlogon) prompt.
+    """
+    if not IS_WIN or user32 is None or kernel32 is None:
+        return None
+    t = str(evt.get("type") or "")
+    if t not in ("down", "key_down", "wheel"):
+        return None
+    self_il, self_uia = _get_self_il_cached()
+    if self_il <= 0:
+        return None
+    self_adm = bool(is_admin())
+
+    # 1) Check UAC Secure Desktop mismatch (e.g. Default vs Winlogon)
+    cur_desk = ""
+    in_desk = ""
+    try:
+        tid = int(kernel32.GetCurrentThreadId())
+        cur_desk = _get_desktop_name(user32.GetThreadDesktop(tid))
+        in_h = user32.OpenInputDesktop(0, False, 0x0001)
+        if in_h:
+            try:
+                in_desk = _get_desktop_name(in_h)
+            finally:
+                user32.CloseDesktop(in_h)
+    except Exception:
+        pass
+    if cur_desk and in_desk and cur_desk.lower() != in_desk.lower():
+        return {
+            "stage": "uipi_secure_desktop",
+            "fg_exe": "consent.exe" if in_desk.lower() == "winlogon" else in_desk,
+            "fg_title": "Windows 安全桌面 (UAC)",
+            "fg_il": 0x4000,
+            "fg_uia": 0,
+            "self_il": self_il,
+            "self_uia": self_uia,
+            "self_admin": self_adm,
+            "cur_desk": cur_desk,
+            "in_desk": in_desk,
+        }
+
+    # 2) Inspect target window under cursor (for mouse click/wheel) AND active foreground window
+    cand_hwnds: list[int] = []
+    if t in ("down", "wheel") and "x" in evt and "y" in evt:
+        try:
+            sw = max(1, int(user32.GetSystemMetrics(0)))
+            sh = max(1, int(user32.GetSystemMetrics(1)))
+            px = max(0, min(sw - 1, int(round(max(0.0, min(1.0, float(evt.get("x", 0.0)))) * (sw - 1)))))
+            py = max(0, min(sh - 1, int(round(max(0.0, min(1.0, float(evt.get("y", 0.0)))) * (sh - 1)))))
+            h_deep, h_root = _deepest_window_at(px, py)
+            if h_root:
+                cand_hwnds.append(int(h_root))
+            elif h_deep:
+                cand_hwnds.append(int(h_deep))
+        except Exception:
+            pass
+    try:
+        fg = int(user32.GetForegroundWindow() or 0)
+        if fg and fg not in cand_hwnds:
+            cand_hwnds.append(fg)
+    except Exception:
+        pass
+
+    for h in cand_hwnds:
+        try:
+            pid = wt.DWORD(0)
+            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            pid_v = int(pid.value)
+            if not pid_v or pid_v == os.getpid():
+                continue
+            t_il, t_uia, t_exe = _inspect_pid_security(pid_v)
+            # If OpenProcessToken failed (t_il == -1) while non-admin on a valid foreign PID, treat as elevated
+            blocked = (t_il > self_il) or (t_il < 0 and not self_adm)
+            if blocked:
+                t_title = ""
+                try:
+                    tbuf = ctypes.create_unicode_buffer(256)
+                    user32.GetWindowTextW(h, tbuf, 256)
+                    t_title = str(tbuf.value or "")[:80]
+                except Exception:
+                    pass
+                return {
+                    "stage": "uipi_il_mismatch",
+                    "fg_exe": t_exe or f"PID:{pid_v}",
+                    "fg_title": t_title,
+                    "fg_il": t_il if t_il > 0 else 0x3000,
+                    "fg_uia": t_uia if t_uia >= 0 else 0,
+                    "self_il": self_il,
+                    "self_uia": self_uia,
+                    "self_admin": self_adm,
+                    "cur_desk": cur_desk or "Default",
+                    "in_desk": in_desk or "Default",
+                }
+        except Exception:
+            pass
+    return None
+
+
 def _collect_input_diag(extra: dict | None = None) -> dict:
     ctx = _collect_foreground_context()
     with _INPUT_LOCK:
@@ -1857,11 +1972,27 @@ def _append_win_mod_sync(mods: dict, batch: list) -> None:
                 batch.append(_build_win_kb_input(left_vk, keyup=True))
 
 
+_ELEVATE_REQ_CB = None
+
+
+def set_elevate_request_callback(cb):
+    global _ELEVATE_REQ_CB
+    _ELEVATE_REQ_CB = cb
+
+
 def exec_input_event(evt: dict) -> int:
     """Execute a normalized mouse/keyboard input event on the local desktop (Win32 64-bit SendInput / macOS Quartz).
     Returns number of injected Win32 input events (0 indicates UIPI/OS rejection; -1 for non-input/control events).
     """
     t = evt.get("type")
+    if t == "request_elevate":
+        cb_el = _ELEVATE_REQ_CB
+        if callable(cb_el):
+            try:
+                cb_el()
+            except Exception:
+                pass
+        return -1
     if t == "clipboard_lease":
         cb_clip = _CLIP_SYNC_CB
         if cb_clip is not None:
@@ -2925,18 +3056,50 @@ class RemoteControlServer:
                     try:
                         evt = json.loads(self.rfile.read(length).decode("utf-8"))
                         sent = self._exec_input(evt)
-                        self.send_response(200)
-                        self.send_header("X-SendInput", str(sent))
-                        if evt.get("type") not in ("control_mode", "control_keepalive", "clipboard_lease", "clipboard_set"):
+                        evt_t = evt.get("type")
+                        is_ctrl_evt = evt_t in ("control_mode", "control_keepalive", "clipboard_lease", "clipboard_set", "request_elevate")
+                        d: dict = {}
+                        stage_s = ""
+                        if not is_ctrl_evt:
                             with _INPUT_LOCK:
                                 d = dict(_LAST_INPUT_DIAG)
                             stage_s = str(d.get("last_stage", ""))
+                            # Catch Windows kernel silent UIPI drop (SendInput returns 1 even though 0x2000 -> 0x3000 was discarded!)
+                            if sent > 0 and stage_s == "direct" and evt_t in ("down", "key_down", "wheel"):
+                                uipi = _detect_silent_uipi_mismatch(evt)
+                                if uipi is not None:
+                                    sent = 0
+                                    stage_s = uipi["stage"]
+                                    d.update(
+                                        {
+                                            "last_ret": 0,
+                                            "last_err": 5,
+                                            "last_evt": str(evt_t),
+                                            "last_ts": time.time(),
+                                            "last_stage": stage_s,
+                                            "fg_exe": uipi["fg_exe"],
+                                            "fg_title": uipi["fg_title"],
+                                            "fg_il": uipi["fg_il"],
+                                            "fg_uia": uipi["fg_uia"],
+                                            "self_il": uipi["self_il"],
+                                            "self_uia": uipi["self_uia"],
+                                            "cur_desk": uipi["cur_desk"],
+                                            "in_desk": uipi["in_desk"],
+                                        }
+                                    )
+                                    with _INPUT_LOCK:
+                                        _LAST_INPUT_DIAG.update(d)
+                                        _LAST_INPUT_DIAG["zero_count"] = int(_LAST_INPUT_DIAG.get("zero_count", 0)) + 1
+                        self.send_response(200)
+                        self.send_header("X-SendInput", str(sent))
+                        if not is_ctrl_evt:
                             if stage_s == "postmsg":
                                 self.send_header("X-SendInput-Stage", "postmsg")
                                 self.send_header("X-Fg-Exe", urllib.parse.quote(str(d.get("fg_exe", "")), safe=".-_"))
                             elif sent == 0:
                                 self.send_header("X-SendInput-Stage", stage_s or "blocked")
                                 self.send_header("X-SendInput-Err", str(d.get("last_err", 0)))
+                                self.send_header("X-Self-Admin", "1" if is_admin() else "0")
                                 fg_exe_q = urllib.parse.quote(str(d.get("fg_exe", "")), safe=".-_")
                                 self.send_header("X-Fg-Exe", fg_exe_q)
                                 self.send_header("X-Fg-IL", _format_il_pair(int(d.get("fg_il", -1)), int(d.get("fg_uia", -1))))
@@ -8977,6 +9140,8 @@ class StudentAgent:
         self.bridge.update_badge_changed.connect(self._set_tray_update_badge)
         set_remote_control_mode_callback(lambda m: self.bridge.remote_ctrl_mode.emit(m))
         set_clipboard_sync_callback(self._on_clip_sync_event)
+        set_elevate_request_callback(self._trigger_elevate_async)
+        self._last_elevate_req_ts: float = 0.0
         try:
             cb_inst = QApplication.clipboard()
             if cb_inst is not None:
@@ -9616,6 +9781,11 @@ class StudentAgent:
         self.act_channel = QAction(f"切换班级频道 (当前：频道 {self.channel})", self.app)
         self.act_channel.triggered.connect(self._switch_channel_ui)
         menu.addAction(self.act_channel)
+
+        if IS_WIN and not is_admin():
+            self.act_elevate = QAction("以管理员权限运行 (支持远程控制安装界面)", self.app)
+            self.act_elevate.triggered.connect(self._trigger_elevate_async)
+            menu.addAction(self.act_elevate)
 
         menu.addSeparator()
         act_info = QAction(f"本机: {self.computer_name} ({self.my_ip})", self.app)
@@ -11121,6 +11291,10 @@ class StudentAgent:
                 threading.Thread(target=self._run_self_update, args=(url, ver), daemon=True).start()
             return
 
+        if cmd == "ELEVATE_STUDENT":
+            self._trigger_elevate_async()
+            return
+
         if cmd == "RUN_CMD":
             c = str(msg.get("cmdline") or msg.get("command") or "").strip()
             if c:
@@ -11524,6 +11698,35 @@ class StudentAgent:
                     conn.close()
                 except Exception:
                     pass
+
+    def _trigger_elevate_async(self):
+        """Request official Windows UAC elevation on a daemon thread so the Student upgrades from
+        Medium IL (0x2000) to High IL (0x3000) and registers a permanent HighestAvailable logon task.
+        """
+        if not IS_WIN or is_admin():
+            return
+        now = time.monotonic()
+        if now - float(getattr(self, "_last_elevate_req_ts", 0.0) or 0.0) < 4.0:
+            return
+        self._last_elevate_req_ts = now
+        threading.Thread(target=self._request_elevate_admin, daemon=True).start()
+
+    def _request_elevate_admin(self) -> tuple[bool, str]:
+        if not IS_WIN:
+            return False, "not_windows"
+        if is_admin():
+            return True, "already_admin"
+        try:
+            # Release any exclusive input lock before showing the official Windows UAC dialog so the student can click Yes!
+            try:
+                self.bridge.remote_ctrl_mode.emit("shared")
+            except Exception:
+                pass
+            write_student_maintenance_flag()
+            ok = relaunch_as_admin(["--wait-old-pid", str(os.getpid()), "--register-elevated-task"])
+            return (True, "elevating") if ok else (False, "uac_cancelled")
+        except Exception as e:
+            return False, str(e)
 
     def _run_self_update(self, url: str, ver: str):
         if getattr(self, "_update_in_progress", False):
@@ -12208,6 +12411,40 @@ def _run_boot_agent_loop() -> None:
         _stop_listener()
 
 
+def _handoff_terminate_old_student_pid(old_pid: int, timeout_sec: float = 4.0) -> None:
+    """When freshly launched with Admin elevation (--wait-old-pid), cleanly terminate the previous
+    non-elevated Student PID and wait for it to release port :12346 and the single-instance mutex."""
+    if not IS_WIN or old_pid <= 0 or old_pid == os.getpid() or kernel32 is None:
+        return
+    try:
+        _, _, exe_bn = _inspect_pid_security(old_pid)
+        low = (exe_bn or "").lower()
+        if low and not any(tok in low for tok in ("classcast", "python")):
+            return
+    except Exception:
+        pass
+    try:
+        hp = kernel32.OpenProcess(0x00100001, False, int(old_pid))  # SYNCHRONIZE | PROCESS_TERMINATE
+        if hp:
+            try:
+                kernel32.TerminateProcess(hp, 0)
+                kernel32.WaitForSingleObject(hp, int(max(500, timeout_sec * 1000)))
+            finally:
+                kernel32.CloseHandle(hp)
+    except Exception:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(old_pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=4,
+                creationflags=SUBPROCESS_FLAGS,
+            )
+        except Exception:
+            pass
+    time.sleep(0.25)
+
+
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--capture-frame":
         _run_capture_frame_cli(sys.argv[2])
@@ -12231,6 +12468,18 @@ def main():
             pass
         sys.exit(0)
     if IS_WIN:
+        if "--wait-old-pid" in sys.argv:
+            try:
+                idx = sys.argv.index("--wait-old-pid")
+                if idx + 1 < len(sys.argv):
+                    _handoff_terminate_old_student_pid(int(sys.argv[idx + 1]))
+            except Exception:
+                pass
+        if "--register-elevated-task" in sys.argv and is_admin() and getattr(sys, "frozen", False):
+            try:
+                register_autostart_task(STUDENT_TASK_NAME, Path(sys.executable), highest=True, interactive_elevate=False)
+            except Exception:
+                pass
         try:
             # Suppress blocking OS critical/DLL error dialogs (inherited by child mpv.exe!)
             ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
@@ -12241,6 +12490,13 @@ def main():
         except Exception:
             pass
     mutex = acquire_single_instance("ClassCastProStudentSingleInstance")
+    if mutex is None and IS_WIN and "--wait-old-pid" in sys.argv:
+        # Retry briefly while Windows closes the old process handle
+        for _ in range(15):
+            time.sleep(0.2)
+            mutex = acquire_single_instance("ClassCastProStudentSingleInstance")
+            if mutex is not None:
+                break
     if mutex is None:
         sys.exit(0)
     app = QApplication(sys.argv)

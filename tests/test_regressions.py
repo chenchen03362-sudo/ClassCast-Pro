@@ -6121,6 +6121,255 @@ def test_57_silent_student_update_tray_red_dot():
     print("[PASS 57] Silent Student self-update (zero popups) + taskbar tray red-dot indicator lifecycle verified")
 
 
+def test_58_uipi_installer_detection_and_one_click_elevation():
+    """Verify v7.54 fix for controlling elevated installer windows (e.g. ChromeSetup.exe / Clash Verge setup):
+    1) _detect_silent_uipi_mismatch catches Medium->High IL (0x2000->0x3000) silent SendInput drops & UAC Secure Desktop.
+    2) RemoteControlServer POST /input emits X-SendInput: 0 + X-SendInput-Stage: uipi_il_mismatch + X-Self-Admin: 0
+       even when Win32 SendInput() silently returned 1, and handles request_elevate cleanly.
+    3) StudentAgent._request_elevate_admin uses official relaunch_as_admin(--wait-old-pid, --register-elevated-task)
+       while releasing exclusive locks first, and skips when already admin.
+    4) StudentCard tracks is_admin; RemoteControlDialog shows amber 提升高权限 button when non-admin, triggers
+       both request_elevate + on_elevate_request, and hides once elevated.
+    5) Laptop autostart Scheduled Task (Python + ClassCastSetup.cs) binds UserId + InteractiveToken + HighestAvailable.
+    """
+    import http.client
+    import socket
+    import tempfile
+    from unittest.mock import MagicMock, patch
+    import common.win_integration as wi
+    import student.student_app as sa
+    from teacher.remote_viewer import RemoteControlDialog
+    from teacher.teacher_app import StudentCard
+
+    app = QApplication.instance() or QApplication([])
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    # 1) _detect_silent_uipi_mismatch unit checks (0x2000->0x3000 blocked, 0x3000->0x3000 ok, Winlogon secure desktop blocked)
+    fake_user32 = MagicMock()
+    fake_user32.GetThreadDesktop.return_value = 11
+    fake_user32.OpenInputDesktop.return_value = 22
+    fake_user32.CloseDesktop.return_value = 1
+    fake_user32.GetSystemMetrics.side_effect = lambda idx: 1920 if idx == 0 else 1080
+    fake_user32.GetForegroundWindow.return_value = 5001
+
+    def _fake_get_wtpid(hwnd, pid_ptr):
+        pid_ptr._obj.value = 98765
+        return 1
+
+    fake_user32.GetWindowThreadProcessId.side_effect = _fake_get_wtpid
+    fake_user32.GetWindowTextW.return_value = 0
+
+    fake_kernel32 = MagicMock()
+    fake_kernel32.GetCurrentThreadId.return_value = 100
+
+    with patch.object(sa, "IS_WIN", True), \
+         patch.object(sa, "user32", fake_user32), \
+         patch.object(sa, "kernel32", fake_kernel32), \
+         patch.object(sa, "_get_desktop_name", side_effect=lambda h: "Default"), \
+         patch.object(sa, "_deepest_window_at", return_value=(5001, 5001)), \
+         patch.object(sa, "_inspect_pid_security", return_value=(0x3000, 0, "ChromeSetup.exe")):
+        # 1a) Medium IL student (0x2000, non-admin) clicking High IL installer (0x3000) -> detected!
+        with patch.object(sa, "_get_self_il_cached", return_value=(0x2000, 0)), \
+             patch.object(sa, "is_admin", return_value=False):
+            m = sa._detect_silent_uipi_mismatch({"type": "down", "x": 0.5, "y": 0.5})
+            assert m is not None and m["stage"] == "uipi_il_mismatch", f"Expected uipi_il_mismatch, got {m}"
+            assert m["fg_exe"] == "ChromeSetup.exe" and m["fg_il"] == 0x3000 and m["self_il"] == 0x2000
+            assert m["self_admin"] is False
+            # Pure move events must NOT trigger expensive mismatch detection
+            assert sa._detect_silent_uipi_mismatch({"type": "move", "x": 0.5, "y": 0.5}) is None
+
+        # 1b) Elevated High IL student (0x3000, admin) clicking High IL installer (0x3000) -> allowed!
+        with patch.object(sa, "_get_self_il_cached", return_value=(0x3000, 0)), \
+             patch.object(sa, "is_admin", return_value=True):
+            assert sa._detect_silent_uipi_mismatch({"type": "down", "x": 0.5, "y": 0.5}) is None
+
+        # 1c) UAC Secure Desktop (Default vs Winlogon) -> detected even when student IS admin!
+        with patch.object(sa, "_get_desktop_name", side_effect=lambda h: "Default" if h == 11 else "Winlogon"), \
+             patch.object(sa, "_get_self_il_cached", return_value=(0x3000, 0)), \
+             patch.object(sa, "is_admin", return_value=True):
+            m_uac = sa._detect_silent_uipi_mismatch({"type": "down", "x": 0.5, "y": 0.5})
+            assert m_uac is not None and m_uac["stage"] == "uipi_secure_desktop"
+            assert m_uac["fg_exe"] == "consent.exe"
+
+    # 2) Real RemoteControlServer POST /input catches silent SendInput=1 UIPI drop & dispatches request_elevate
+    stu_port = _free_port()
+    elevate_hits = []
+    sa.set_elevate_request_callback(lambda: elevate_hits.append("hit"))
+    srv = sa.RemoteControlServer(stu_port, "127.0.0.1")
+    srv.start()
+    try:
+        def _fake_exec_direct(evt):
+            if evt.get("type") == "request_elevate":
+                return sa.exec_input_event(evt)
+            with sa._INPUT_LOCK:
+                sa._LAST_INPUT_DIAG.update({"last_stage": "direct", "last_ret": 1, "last_err": 0})
+            return 1
+
+        fake_uipi = {
+            "stage": "uipi_il_mismatch",
+            "fg_exe": "ChromeSetup.exe",
+            "fg_title": "正在安装...",
+            "fg_il": 0x3000,
+            "fg_uia": 0,
+            "self_il": 0x2000,
+            "self_uia": 0,
+            "self_admin": False,
+            "cur_desk": "Default",
+            "in_desk": "Default",
+        }
+        with patch.object(sa, "exec_input_event", side_effect=_fake_exec_direct), \
+             patch.object(sa, "_detect_silent_uipi_mismatch", return_value=fake_uipi), \
+             patch.object(sa, "is_admin", return_value=False):
+            conn = http.client.HTTPConnection("127.0.0.1", stu_port, timeout=3.0)
+            try:
+                body = json.dumps({"type": "down", "btn": "left", "x": 0.5, "y": 0.5}).encode("utf-8")
+                conn.request("POST", "/input", body=body, headers={"Content-Type": "application/json", "Connection": "close"})
+                resp = conn.getresponse()
+                resp.read()
+                assert resp.status == 200
+                assert resp.getheader("X-SendInput") == "0", f"Silent UIPI must override X-SendInput to 0, got {resp.getheader('X-SendInput')}"
+                assert resp.getheader("X-SendInput-Stage") == "uipi_il_mismatch"
+                assert resp.getheader("X-Self-Admin") == "0"
+                assert resp.getheader("X-Fg-Exe") == "ChromeSetup.exe"
+                assert resp.getheader("X-Fg-IL") == "0x3000/0"
+                assert resp.getheader("X-Self-IL") == "0x2000/0"
+            finally:
+                conn.close()
+
+        # request_elevate triggers callback cleanly
+        conn2 = http.client.HTTPConnection("127.0.0.1", stu_port, timeout=3.0)
+        try:
+            body2 = json.dumps({"type": "request_elevate"}).encode("utf-8")
+            conn2.request("POST", "/input", body=body2, headers={"Content-Type": "application/json", "Connection": "close"})
+            resp2 = conn2.getresponse()
+            resp2.read()
+            assert resp2.status == 200
+            assert elevate_hits == ["hit"], f"request_elevate callback not invoked: {elevate_hits}"
+        finally:
+            conn2.close()
+    finally:
+        srv.stop()
+        sa.set_elevate_request_callback(None)
+
+    # 3) StudentAgent._request_elevate_admin uses official relaunch_as_admin & unlocks exclusive mode first
+    agent = sa.StudentAgent.__new__(sa.StudentAgent)
+    agent.bridge = sa._CmdBridge()
+    mode_events = []
+    agent.bridge.remote_ctrl_mode.connect(lambda m: mode_events.append(m))
+    relaunch_args = []
+    maint_hits = []
+    try:
+        with patch.object(sa, "IS_WIN", True), \
+             patch.object(sa, "is_admin", return_value=False), \
+             patch.object(sa, "write_student_maintenance_flag", side_effect=lambda: maint_hits.append(1)), \
+             patch.object(sa, "relaunch_as_admin", side_effect=lambda args: (relaunch_args.append(list(args)), True)[1]):
+            ok, reason = sa.StudentAgent._request_elevate_admin(agent)
+            app.processEvents()
+            assert ok is True and reason == "elevating"
+            assert mode_events == ["shared"], f"Must release exclusive lock before UAC: {mode_events}"
+            assert maint_hits == [1]
+            assert relaunch_args and "--wait-old-pid" in relaunch_args[0] and "--register-elevated-task" in relaunch_args[0]
+
+        # Already admin -> no UAC prompt
+        relaunch_args.clear()
+        with patch.object(sa, "IS_WIN", True), patch.object(sa, "is_admin", return_value=True):
+            ok2, reason2 = sa.StudentAgent._request_elevate_admin(agent)
+            assert ok2 is True and reason2 == "already_admin" and relaunch_args == []
+    finally:
+        try:
+            agent.bridge.remote_ctrl_mode.disconnect()
+        except Exception:
+            pass
+
+    # 4) StudentCard tracks is_admin & RemoteControlDialog shows/triggers/hides 提升高权限 cleanly
+    card = StudentCard("192.168.0.84", "倩南", online=True)
+    card.update_info({"name": "倩南", "ver": "v7.54", "admin": False})
+    assert card.is_admin is False
+    card.update_info({"name": "倩南", "ver": "v7.54", "admin": True})
+    assert card.is_admin is True
+    card.deleteLater()
+
+    sent_evts = []
+    elev_cb_ips = []
+    dlg = RemoteControlDialog(
+        "倩南",
+        "127.0.0.1",
+        port=_free_port(),
+        initial_mode="shared",
+        on_elevate_request=lambda ip: elev_cb_ips.append(ip),
+        initial_student_admin=False,
+    )
+    dlg.audio_enabled = False
+    dlg._stop_audio_player()
+    dlg._send_input = lambda payload, force=False: sent_evts.append((payload, force))
+    try:
+        assert dlg.elevate_btn.isHidden() is False, "Non-admin student must immediately show 提升高权限 button!"
+        dlg.elevate_btn.click()
+        app.processEvents()
+        assert any(p.get("type") == "request_elevate" and f is True for p, f in sent_evts)
+        assert elev_cb_ips == ["127.0.0.1"]
+
+        # Once student elevates to admin -> button hides & status confirms elevated control!
+        dlg._on_student_admin_state(True)
+        app.processEvents()
+        assert dlg.elevate_btn.isHidden() is True
+        assert "管理员高权限" in dlg.status_lbl.text()
+    finally:
+        dlg.close()
+
+    # 5) Laptop autostart Scheduled Task XML uses UserId + InteractiveToken + HighestAvailable
+    captured_xmls = []
+
+    def _fake_schtasks(cmd, **_kw):
+        if "/XML" in cmd:
+            xml_path = cmd[cmd.index("/XML") + 1]
+            captured_xmls.append(Path(xml_path).read_bytes().decode("utf-16"))
+        res = MagicMock()
+        res.returncode = 0
+        return res
+
+    with tempfile.TemporaryDirectory(prefix="cc_task_xml_") as td:
+        fake_exe = Path(td) / "ClassCast学生端.exe"
+        fake_exe.write_bytes(b"MZ")
+        with patch.object(wi, "is_admin", return_value=True), \
+             patch.object(wi, "subprocess") as m_sub, \
+             patch.object(wi, "detect_is_laptop_os", return_value=True), \
+             patch.dict(os.environ, {"USERNAME": "StudentWin11", "USERDOMAIN": "LAPTOP-TEST"}):
+            m_sub.run.side_effect = _fake_schtasks
+            m_sub.CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ok_lap, _ = wi.register_autostart_task(wi.STUDENT_TASK_NAME, fake_exe, highest=True)
+            assert ok_lap is True and len(captured_xmls) == 1
+            lap_xml = captured_xmls[0]
+            assert "<UserId>LAPTOP-TEST\\StudentWin11</UserId>" in lap_xml
+            assert "<LogonType>InteractiveToken</LogonType>" in lap_xml
+            assert "<RunLevel>HighestAvailable</RunLevel>" in lap_xml
+            assert "<GroupId>" not in lap_xml
+
+        captured_xmls.clear()
+        with patch.object(wi, "is_admin", return_value=True), \
+             patch.object(wi, "subprocess") as m_sub2, \
+             patch.object(wi, "detect_is_laptop_os", return_value=False):
+            m_sub2.run.side_effect = _fake_schtasks
+            m_sub2.CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            ok_dsk, _ = wi.register_autostart_task(wi.STUDENT_TASK_NAME, fake_exe, highest=True)
+            assert ok_dsk is True and len(captured_xmls) == 1
+            assert "<GroupId>S-1-5-32-545</GroupId>" in captured_xmls[0]
+            assert "<RunLevel>HighestAvailable</RunLevel>" in captured_xmls[0]
+
+    # 6) Verify ClassCastSetup.cs laptop high-IL principal & v7.54 bump
+    cs_text = (ROOT / "app" / "installer" / "ClassCastSetup.cs").read_text(encoding="utf-8")
+    assert "IsLaptopDevice()" in cs_text
+    assert "<LogonType>InteractiveToken</LogonType>" in cs_text
+    assert "<RunLevel>HighestAvailable</RunLevel>" in cs_text
+    assert "7.54" in cs_text
+
+    print("[PASS 58] UIPI installer silent-drop detection, one-click sanctioned elevation, and laptop High-IL autostart verified")
+
+
 def main():
     _app = QApplication.instance() or QApplication([])
     test_1_encoder_fallback()
@@ -6180,7 +6429,8 @@ def main():
     test_55_live_student_poll_results_realtime_and_close_view()
     test_56_open_target_presets_powershell_cmd_and_unc_share()
     test_57_silent_student_update_tray_red_dot()
-    print("\n=== ALL 57 REGRESSION TESTS PASSED (v7.53 FULLY VERIFIED) ===")
+    test_58_uipi_installer_detection_and_one_click_elevation()
+    print("\n=== ALL 58 REGRESSION TESTS PASSED (v7.54 FULLY VERIFIED) ===")
 
 
 if __name__ == "__main__":

@@ -292,6 +292,7 @@ class StudentCard(QFrame):
         self.teacher_note = ""
         self.student_note = ""
         self.online = online
+        self.is_admin: bool | None = None
         self.mac = mac
         self.selected = False
         self.hand_raised = False
@@ -549,6 +550,7 @@ class StudentCard(QFrame):
         state = info.get("state", "在线")
         ver = info.get("ver", "")
         adm = bool(info.get("admin", False))
+        self.is_admin = adm
         prev_hand = self.hand_raised
         self.hand_raised = bool(info.get("hand_raised", False))
         self.hand_msg = str(info.get("hand_msg", "") or "").strip()
@@ -4959,6 +4961,8 @@ class TeacherMainWindow(QMainWindow):
             initial_mode=initial_mode,
             http_srv=getattr(self, "http_srv", None),
             teacher_ip=self.cfg.get("teacher_ip", ""),
+            on_elevate_request=self._request_student_elevate,
+            initial_student_admin=(getattr(card, "is_admin", None) if card is not None else None),
         )
         dlg.setWindowIcon(self.windowIcon())
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -4977,6 +4981,12 @@ class TeacherMainWindow(QMainWindow):
                 with_audio=True,
                 repeat=2,
             )
+
+    def _request_student_elevate(self, student_ip: str):
+        if not student_ip:
+            return
+        self.ctrl_sender.send("ELEVATE_STUDENT", [student_ip], repeat=2)
+        self._log(f"已向 {student_ip} 发送管理员高权限提升请求（请学生在屏幕授权弹窗点击「是」即可永久获得高权控屏）。")
 
     def _handle_reverse_rc_toggle(self, student_ip: str, enable: bool, quality: str = "fast"):
         if enable:
@@ -5662,6 +5672,9 @@ class TeacherMainWindow(QMainWindow):
         act_dist = menu.addAction("单独分发文件...")
         act_hw = menu.addAction("单独向其收作业")
         act_upd = menu.addAction(f"单独更新学生端 ({APP_VERSION})")
+        act_elevate = None
+        if card and card.online and (getattr(card, "is_admin", None) is False):
+            act_elevate = menu.addAction("请求管理员高权限 (可控安装界面)")
         act_move_ch = menu.addAction(move_lbl)
         act_pwr = menu.addAction("单独关机/重启...")
         act_reset_ord = None
@@ -5700,6 +5713,8 @@ class TeacherMainWindow(QMainWindow):
             self._collect_homework([ip])
         elif chosen == act_upd:
             self._push_student_update([ip])
+        elif act_elevate is not None and chosen == act_elevate:
+            self._request_student_elevate(ip)
         elif chosen == act_move_ch:
             self._move_students_to_channel(batch_keys)
         elif chosen == act_pwr:
@@ -6357,6 +6372,12 @@ class TeacherMainWindow(QMainWindow):
                 self._log(f"[更新完成] {disp_name} ({ip}) 已从 {upd_rec.get('from_ver', '旧版')} 成功升级至 {cur_ver}！")
 
         self.cards[ip].update_info(info, display_name=disp_name, teacher_note=t_note, student_note=s_note)
+        open_rc = self._open_remote_dialogs.get(ip)
+        if open_rc is not None:
+            try:
+                open_rc._on_student_admin_state(bool(info.get("admin", False)))
+            except Exception:
+                pass
 
         # If student updated their self-remark while grouping is active, refresh Teacher console & classmates!
         if note_changed:

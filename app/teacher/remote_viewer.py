@@ -524,6 +524,7 @@ class _ViewerSignals(QObject):
     frame_ready = Signal()
     restart_audio = Signal()
     remote_clip_received = Signal(dict, int)
+    student_admin_state = Signal(bool)
 
 
 class LiveScreenCanvas(QWidget):
@@ -594,6 +595,8 @@ class RemoteControlDialog(QDialog):
         initial_mode: str = "shared",
         http_srv=None,
         teacher_ip: str = "",
+        on_elevate_request=None,
+        initial_student_admin: bool | None = None,
     ):
         super().__init__(parent)
         self.student_name = student_name
@@ -605,6 +608,10 @@ class RemoteControlDialog(QDialog):
         self.on_demo_toggle = on_demo_toggle
         self.on_quality_change = on_quality_change
         self.on_reverse_toggle = on_reverse_toggle
+        self.on_elevate_request = on_elevate_request
+        self._student_is_admin: bool | None = (
+            bool(initial_student_admin) if initial_student_admin is not None else None
+        )
         self._reverse_mode = False
         self.base_url = f"http://{student_ip}:{port}"
         self._quality_key = "hd"
@@ -613,6 +620,7 @@ class RemoteControlDialog(QDialog):
         self._vsig.status_msg.connect(self._set_status_msg)
         self._vsig.restart_audio.connect(self._restart_audio_if_enabled)
         self._vsig.remote_clip_received.connect(self._apply_remote_clipboard_ui)
+        self._vsig.student_admin_state.connect(self._on_student_admin_state)
         self.control_mode: str = initial_mode if initial_mode in ("view", "shared", "exclusive") else "shared"
         self.control_enabled = self.control_mode != "view"
         self.audio_enabled = True
@@ -704,6 +712,20 @@ class RemoteControlDialog(QDialog):
         )
         self.reset_input_btn.clicked.connect(self._reset_remote_input)
         bar.addWidget(self.reset_input_btn)
+
+        self.elevate_btn = QPushButton("提升高权限")
+        self.elevate_btn.setFocusPolicy(Qt.NoFocus)
+        self.elevate_btn.setVisible(self._student_is_admin is False)
+        self.elevate_btn.setToolTip(
+            "该学生端当前为标准权限，Windows 会拦截对软件安装界面的远程操作。\n"
+            "点击后将在学生屏幕弹出一次管理员授权，请学生点击「是」，之后永久免弹窗并可直接操控安装界面！"
+        )
+        self.elevate_btn.setStyleSheet(
+            "QPushButton { background: #F59E0B; color: #1C1917; border: 1px solid #FDE68A; border-radius: 7px; padding: 6px 11px; font-size: 12px; font-weight: 700; }"
+            "QPushButton:hover { background: #D97706; color: #FFFFFF; }"
+        )
+        self.elevate_btn.clicked.connect(self._request_student_elevate)
+        bar.addWidget(self.elevate_btn)
 
         self.audio_btn = QPushButton("学生声音：已开启")
         self.audio_btn.setCheckable(True)
@@ -864,6 +886,41 @@ class RemoteControlDialog(QDialog):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _on_student_admin_state(self, is_adm: bool):
+        prev = self._student_is_admin
+        self._student_is_admin = bool(is_adm)
+        if hasattr(self, "elevate_btn") and self.elevate_btn is not None:
+            self.elevate_btn.setVisible(not self._student_is_admin)
+        if prev is False and self._student_is_admin is True:
+            self._temp_status_until = time.perf_counter() + 4.5
+            self._set_status_msg("学生端已升级为管理员高权限，现在可以直接操控软件安装界面！", "#FFFFFF")
+
+    def _probe_student_admin_async(self):
+        def _worker():
+            if self._stop.is_set():
+                return
+            try:
+                raw = urllib.request.urlopen(f"{self.base_url}/input_diag", timeout=2.0).read()
+                info = json.loads(raw.decode("utf-8"))
+                if isinstance(info, dict) and "self_admin" in info:
+                    self._vsig.student_admin_state.emit(bool(info.get("self_admin")))
+            except Exception:
+                pass
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _request_student_elevate(self):
+        self._temp_status_until = time.perf_counter() + 7.0
+        self._set_status_msg("已发送管理员提权请求：请学生在屏幕 UAC 弹窗点「是」，约 2 秒后自动恢复高权限控制...", "#fbbf24")
+        self._send_input({"type": "request_elevate"}, force=True)
+        if callable(self.on_elevate_request):
+            try:
+                self.on_elevate_request(self.student_ip)
+            except Exception:
+                pass
+        # Re-probe student admin privilege shortly after UAC approval & restart
+        QTimer.singleShot(2500, self._probe_student_admin_async)
+        QTimer.singleShot(5500, self._probe_student_admin_async)
+
     def _fetch_screen_info(self):
         try:
             data = urllib.request.urlopen(f"{self.base_url}/screen_info", timeout=2.0).read()
@@ -871,6 +928,13 @@ class RemoteControlDialog(QDialog):
             self.remote_w = max(320, int(info.get("w", 1920)))
             self.remote_h = max(240, int(info.get("h", 1080)))
             self._vsig.status_msg.emit(self._default_status_text(), "#34C759")
+        except Exception:
+            pass
+        try:
+            raw_d = urllib.request.urlopen(f"{self.base_url}/input_diag", timeout=2.0).read()
+            diag = json.loads(raw_d.decode("utf-8"))
+            if isinstance(diag, dict) and "self_admin" in diag:
+                self._vsig.student_admin_state.emit(bool(diag.get("self_admin")))
         except Exception:
             pass
 
@@ -1802,22 +1866,31 @@ class RemoteControlDialog(QDialog):
                             pass
                         conn = None
                         now_u = time.perf_counter()
-                        if now_u - self._last_uipi_warn_ts > 5.0:
+                        if now_u - self._last_uipi_warn_ts > 4.0:
                             self._last_uipi_warn_ts = now_u
-                            self._temp_status_until = now_u + 5.0
+                            self._temp_status_until = now_u + 6.0
                             err_s = (r.getheader("X-SendInput-Err") or "").strip()
                             fg_exe = urllib.parse.unquote((r.getheader("X-Fg-Exe") or "").strip())
                             fg_il = (r.getheader("X-Fg-IL") or "").strip()
                             self_il = (r.getheader("X-Self-IL") or "").strip()
+                            self_adm_hdr = (r.getheader("X-Self-Admin") or "").strip()
                             desk = urllib.parse.unquote((r.getheader("X-Desk") or "").strip())
-                            if fg_exe or err_s or fg_il:
+                            if self_adm_hdr == "0":
+                                self._vsig.student_admin_state.emit(False)
+                            if stage_hdr == "uipi_secure_desktop":
+                                msg = f"当前为 Windows 安全桌面/UAC 确认框（{fg_exe or 'UAC'}），系统禁止远程越权，请让学生手动点确认"
+                            elif stage_hdr == "uipi_il_mismatch" and self_adm_hdr == "0":
+                                msg = f"无法操控安装/高权界面（{fg_exe or '安装程序'}）：学生端当前为标准权限，请点上方「提升高权限」让学生点一次「是」"
+                            elif stage_hdr == "uipi_il_mismatch":
+                                msg = f"前台程序（{fg_exe or '?'} [{fg_il or '?'}]）权限高于学生端 [{self_il or '?'}]，需学生本地点击确认"
+                            elif fg_exe or err_s or fg_il:
                                 msg = f"提示：学生端输入受限（前台:{fg_exe or '?'} [{fg_il or '?'}]，学生端[{self_il or '?'}]，err={err_s or '0'}）"
                             else:
                                 msg = "提示：学生端当前前台窗口权限较高（UIPI拦截），请确认学生端以管理员运行"
                             try:
                                 sys.stderr.write(
                                     f"[RemoteControl] SendInput=0 ip={self.student_ip} evt={payload.get('type')} "
-                                    f"fg={fg_exe} fg_il={fg_il} self_il={self_il} err={err_s} desk={desk}\n"
+                                    f"stage={stage_hdr} fg={fg_exe} fg_il={fg_il} self_il={self_il} err={err_s} desk={desk}\n"
                                 )
                             except Exception:
                                 pass
